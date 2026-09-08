@@ -12,6 +12,22 @@ function emailTpl(subject:string, body:string){
   return { subject, html: `<div style="font-family:Arial,Helvetica,sans-serif;line-height:1.6;color:#0f172a">\n  <h2 style="margin:0 0 12px">${subject}</h2>\n  <p>${body}</p>\n  <p style="margin-top:16px;color:#475569;font-size:13px">— 944 Trafik<br/>Frederikssund — Phone: 26444944 — Email: trafik@944.dk</p>\n</div>` };
 }
 
+async function clearAssignedDriver(rideId: number, driverId: number | null | undefined) {
+  if (!driverId) return;
+  try {
+    const io = getSocketServer();
+    if (io) {
+      io.to(`driver_${driverId}`).emit('rideCancelled', { rideId, reason: 'Ride closed by dispatcher' });
+    }
+    await prisma.comDriver.updateMany({
+      where: { id: driverId, currentRideId: rideId },
+      data: { currentRideId: null, isBusy: false, rideAccepted: 0 }
+    });
+  } catch (e) {
+    console.warn('[admin] failed to clear driver assignment', e);
+  }
+}
+
 export async function POST(req: NextRequest){
   try{ await requirePermission('bookings.manage'); }catch(e:any){ return NextResponse.json({ ok:false, error:'Forbidden' }, { status: e?.status||403 }); }
   
@@ -91,6 +107,8 @@ export async function POST(req: NextRequest){
             explanation: 'Trip completed, passenger has been delivered'
           }
         });
+
+        await clearAssignedDriver(id, rideWithPayment.driverId);
 
         // Step 4: Create invoice
         const invoiceNumber = `TUR-${id.toString().padStart(6, '0')}`;
@@ -327,6 +345,12 @@ export async function POST(req: NextRequest){
 
       if (explanation) data.explanation = explanation;
       updatedRide = await prisma.ride.update({ where:{ id }, data });
+
+      // Clear the assigned driver's busy state when the ride reaches a terminal
+      // state, otherwise they stay stuck "busy" and cannot receive new rides.
+      if (['COMPLETE','CANCEL','REFUNDING','REFUNDED'].includes(action)) {
+        await clearAssignedDriver(id, ride.driverId);
+      }
     }
 
     const email = ride.user.email;

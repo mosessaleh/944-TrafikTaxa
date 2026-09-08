@@ -88,23 +88,25 @@ export async function createWhatsAppPaymentSession(params: {
   bookingId: number;
   amount: number;
   userId: number;
+  userPhone?: string;
   baseUrl: string;
-}): Promise<{ url: string }> {
-  const { bookingId, amount, userId, baseUrl } = params;
+}): Promise<{ url: string; sessionId: string }> {
+  const { bookingId, amount, userId, userPhone, baseUrl } = params;
 
   const session = await createCheckoutSession({
     amount,
     currency: 'dkk',
-    successUrl: `${baseUrl}/booking-confirmed?id=${bookingId}`,
+    successUrl: `${baseUrl}/booking-confirmed?id=${bookingId}&session_id={CHECKOUT_SESSION_ID}`,
     cancelUrl: `${baseUrl}/booking-cancelled?id=${bookingId}`,
     metadata: {
       bookingId: String(bookingId),
       source: 'whatsapp',
       userId: String(userId),
+      userPhone: userPhone || '',
     },
   });
 
-  return { url: session.url || '' };
+  return { url: session.url || '', sessionId: session.id };
 }
 
 export async function retrieveCheckoutSession(sessionId: string) {

@@ -8,10 +8,13 @@ import {
   Clock,
   CreditCard,
   Download,
+  Edit,
   Filter,
+  Loader2,
   MoreHorizontal,
   Phone,
   RefreshCw,
+  Save,
   Search,
   Send,
   User,
@@ -485,6 +488,10 @@ export default function AdminBookings() {
           onClose={() => setSelectedRide(null)}
           onAction={applyAction}
           onDispatch={openDispatchModal}
+          onEdited={async (updatedRide: any) => {
+            await mutate();
+            setSelectedRide((prev: any) => (prev && prev.id === updatedRide.id ? { ...prev, ...updatedRide } : prev));
+          }}
         />
       )}
 
@@ -571,8 +578,36 @@ function QuickAction({ ride, t, onAction, onDispatch }: { ride: any; t: (path: s
   );
 }
 
-function BookingModal({ ride, t, language, onClose, onAction, onDispatch }: { ride: any; t: (path: string, fallback?: string) => string; language: string; onClose: () => void; onAction: (id: number, action: string) => void; onDispatch: (ride: any) => void }) {
+function BookingModal({ ride, t, language, onClose, onAction, onDispatch, onEdited }: { ride: any; t: (path: string, fallback?: string) => string; language: string; onClose: () => void; onAction: (id: number, action: string) => void; onDispatch: (ride: any) => void; onEdited: (ride: any) => void }) {
   const actions = getBookingActions(ride, t);
+  const [editMode, setEditMode] = useState(false);
+
+  if (editMode) {
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
+        <div className="max-h-[90vh] w-full max-w-3xl overflow-hidden rounded-2xl bg-white shadow-2xl" onClick={(e) => e.stopPropagation()}>
+          <div className="flex items-center justify-between border-b border-gray-100 px-5 py-4">
+            <div className="flex items-center gap-2">
+              <Edit size={16} className="text-gray-500" />
+              <h2 className="text-lg font-semibold text-gray-950">{t('admin.bookings.editBooking', 'Edit booking')} #{ride.id}</h2>
+            </div>
+            <button onClick={onClose} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-gray-200 text-gray-500 hover:bg-gray-50">
+              <X size={16} />
+            </button>
+          </div>
+          <EditBookingForm
+            ride={ride}
+            t={t}
+            onCancel={() => setEditMode(false)}
+            onSaved={(updated) => {
+              setEditMode(false);
+              onEdited(updated);
+            }}
+          />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
@@ -598,6 +633,28 @@ function BookingModal({ ride, t, language, onClose, onAction, onDispatch }: { ri
                 <InfoBox label={t('admin.bookings.pickup')} value={`${formatDate(ride.pickupTime, language)} ${formatTime(ride.pickupTime, language)}`} />
                 <InfoBox label={t('admin.bookings.price')} value={`${Number(ride.price || 0).toFixed(2)} DKK`} />
               </div>
+
+              {ride.meterPriceDriver != null && (
+                <section className="rounded-lg border border-amber-200 bg-amber-50 p-4">
+                  <h3 className="text-sm font-semibold text-amber-900">{t('admin.bookings.meterPrice', 'Meter price')}</h3>
+                  <div className="mt-2 grid grid-cols-2 gap-3 text-sm text-amber-900">
+                    <div>
+                      <div className="text-xs text-amber-700">{t('admin.bookings.meterPriceDriver', 'Driver reported')}</div>
+                      <div className="font-semibold">{Number(ride.meterPriceDriver).toFixed(2)} DKK</div>
+                    </div>
+                    {ride.meterPriceRider != null && (
+                      <div>
+                        <div className="text-xs text-amber-700">{t('admin.bookings.meterPriceRider', 'Rider reported')}</div>
+                        <div className="font-semibold">{Number(ride.meterPriceRider).toFixed(2)} DKK</div>
+                      </div>
+                    )}
+                    <div>
+                      <div className="text-xs text-amber-700">{t('admin.bookings.meterPriceStatus', 'Meter status')}</div>
+                      <div className="font-semibold">{ride.meterPriceStatus || '-'}</div>
+                    </div>
+                  </div>
+                </section>
+              )}
 
               <section className="rounded-lg border border-gray-200 p-4">
                 <h3 className="text-sm font-semibold text-gray-900">{t('admin.bookings.route')}</h3>
@@ -646,6 +703,13 @@ function BookingModal({ ride, t, language, onClose, onAction, onDispatch }: { ri
             <section className="rounded-lg border border-gray-200 p-4">
               <h3 className="text-sm font-semibold text-gray-900">{t('admin.common.actions')}</h3>
               <div className="mt-3 grid gap-2">
+                <button
+                  onClick={() => setEditMode(true)}
+                  className="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-gray-300 bg-white px-3 text-sm font-medium text-gray-800 hover:bg-gray-100"
+                >
+                  <Edit size={15} />
+                  {t('admin.bookings.edit', 'Edit')}
+                </button>
                 {actions.map((action) => (
                   <button
                     key={action.key}
@@ -666,6 +730,179 @@ function BookingModal({ ride, t, language, onClose, onAction, onDispatch }: { ri
             </section>
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function EditBookingForm({ ride, t, onCancel, onSaved }: { ride: any; t: (path: string, fallback?: string) => string; onCancel: () => void; onSaved: (updated: any) => void }) {
+  const toLocalInput = (value: any) => {
+    if (!value) return '';
+    const d = new Date(value);
+    if (isNaN(d.getTime())) return '';
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
+  const [form, setForm] = useState({
+    riderName: ride.riderName || '',
+    passengers: ride.passengers ?? 1,
+    pickupAddress: ride.pickupAddress || '',
+    stopAddress: ride.stopAddress || '',
+    dropoffAddress: ride.dropoffAddress || '',
+    pickupTime: toLocalInput(ride.pickupTime),
+    distanceKm: ride.distanceKm ?? '',
+    durationMin: ride.durationMin ?? '',
+    price: ride.price ?? 0,
+    paymentMethod: ride.paymentMethod || '',
+    driverNote: ride.driverNote || '',
+    meterPriceDriver: ride.meterPriceDriver ?? '',
+    meterPriceRider: ride.meterPriceRider ?? '',
+    meterPriceStatus: ride.meterPriceStatus || '',
+  });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const set = (key: string, value: any) => setForm((prev) => ({ ...prev, [key]: value }));
+
+  const toNum = (v: any) => {
+    if (v === '' || v === null || v === undefined) return null;
+    const n = Number(v);
+    return isNaN(n) ? null : n;
+  };
+
+  const handleSubmit = async () => {
+    setSaving(true);
+    setError('');
+
+    try {
+      const payload: any = {
+        id: ride.id,
+        riderName: form.riderName.trim() || ride.riderName || '',
+        passengers: Number(form.passengers) || 1,
+        pickupAddress: form.pickupAddress.trim(),
+        dropoffAddress: form.dropoffAddress.trim(),
+        stopAddress: form.stopAddress.trim() ? form.stopAddress.trim() : null,
+        price: Number(form.price) || 0,
+        paymentMethod: form.paymentMethod || null,
+        driverNote: form.driverNote || null,
+        distanceKm: toNum(form.distanceKm),
+        durationMin: toNum(form.durationMin) === null ? null : Math.round(toNum(form.durationMin) as number),
+        meterPriceDriver: toNum(form.meterPriceDriver),
+        meterPriceRider: toNum(form.meterPriceRider),
+        meterPriceStatus: form.meterPriceStatus || null,
+      };
+      if (form.pickupTime) payload.pickupTime = form.pickupTime;
+
+      const res = await fetch('/api/admin/bookings/edit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(body.error || t('admin.bookings.editFailed', 'Failed to save changes'));
+        return;
+      }
+      onSaved(body.ride);
+    } catch (e) {
+      setError(t('admin.bookings.editFailed', 'Failed to save changes'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const field = (label: string, children: React.ReactNode) => (
+    <div>
+      <label className="mb-1 block text-xs font-medium text-gray-600">{label}</label>
+      {children}
+    </div>
+  );
+
+  const inputCls = 'h-10 w-full rounded-md border border-gray-200 px-3 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100';
+
+  return (
+    <div className="max-h-[calc(90vh-73px)] overflow-y-auto px-5 py-5">
+      <div className="grid gap-4 sm:grid-cols-2">
+        {field(t('admin.bookings.riderName', 'Passenger name'), (
+          <input className={inputCls} value={form.riderName} onChange={(e) => set('riderName', e.target.value)} />
+        ))}
+        {field(t('admin.bookings.passengers', 'Passengers'), (
+          <input type="number" min="1" className={inputCls} value={form.passengers} onChange={(e) => set('passengers', e.target.value)} />
+        ))}
+      </div>
+
+      <div className="mt-4 grid gap-4">
+        {field(t('admin.bookings.pickupAddress', 'Pickup address'), (
+          <input className={inputCls} value={form.pickupAddress} onChange={(e) => set('pickupAddress', e.target.value)} />
+        ))}
+        {field(t('admin.bookings.stopAddress', 'Stop address'), (
+          <input className={inputCls} value={form.stopAddress} onChange={(e) => set('stopAddress', e.target.value)} placeholder={t('admin.bookings.optional', 'Optional')} />
+        ))}
+        {field(t('admin.bookings.dropoffAddress', 'Dropoff address'), (
+          <input className={inputCls} value={form.dropoffAddress} onChange={(e) => set('dropoffAddress', e.target.value)} />
+        ))}
+      </div>
+
+      <div className="mt-4 grid gap-4 sm:grid-cols-2">
+        {field(t('admin.bookings.pickupTime', 'Pickup time'), (
+          <input type="datetime-local" className={inputCls} value={form.pickupTime} onChange={(e) => set('pickupTime', e.target.value)} />
+        ))}
+        {field(t('admin.bookings.paymentMethod', 'Payment method'), (
+          <input className={inputCls} value={form.paymentMethod} onChange={(e) => set('paymentMethod', e.target.value)} />
+        ))}
+      </div>
+
+      <div className="mt-4 grid gap-4 sm:grid-cols-2">
+        {field(t('admin.bookings.price', 'Price') + ' (DKK)', (
+          <input type="number" step="0.01" min="0" className={inputCls} value={form.price} onChange={(e) => set('price', e.target.value)} />
+        ))}
+        {field(t('admin.bookings.distanceKm', 'Distance (km)'), (
+          <input type="number" step="0.1" min="0" className={inputCls} value={form.distanceKm} onChange={(e) => set('distanceKm', e.target.value)} />
+        ))}
+      </div>
+
+      <div className="mt-4 grid gap-4 sm:grid-cols-2">
+        {field(t('admin.bookings.durationMin', 'Duration (min)'), (
+          <input type="number" step="1" min="0" className={inputCls} value={form.durationMin} onChange={(e) => set('durationMin', e.target.value)} />
+        ))}
+        {field(t('admin.bookings.meterPriceDriver', 'Meter price (driver)'), (
+          <input type="number" step="0.01" min="0" className={inputCls} value={form.meterPriceDriver} onChange={(e) => set('meterPriceDriver', e.target.value)} />
+        ))}
+      </div>
+
+      <div className="mt-4 grid gap-4 sm:grid-cols-2">
+        {field(t('admin.bookings.meterPriceRider', 'Meter price (rider)'), (
+          <input type="number" step="0.01" min="0" className={inputCls} value={form.meterPriceRider} onChange={(e) => set('meterPriceRider', e.target.value)} />
+        ))}
+        {field(t('admin.bookings.meterPriceStatus', 'Meter status'), (
+          <select className={inputCls} value={form.meterPriceStatus} onChange={(e) => set('meterPriceStatus', e.target.value)}>
+            <option value="">—</option>
+            <option value="PENDING">PENDING</option>
+            <option value="CONFIRMED">CONFIRMED</option>
+            <option value="DISPUTED">DISPUTED</option>
+          </select>
+        ))}
+      </div>
+
+      <div className="mt-4">
+        {field(t('admin.bookings.driverNote', 'Driver note'), (
+          <textarea rows={3} className="w-full rounded-md border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100" value={form.driverNote} onChange={(e) => set('driverNote', e.target.value)} />
+        ))}
+      </div>
+
+      {error && (
+        <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>
+      )}
+
+      <div className="mt-5 flex justify-end gap-3 border-t border-gray-100 pt-4">
+        <button onClick={onCancel} disabled={saving} className="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-gray-200 bg-white px-4 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-60">
+          {t('admin.common.cancel')}
+        </button>
+        <button onClick={handleSubmit} disabled={saving} className="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-blue-600 px-4 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-60">
+          {saving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
+          {saving ? t('admin.common.saving') : t('admin.bookings.save', 'Save')}
+        </button>
       </div>
     </div>
   );

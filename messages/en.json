@@ -61,7 +61,10 @@
     "no_favorites": "No favorites yet. Select an address and use the star to save it.",
     "close": "Close",
     "booking_time_validation": "For scheduled bookings, pickup time must be at least 1 hour from now.",
-    "scheduled_bookings_disabled": "Scheduled bookings are temporarily unavailable. Only instant bookings are currently supported."
+    "scheduled_bookings_disabled": "Scheduled bookings are temporarily unavailable. Only instant bookings are currently supported.",
+    "long_wait_title": "Warning: long wait",
+    "long_wait_message": "No nearby cars available. The wait may take a long time (more than 30 minutes). In case of cancellation before the driver arrives, 500 DKK will be deducted as compensation for the driver's time.",
+    "long_wait_accept": "I understand and agree to the long wait terms"
   },
   "account": {
     "title": "My Account",

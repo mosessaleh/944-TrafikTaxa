@@ -212,6 +212,7 @@ export async function POST(req: NextRequest) {
         car: true,
         isOnline: true,
         isBusy: true,
+        busyMode: true,
         isActive: true,
         currentRideId: true,
         bannedUntil: true,
@@ -293,6 +294,38 @@ export async function POST(req: NextRequest) {
 
     if (!driver.isOnline || !connectedDrivers?.has?.(driver.id)) {
       return NextResponse.json({ ok: false, error: 'Driver is not connected right now' }, { status: 409 });
+    }
+
+    // Self-heal stale busy state: if the driver's current ride is already in a
+    // terminal state (or no longer exists), clear their busy/current-ride so
+    // they can receive new dispatches. This prevents drivers getting stuck as
+    // "busy" after a ride was closed via another path.
+    if (driver.currentRideId) {
+      const currentRide = await prisma.ride.findUnique({
+        where: { id: driver.currentRideId },
+        select: { id: true, status: true },
+      });
+      const isTerminal = !currentRide
+        || currentRide.status === 'COMPLETED'
+        || currentRide.status === 'CANCELED'
+        || currentRide.status === 'REFUNDED'
+        || currentRide.status === 'REFUNDING';
+      if (isTerminal) {
+        await prisma.comDriver.update({
+          where: { id: driver.id },
+          data: { currentRideId: null, isBusy: false, rideAccepted: 0 },
+        }).catch(() => {});
+        driver.isBusy = false;
+        driver.currentRideId = null;
+      }
+    } else if (driver.isBusy && driver.busyMode !== 'manual') {
+      // Busy flag is set but there is no current ride and it is not a manual
+      // busy — treat it as a stale leftover and clear it.
+      await prisma.comDriver.update({
+        where: { id: driver.id },
+        data: { isBusy: false },
+      }).catch(() => {});
+      driver.isBusy = false;
     }
 
     if (driver.isBusy || (driver.currentRideId && driver.currentRideId !== ride.id)) {

@@ -222,7 +222,7 @@ export default function BookClient(){
               // Show long wait warning when no vehicles within 30 minutes
               setLongWaitWarning({
                 show: true,
-                message: 'No nearby cars available. The wait may take a long time (more than 30 minutes). In case of cancellation before the driver arrives, 500 DKK will be deducted as compensation for the driver\'s time.'
+                message: t('book.long_wait_message')
               });
               setLongWaitAccepted(false);
             } else {
@@ -1659,7 +1659,7 @@ export default function BookClient(){
                     <div className="flex items-start">
                       <div className="text-2xl leading-none mr-3">⚠️</div>
                       <div className="flex-1">
-                        <h3 className="text-sm font-medium text-yellow-900 mb-2">تحذير: انتظار طويل</h3>
+                        <h3 className="text-sm font-medium text-yellow-900 mb-2">{t('book.long_wait_title')}</h3>
                         <p className="text-sm text-yellow-800 mb-3">{longWaitWarning.message}</p>
                         <label className="flex items-center">
                           <input
@@ -1668,7 +1668,7 @@ export default function BookClient(){
                             onChange={(e) => setLongWaitAccepted(e.target.checked)}
                             className="mr-2"
                           />
-                          <span className="text-sm text-yellow-800">أفهم وأوافق على شروط الانتظار الطويل</span>
+                          <span className="text-sm text-yellow-800">{t('book.long_wait_accept')}</span>
                         </label>
                       </div>
                     </div>

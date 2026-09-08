@@ -88,9 +88,9 @@ export async function POST(request: NextRequest) {
       const userPhone = session.metadata?.userPhone;
       if (userPhone) {
         try {
-          const { sendEmail } = await import('@/lib/email');
-          // Note: we can't easily send WhatsApp from here without duplicating the send function
-          console.log(`[Stripe Webhook] Payment confirmed for WhatsApp user ${userPhone}, booking #${booking.id}`);
+          const { sendWAText } = await import('@/lib/wa-client');
+          const { MSG } = await import('@/lib/wa-messages');
+          sendWAText(userPhone, MSG.paymentConfirmed.en(booking.id)).catch(() => {});
         } catch {}
       }
 

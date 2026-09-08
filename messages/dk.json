@@ -61,7 +61,10 @@
     "no_favorites": "Ingen favoritter endnu. Vælg en adresse og brug stjernen for at gemme den.",
     "close": "Luk",
     "booking_time_validation": "For planlagte bookinger skal afhentningstiden være mindst 1 time fra nu.",
-    "scheduled_bookings_disabled": "Planlagte bookinger er midlertidigt utilgængelige. Kun øjeblikkelige bookinger understøttes i øjeblikket."
+    "scheduled_bookings_disabled": "Planlagte bookinger er midlertidigt utilgængelige. Kun øjeblikkelige bookinger understøttes i øjeblikket.",
+    "long_wait_title": "Advarsel: lang ventetid",
+    "long_wait_message": "Ingen biler i nærheden. Ventetiden kan blive lang (mere end 30 minutter). Ved aflysning inden chaufføren ankommer, trækkes 500 DKK som kompensation for chaufførens tid.",
+    "long_wait_accept": "Jeg forstår og accepterer vilkårene for lang ventetid"
   },
   "account": {
     "title": "Min Konto",

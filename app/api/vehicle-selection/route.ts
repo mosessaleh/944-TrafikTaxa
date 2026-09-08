@@ -311,6 +311,21 @@ export async function POST(request: NextRequest) {
       });
     }
 
+    // Driver ride preferences: the maximum distance/time a driver is willing to
+    // travel to reach a pickup. A driver who set a limit must not be offered a
+    // ride whose pickup is beyond it, otherwise the customer is shown an ETA for
+    // a car that will never accept the ride.
+    const driverPreferences: any[] = await (prisma as any).driver_ride_preferences.findMany({
+      where: { driverId: { in: driverRecords.map((d) => d.id) } },
+      select: { driverId: true, minDistanceKm: true, minTimeMinutes: true },
+    });
+    const preferenceMap = new Map<number, { minDistanceKm: number; minTimeMinutes: number }>(
+      driverPreferences.map((p) => [
+        p.driverId,
+        { minDistanceKm: Number(p.minDistanceKm || 0), minTimeMinutes: Number(p.minTimeMinutes || 0) },
+      ])
+    );
+
     const driverRecordMap = new Map(driverRecords.map((d) => [d.id, d]));
     const carPlates = driverRecords.map((d) => d.car).filter((car: any): car is string => car !== null);
 
@@ -399,6 +414,17 @@ export async function POST(request: NextRequest) {
       const resolvedVehicleTypeId = VEHICLE_TYPE_MAP[vehicle.vehicleType] || raw.vehicleTypeId || vehicleTypeId;
       const distanceKm = calculateDistance(pickupLat, pickupLon, raw.location.lat, raw.location.lng);
       const etaMinutes = estimateEtaMinutes(distanceKm);
+
+      // Respect the driver's ride preferences: skip any driver whose maximum
+      // accepted pickup distance/time is exceeded, since the ride will never
+      // reach them anyway.
+      const preference = preferenceMap.get(driver.id);
+      if (preference) {
+        const exceedsTime = preference.minTimeMinutes > 0 && etaMinutes > preference.minTimeMinutes;
+        const exceedsDistance = preference.minDistanceKm > 0 && distanceKm > preference.minDistanceKm;
+        if (exceedsTime || exceedsDistance) continue;
+      }
+
       const rating = Number(driver.rating || 0);
       const completedRides = completedMap.get(driver.id) || 0;
       const income = incomeMap.get(driver.id) || 0;
@@ -647,6 +673,11 @@ export async function POST(request: NextRequest) {
       longWait: windowUsed === '10-20',
       strategy: 'Custom: 0-5 priority types, 5-10 fallback, 10-20 profitability check',
       recommendedQueue,
+      closestEtaMinutes: (() => {
+        const compatible = candidates.filter((c) => allowedTypes.includes(c.vehicleTypeId));
+        if (compatible.length === 0) return null;
+        return Math.min(...compatible.map((c) => c.etaMinutes));
+      })(),
       scores: selected.map((s) => ({
         vehicleId: s.vehicleId,
         driverId: s.driverId,

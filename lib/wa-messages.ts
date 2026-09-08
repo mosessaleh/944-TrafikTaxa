@@ -91,6 +91,11 @@ export const MSG = {
     }
     return `📋 Booking #${bookingId}\n🚕 ${vtName}\n📍 ${from} → ${to}${stopLine}\n💰 Price: ${price} DKK\n\nPay by card:\n${paymentUrl}\n\nYour booking will be confirmed after payment.${cancelNote}`;
   },
+  paymentConfirmed: {
+    ar: (bookingId: number) => `✅ تم الدفع بنجاح!\n\n📋 الحجز #${bookingId}\nتم تأكيد حجزك وجاري إسناده إلى سائق. شكراً لاختيارك 944 Trafik!`,
+    dk: (bookingId: number) => `✅ Betaling gennemført!\n\n📋 Booking #${bookingId}\nDin booking er bekræftet, og en chauffør er ved at blive tildelt. Tak fordi du valgte 944 Trafik!`,
+    en: (bookingId: number) => `✅ Payment successful!\n\n📋 Booking #${bookingId}\nYour booking is confirmed and a driver is being assigned. Thank you for choosing 944 Trafik!`,
+  },
   cancelSuccess: {
     ar: '✅ تم إلغاء الحجز بنجاح.',
     dk: '✅ Bookingen er annulleret.',

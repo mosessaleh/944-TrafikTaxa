@@ -11,6 +11,16 @@ interface PaymentMethod {
   isActive: boolean;
 }
 
+async function fetchCsrfToken(): Promise<string> {
+  try {
+    const r = await fetch('/api/csrf', { credentials: 'include' });
+    const d = await r.json().catch(() => ({}));
+    return d.csrfToken || '';
+  } catch {
+    return '';
+  }
+}
+
 function PayIndexContent(){
   const router = useRouter();
   const sp = useSearchParams();
@@ -171,7 +181,11 @@ function PayIndexContent(){
           console.log('📝 Updating booking with invoice payment method...');
           const response = await fetch(`/api/bookings/${bookingId}/payment-method`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'x-csrf-token': await fetchCsrfToken()
+            },
+            credentials: 'include',
             body: JSON.stringify({ paymentMethod: 'invoice' })
           });
           
@@ -208,7 +222,11 @@ function PayIndexContent(){
       try {
         const response = await fetch(`/api/bookings/${bookingId}/payment-method`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-csrf-token': await fetchCsrfToken()
+          },
+          credentials: 'include',
           body: JSON.stringify({ paymentMethod: 'card' })
         });
 

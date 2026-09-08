@@ -18,6 +18,7 @@ import { handleRatingClick, handleRatingComplaintInput, handleComplaintConfirm, 
 import { computePrice, computePriceWithDetails } from '@/lib/price';
 import { trackRegistrationCompleted, trackBookingCreated, trackBookingFailed } from '@/lib/wa-analytics';
 import { limitOrThrow } from '@/lib/rate-limit';
+import { getInternalApiKey } from '@/lib/internal-api';
 
 // Idempotency guard: Meta may redeliver the same message. Track recently
 // processed message ids to avoid double-processing (double booking/charge).
@@ -449,6 +450,24 @@ async function handleMeterConfirmation(phone: string, rideId: number, isYes: boo
         price: driverPrice,
       },
     });
+
+    // Keep the active invoice in sync with the confirmed meter price so the
+    // customer is billed the real amount instead of the booking estimate.
+    try {
+      const invoice = await prisma.invoice.findFirst({
+        where: { rideId, status: 1 },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (invoice) {
+        await prisma.invoice.update({
+          where: { id: invoice.id },
+          data: { paymentAmount: driverPrice },
+        });
+      }
+    } catch (e) {
+      logWAError('meter_confirm_invoice_update_failed', e);
+    }
+
     await sendWA(phone, lang === 'ar' ? `✅ تم تأكيد السعر: ${driverPrice} DKK. شكراً لأمانتك!` : lang === 'dk' ? `✅ Pris bekræftet: ${driverPrice} DKK. Tak for din ærlighed!` : `✅ Price confirmed: ${driverPrice} DKK. Thank you for your honesty!`);
     sendRatingButtons(phone, rideId).catch(() => {});
   } else {
@@ -888,6 +907,77 @@ async function handleRideHistory(phone: string, msg: string) {
   }
 }
 
+async function fetchPickupEtaMinutes(pickupLat: number, pickupLon: number, vehicleTypeId: number): Promise<number | null> {
+  try {
+    const base = 'http://localhost:3000';
+    const res = await fetch(`${base}/api/vehicle-selection`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-internal-api-key': getInternalApiKey(),
+      },
+      body: JSON.stringify({ pickupLat, pickupLon, vehicleTypeId, maxVehicles: 3 }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data?.ok) return null;
+    const eta = Number(data.closestEtaMinutes);
+    return Number.isFinite(eta) && eta > 0 ? Math.ceil(eta) : null;
+  } catch (e) {
+    logWAError('pickup_eta_fetch_failed', e);
+    return null;
+  }
+}
+
+async function sendPickupEtaMessage(s: BotSession, phone: string, lang: 'ar' | 'dk' | 'en'): Promise<boolean> {
+  const rawPickup = s.collected.pickupAddress || '';
+  if (!rawPickup) return false;
+
+  const uid = s.userId || null;
+  let userSavedAddress = '';
+  if (uid) {
+    try {
+      const u = await prisma.user.findUnique({ where: { id: uid }, select: { address: true } });
+      if (u) userSavedAddress = u.address || '';
+    } catch {}
+  }
+
+  const pickupResolved = await resolveAddress(rawPickup, uid, userSavedAddress, s.collected['_sharedLat'], s.collected['_sharedLon']);
+  if (!pickupResolved) return false;
+
+  let vid: number | undefined;
+  if (s.collected.vehicleTypePreference || s.collected.passengerCount) {
+    const result = await resolveVehicleType(s.collected.vehicleTypePreference || '', { passengerCount: s.collected.passengerCount, hasLuggage: s.collected.hasLuggage });
+    if (result.vt) vid = result.vt.id;
+  }
+  if (!vid && s.collected.vehicleTypeId) vid = Number(s.collected.vehicleTypeId);
+  if (!vid) {
+    const defaultVt = await (prisma as any).vehicleType.findFirst({ where: { active: true }, orderBy: { id: 'asc' }, select: { id: true } });
+    if (defaultVt) vid = defaultVt.id;
+  }
+  if (!vid) vid = 1;
+
+  const eta = await fetchPickupEtaMinutes(pickupResolved.lat, pickupResolved.lon, vid);
+
+  if (eta != null) {
+    const text = lang === 'ar'
+      ? `🚗 أقرب سيارة متاحة ستصل إليك خلال حوالي ${eta} دقيقة.`
+      : lang === 'dk'
+        ? `🚗 Den nærmeste ledige bil ankommer om cirka ${eta} minutter.`
+        : `🚗 The nearest available car will arrive in about ${eta} minutes.`;
+    await sendWA(phone, text);
+  } else {
+    const text = lang === 'ar'
+      ? '⚠️ لا توجد سيارات متاحة حالياً بالقرب منك.'
+      : lang === 'dk'
+        ? '⚠️ Ingen ledige biler i nærheden lige nu.'
+        : '⚠️ No available cars nearby right now.';
+    await sendWA(phone, text);
+  }
+
+  return true;
+}
+
 async function computePriceEstimate(s: BotSession): Promise<{ price: number; distance: number; vtName: string; minimumApplied: boolean; originalPrice: number } | null> {
   const rawPickup = s.collected.pickupAddress || '';
   const rawDropoff = s.collected.dropoffAddress || '';
@@ -957,8 +1047,8 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
 
   let vtName = 'Standard';
   let vid: number | undefined;
-  if (s.collected.vehicleTypePreference) {
-    const result = await resolveVehicleType(s.collected.vehicleTypePreference, { passengerCount: s.collected.passengerCount, hasLuggage: s.collected.hasLuggage });
+  if (s.collected.vehicleTypePreference || s.collected.passengerCount) {
+    const result = await resolveVehicleType(s.collected.vehicleTypePreference || '', { passengerCount: s.collected.passengerCount, hasLuggage: s.collected.hasLuggage });
     if (result.vt) {
       vid = result.vt.id;
       vtName = result.vt.title;
@@ -1019,12 +1109,20 @@ async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | '
 
     try {
       const baseUrl = process.env.PUBLIC_BASE_URL || 'http://localhost:3000';
-      const { url } = await createWhatsAppPaymentSession({
+      const { url, sessionId } = await createWhatsAppPaymentSession({
         bookingId: book.id!,
         amount: book.price!,
         userId: s.userId!,
+        userPhone: phone,
         baseUrl,
       });
+
+      // Store the checkout session id so the confirmation page can verify and
+      // record the payment even if the Stripe webhook is delayed or missed.
+      await (prisma as any).ride.update({
+        where: { id: book.id! },
+        data: { paymentRef: sessionId },
+      }).catch(() => {});
 
       await sendWA(phone, MSG.bookingCard(book.id!, book.vtName!, resolvedFrom, resolvedTo, book.price!, url, lang, resolvedStop));
     } catch (e) {
@@ -1128,29 +1226,16 @@ async function resolveVehicleType(input: string, opts?: { passengerCount?: strin
     if (vt) return { vt, note: '' };
   }
 
-  // Explicit luxury/limo
+  // Explicit luxury/limo (always respected)
   if (/(\blimo\b|limousine|luksus|lux|luxury|لوكس|فخم|فخمة|لكزس)/i.test(text)) {
     const vt = byKey('LIMO');
     if (vt) return { vt, note: '' };
   }
 
-  // Explicit van
-  if (/(\bvan\b|minibus|minivan|varevogn|فان|باص|ميكروباص)/i.test(text)) {
-    const vt = byKey('VAN');
-    if (vt) return { vt, note: '' };
-  }
-
-  // Explicit sedan (only valid for ≤4 passengers without luggage)
-  if (/(\bsedan\b|\bcar\b|\bbil\b|سيارة|عادية|سياره|standard|normal|almindelig|personbil)/i.test(text)) {
-    if (mentionsLuggage || (pax !== null && pax >= 5)) {
-      // fall through to passenger/luggage decision rules below
-    } else {
-      const vt = byKey('SEDAN5');
-      if (vt) return { vt, note: '' };
-    }
-  }
-
-  // Decision rules based on passenger count + luggage
+  // Decision rules based on passenger count + luggage take precedence over
+  // generic vehicle keywords, because the passenger count reliably determines
+  // the right capacity. The AI occasionally mislabels (e.g. "van" for 5 people
+  // with no luggage), so when a count is present we trust the count + luggage.
   if (pax !== null) {
     if (pax >= 7) {
       const van = byKey('VAN');
@@ -1171,6 +1256,18 @@ async function resolveVehicleType(input: string, opts?: { passengerCount?: strin
     }
     const sedan = byKey('SEDAN5');
     if (sedan) return { vt: sedan, note: '' };
+  }
+
+  // Explicit van
+  if (/(\bvan\b|minibus|minivan|varevogn|فان|باص|ميكروباص)/i.test(text)) {
+    const vt = byKey('VAN');
+    if (vt) return { vt, note: '' };
+  }
+
+  // Explicit sedan
+  if (/(\bsedan\b|\bcar\b|\bbil\b|سيارة|عادية|سياره|standard|normal|almindelig|personbil)/i.test(text)) {
+    const vt = byKey('SEDAN5');
+    if (vt) return { vt, note: '' };
   }
 
   // Fallback hint match
@@ -1352,14 +1449,14 @@ async function doCreateBooking(
 
   let vid = 1;
   if (c.vehicleTypeId) vid = Number(c.vehicleTypeId);
-  else if (c.vehicleTypePreference) {
-    const result = await resolveVehicleType(c.vehicleTypePreference, { passengerCount: c.passengerCount, hasLuggage: c.hasLuggage });
+  else if (c.vehicleTypePreference || c.passengerCount) {
+    const result = await resolveVehicleType(c.vehicleTypePreference || '', { passengerCount: c.passengerCount, hasLuggage: c.hasLuggage });
     if (result.vt) {
       vid = result.vt.id;
       c.vehicleTypeName = result.vt.title;
       // Store note for feedback in session (optional)
       if (result.note) c._vtNote = result.note;
-    } else {
+    } else if (c.vehicleTypePreference) {
       // Fallback: try contains match on title
       const vt = await (prisma as any).vehicleType.findFirst({
         where: { active: true, title: { contains: c.vehicleTypePreference } },
@@ -2220,7 +2317,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     touchSession(s);
 
     // Check if all required fields are collected → show summary directly
-    if (s.collected.pickupAddress && s.collected.dropoffAddress && s.collected.pickupTime && s.collected.vehicleTypePreference && s.collected.paymentPreference) {
+    if (s.collected.pickupAddress && s.collected.dropoffAddress && s.collected.pickupTime && (s.collected.vehicleTypePreference || s.collected.passengerCount || s.collected.vehicleTypeId) && s.collected.paymentPreference) {
       s.collected['_awaitingConfirm'] = 'true';
       touchSession(s);
       const estimate = await computePriceEstimate(s);
@@ -2390,7 +2487,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
   }
 
   // Enforce stop address step: if dropoff is collected but stop not asked, remove next fields to force AI to ask
-  if (s.collected.dropoffAddress && !s.collected.stopAddress && s.collected.pickupTime && !s.collected.vehicleTypePreference && !s.collected.paymentPreference) {
+  if (s.collected.dropoffAddress && !s.collected.stopAddress && s.collected.pickupTime && !s.collected.vehicleTypePreference && !s.collected.passengerCount && !s.collected.vehicleTypeId && !s.collected.paymentPreference) {
     delete s.collected.pickupTime;
     delete s.collected.pickupTimeISO;
   }
@@ -2402,6 +2499,17 @@ async function handleMessage(phone: string, text: string, contactName: string) {
   // Language tracking - detect and store
   const detectedLang = ai.language || 'en';
   s.collected['_language'] = detectedLang;
+
+  // Once the pickup address is known, tell the customer the estimated arrival
+  // time of the nearest available car (respecting driver preferences) before
+  // they confirm the booking. Runs once per booking flow.
+  if (s.collected.pickupAddress && !s.collected['_pickupEtaSent']) {
+    const etaSent = await sendPickupEtaMessage(s, phone, detectedLang === 'ar' ? 'ar' : detectedLang === 'dk' ? 'dk' : 'en');
+    if (etaSent) {
+      s.collected['_pickupEtaSent'] = 'true';
+      touchSession(s);
+    }
+  }
 
   // ---- Route by AI action ----
   switch (ai.action) {
@@ -2484,6 +2592,26 @@ async function handleMessage(phone: string, text: string, contactName: string) {
 
     // ===== BOOKING: Show Summary =====
     case 'show_summary': {
+      // Defensive: never show a summary without a payment method. If the AI
+      // skipped the payment question, ask for it here instead.
+      if (!s.collected.paymentPreference) {
+        s.stage = 'payment';
+        touchSession(s);
+        const payButtons: { id: string; title: string }[] = detectedLang === 'ar'
+          ? [{ id: 'meter', title: 'عداد (كاش)' }, { id: 'fixed', title: 'بطاقة (أونلاين)' }]
+          : detectedLang === 'dk'
+            ? [{ id: 'meter', title: 'Taxameter (Kontant)' }, { id: 'fixed', title: 'Kort (Online)' }]
+            : [{ id: 'meter', title: 'Meter (Cash)' }, { id: 'fixed', title: 'Card (Online)' }];
+        const ft = detectedLang === 'ar' ? 'اختر طريقة الدفع' : detectedLang === 'dk' ? 'Vælg betalingsmetode' : 'Choose payment method';
+        const askPay = detectedLang === 'ar'
+          ? 'قبل التأكيد، كيف تريد الدفع؟'
+          : detectedLang === 'dk'
+            ? 'Hvordan vil du betale?'
+            : 'How would you like to pay?';
+        await sendWAButtons(phone, askPay, payButtons, ft);
+        return;
+      }
+
       s.stage = 'payment';
       s.collected['_awaitingConfirm'] = 'true';
       touchSession(s);
