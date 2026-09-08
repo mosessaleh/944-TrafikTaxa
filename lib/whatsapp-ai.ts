@@ -12,6 +12,15 @@ function sanitizeFieldForPrompt(value: string): string {
     .trim();
 }
 
+function sanitizeUserMessage(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\\n/g, ' ')
+    .replace(/[\p{Cc}\p{Cs}\p{Cf}]/gu, '')
+    .substring(0, MAX_USER_MSG_LENGTH)
+    .trim();
+}
+
 let openai: OpenAI | null = null;
 
 function getClient(): OpenAI {
@@ -46,6 +55,8 @@ export interface AIResponse {
     pickupTimeISO?: string;
     vehicleTypePreference?: string;
     vehicleTypeId?: number;
+    passengerCount?: string;
+    hasLuggage?: string;
     paymentPreference?: string;
   };
   missingFields: string[];
@@ -79,6 +90,8 @@ function buildSystemPrompt(
     c.stopAddress ? `stop=${sf(c.stopAddress)}` : '',
     c.pickupTime ? `time=${sf(c.pickupTime)}` : '',
     c.vehicleTypePreference ? `vehicle=${sf(c.vehicleTypePreference)}` : '',
+    c.passengerCount ? `passengers=${sf(c.passengerCount)}` : '',
+    c.hasLuggage ? `luggage=${sf(c.hasLuggage)}` : '',
     c._language ? `lang=${sf(c._language)}` : '',
   ].filter(Boolean).join(' | ');
 
@@ -88,11 +101,18 @@ function buildSystemPrompt(
 
   return `944 Trafik taxi (DK). Stage=${currentStage}. ${userExists ? 'Registered' : 'NEW'}. Data: ${collectedStr || 'none'}
 ${regFlow}
-${userExists ? `Vehicles (show user-friendly names, NEVER raw keys):
-- "Standard Car (4 pax)" — limited luggage
-- "Large Car (6-7 pax)" — good for groups/luggage
-- "Van (8 pax)" — best for lots of luggage
-- "Luxury Car (4 pax)" — premium
+${userExists ? `Vehicles — passenger capacities EXCLUDE the driver:
+- "Standard Car (4 pax)" — 4 passengers, limited luggage → SEDAN5
+- "Large Car (7 seats)" — 6 passengers NO luggage, or 4 passengers WITH luggage → SEVEN_NO_BAG
+- "Van (8 seats)" — 7 passengers (or fewer with lots of luggage) → VAN
+- "Luxury Car (4 pax)" — 3 passengers, premium → LIMO
+
+DECISION RULES (apply whenever the user states a passenger count and/or luggage):
+- 7+ passengers → VAN
+- 5-6 passengers: lots of luggage → VAN, otherwise → SEVEN_NO_BAG
+- 1-4 passengers: lots of luggage → SEVEN_NO_BAG, otherwise → SEDAN5
+- "luxury"/"limo"/"لكزس" request → LIMO
+
 Payment: "meter" = cash/taxameter. "fixed" = card/Stripe prepayment.
 
 ═══ PRIMARY RULE: EXTRACT ALL FIELDS FROM EVERY MESSAGE ═══
@@ -131,10 +151,10 @@ DANISH:
   "jeg betaler med taxameter" / "kontant" / "kash" → paymentPreference="meter"
   "jeg betaler med kort" / "dankort" → paymentPreference="fixed"
   "jeg betaler i bilen" / "jeg betaler i taxaen" → paymentPreference="meter"
-  "personbil" / "almindelig bil" / "standard" → vehicleTypePreference="SEDAN5"
-  "stor bil" / "6-7 personer" → vehicleTypePreference="SEVEN_NO_BAG"
-  "van" / "varevogn" / "8 personer" → vehicleTypePreference="VAN"
-  "luksus" / "limousine" / "limo" → vehicleTypePreference="LIMO"
+  "personbil" / "almindelig bil" / "standard" → SEDAN5 (only if ≤4 passengers and no luggage)
+  "stor bil" → collect passengerCount + hasLuggage, then apply DECISION RULES (5-6 no luggage → SEVEN_NO_BAG, 7+ or 5-6 with luggage → VAN)
+  "van" / "varevogn" / "8 personer" → VAN
+  "luksus" / "limousine" / "limo" → LIMO
 ENGLISH:
   "from X to Y" → pickupAddress=X, dropoffAddress=Y
   "from X to Y then/after/and then to Z" → pickupAddress=X, stopAddress=Y, dropoffAddress=Z
@@ -144,7 +164,7 @@ ENGLISH:
   "tomorrow" → pickupTime="tomorrow TIME", compute pickupTimeISO
   "on Monday/Tuesday/Wednesday/Thursday/Friday/Saturday/Sunday" → compute next occurrence
   "at 8am"/"at 3pm"/"at 10:30" → extract time
-  "standard"/"normal"/"4 pax"→SEDAN5, "large"/"6-7"→SEVEN_NO_BAG, "van"/"8"→VAN, "luxury"/"limo"→LIMO
+  "standard"/"normal"/"4 pax"→SEDAN5 (only if ≤4 passengers and no luggage), "large"/"big"/"6-7"→collect passengerCount+hasLuggage then apply DECISION RULES, "van"/"8"→VAN, "luxury"/"limo"→LIMO
 ARABIC:
   "من X إلى Y" → pickupAddress=X, dropoffAddress=Y
   "من X إلى Y ثم/وبعدين/وبعدها إلى Z" → pickupAddress=X, stopAddress=Y, dropoffAddress=Z
@@ -155,7 +175,15 @@ ARABIC:
   "بعد بكرا"/"بعد غد" → pickupTime="day after tomorrow TIME"
   "السبت/الأحد/الاثنين/الثلاثاء/الأربعاء/الخميس/الجمعة" → compute next occurrence
   "الساعة 8"/"الساعة 3"/"الساعة 10:30" → extract time
-  "سيارة"/"عادية"/"صغيرة"/"4"→SEDAN5, "كبيرة"/"6-7"/"فان"/"8"→VAN, "لكزس"/"لوكس"/"فاخرة"→LIMO
+  "سيارة"/"عادية"/"صغيرة"/"4"→SEDAN5 (فقط إذا ≤4 ركاب وبدون أمتعة)، "كبيرة"/"6-7"→اجمع عدد الركاب والأمتعة ثم طبّق قواعد القرار (5-6 بدون أمتعة→SEVEN_NO_BAG، 7+ أو 5-6 مع أمتعة→VAN)، "فان"/"8"→VAN، "لكزس"/"لوكس"/"فاخرة"→LIMO
+
+═══ PASSENGERS & LUGGAGE ═══
+Extract these fields when the user mentions them:
+• passengerCount: the number of people riding. Patterns: "6 people"/"6 personer"/"6 ركاب"/"6 أشخاص"/"we are 6"/"vi er 6"/"إحنا 6"/"نحن 6". For a range like "5-6" use the higher number.
+• hasLuggage: "yes" if the user mentions luggage/bags ("baggage"/"luggage"/"kuffert"/"taske"/"حقائب"/"شنط"/"أغراض"/"امتعة"), otherwise leave unset.
+Use the DECISION RULES above to set vehicleTypePreference from passengerCount + hasLuggage.
+
+⚠️ AMBIGUOUS "big/large/stor/كبيرة" WITHOUT a passenger count: do NOT set vehicleTypePreference yet. Set action="ask_question" and ask the user: "How many passengers are you, and do you have luggage?" so you can choose between the Large Car (6 passengers, no luggage) and the Van (7 passengers / luggage).
 
 EXAMPLE — User sends: "Jeg vil have en taxa fra Parkalle 21, 3600 Frederikssund til Frederikssund station, personbil, nu, kontant"
   → extracted: pickupAddress="Parkalle 21, 3600 Frederikssund", dropoffAddress="Frederikssund station", pickupTime="now", vehicleTypePreference="SEDAN5", paymentPreference="meter"
@@ -172,7 +200,12 @@ Ask ONE question per reply. Never ask about something the user already provided.
 2. dropoffAddress ← required. Same validation.
 3. stopAddress ← ALWAYS ask. Do NOT skip this step. Ask "Any stop along the way?" If user says no/skip/nej/لا → set stopAddress="none".
 4. pickupTime ← required. Accept "now"/"nu"/"الآن" or specific date/time.
-5. vehicleTypePreference ← required. Show the 4 options as numbered list. Use action="ask_question".
+5. vehicleTypePreference ← required. Show the 4 options as a numbered list with clear capacity/luggage details:
+   1. Standard Car — 4 passengers, limited luggage
+   2. Large Car — 6 passengers WITHOUT luggage, or 4 passengers WITH luggage
+   3. Van — 7 passengers, or fewer with lots of luggage
+   4. Luxury Car — premium
+   Use action="ask_question". If the user only says "large"/"big"/"كبيرة" without a passenger count, ask for the passenger count and luggage before finalizing.
 6. paymentPreference ← required. Use action="ask_payment".
 
 ═══ BOOKING FINAL STEP ═══
@@ -202,7 +235,7 @@ RULES:
 - If user asks about non-taxi topics: politely decline, action="show_menu".
 - Be concise. 1-2 sentences max.
 
- JSON: {"action":"ask_question"|"ask_payment"|"show_summary"|"confirm_booking"|"confirm_registration"|"show_menu"|"show_help","reply":"...","language":"ar"|"dk"|"en","collected":{"fullName":null,"firstName":null,"lastName":null,"email":null,"address":null,"pickupAddress":null,"dropoffAddress":null,"stopAddress":null,"pickupTime":null,"pickupTimeISO":null,"vehicleTypePreference":null,"vehicleTypeId":null,"paymentPreference":null},"missingFields":[],"contextNote":null}`;
+ JSON: {"action":"ask_question"|"ask_payment"|"show_summary"|"confirm_booking"|"confirm_registration"|"show_menu"|"show_help","reply":"...","language":"ar"|"dk"|"en","collected":{"fullName":null,"firstName":null,"lastName":null,"email":null,"address":null,"pickupAddress":null,"dropoffAddress":null,"stopAddress":null,"pickupTime":null,"pickupTimeISO":null,"vehicleTypePreference":null,"vehicleTypeId":null,"passengerCount":null,"hasLuggage":null,"paymentPreference":null},"missingFields":[],"contextNote":null}`;
 }
 
 // ========================
@@ -240,7 +273,7 @@ export async function processMessage(params: {
 }): Promise<AIResponse> {
   const { userMessage, userExists, stage, collected, chatHistory } = params;
 
-  const safeMessage = sanitizeFieldForPrompt(userMessage).substring(0, MAX_USER_MSG_LENGTH);
+  const safeMessage = sanitizeUserMessage(userMessage);
 
   const messages = buildHistory(userExists, stage, collected, chatHistory);
   messages.push({ role: 'user', content: safeMessage });
@@ -307,6 +340,8 @@ function normalizeResponse(raw: any): AIResponse {
       pickupTimeISO: cleanStr(raw.collected?.pickupTimeISO),
       vehicleTypePreference: cleanStr(raw.collected?.vehicleTypePreference),
       vehicleTypeId: typeof raw.collected?.vehicleTypeId === 'number' ? raw.collected.vehicleTypeId : undefined,
+      passengerCount: cleanStr(raw.collected?.passengerCount),
+      hasLuggage: cleanStr(raw.collected?.hasLuggage),
       paymentPreference: cleanStr(raw.collected?.paymentPreference),
     },
     missingFields: Array.isArray(raw.missingFields) ? raw.missingFields : [],

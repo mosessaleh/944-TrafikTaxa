@@ -2,10 +2,10 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { verify } from 'jsonwebtoken';
 import { prisma } from '@/lib/db';
-import { hashPassword } from '@/lib/auth';
+import { hashPassword, revokeUserSessions } from '@/lib/auth';
 import { requireAuthSecret } from '@/lib/security-config';
 
-const Schema = z.object({ token: z.string().min(10), password: z.string().min(8) });
+const Schema = z.object({ token: z.string().min(10), password: z.string().min(8).regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/, 'Password must contain uppercase, lowercase, and a number') });
 
 export async function POST(req: Request){
   try {
@@ -52,13 +52,7 @@ export async function POST(req: Request){
     });
 
     // Invalidate all existing sessions after password reset
-    // Note: No Session model exists in schema - user sessions are stateless JWT.
-    await prisma.tokenBlacklist.create({
-      data: {
-        jti: `pwd_reset:${u.id}:${Date.now()}`,
-        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-      }
-    }).catch(() => {});
+    await revokeUserSessions(u.id);
 
     return NextResponse.json({ ok: true, message: 'Password reset successfully' });
   } catch (error: any) {

@@ -1,5 +1,5 @@
 import { prisma } from '@/lib/db';
-import { sendWAText, sendWAButtons } from '@/lib/wa-client';
+import { sendWAText, sendWAButtons, sendWAList } from '@/lib/wa-client';
 import { getUserSession, createSession, touchSession } from '@/lib/wa-sessions';
 import { logWAError } from '@/lib/wa-logger';
 import OpenAI from 'openai';
@@ -38,11 +38,6 @@ const MSG = {
     ar: '⭐ *قيّم السائق*\n\nكيف كانت تجربتك في الرحلة #RIDE؟\nالرجاء تقييم السائق من 1 إلى 5 نجوم:',
     dk: '⭐ *Bedøm din chauffør*\n\nHvordan var din oplevelse på tur #RIDE?\nBedøm venligst fra 1 til 5 stjerner:',
     en: '⭐ *Rate your driver*\n\nHow was your experience on ride #RIDE?\nPlease rate from 1 to 5 stars:',
-  },
-  highStarsLabel: {
-    ar: 'تقييم إيجابي:',
-    dk: 'Positive bedømmelser:',
-    en: 'High ratings:',
   },
   thankYou5: {
     ar: '⭐ *شكراً لتقييمك!*\n\nقمت بتقييم الرحلة #RIDE بـ 5/5 نجوم.\nنقدر ملاحظاتك! 🚕',
@@ -124,14 +119,16 @@ function t(key: keyof typeof MSG, lang: Lang, replacements?: Record<string, stri
 export async function sendRatingButtons(phone: string, rideId: number) {
   const lang = await getLang(phone);
   const msgBody = t('ratePrompt', lang, { '#RIDE': String(rideId) });
-  sendWAButtons(phone, msgBody, [
-    { id: `rate_4_${rideId}`, title: '⭐⭐⭐⭐' },
-    { id: `rate_5_${rideId}`, title: '⭐⭐⭐⭐⭐' },
-  ]).catch(() => {});
-  sendWAButtons(phone, t('highStarsLabel', lang), [
-    { id: `rate_1_${rideId}`, title: '⭐' },
-    { id: `rate_2_${rideId}`, title: '⭐⭐' },
-    { id: `rate_3_${rideId}`, title: '⭐⭐⭐' },
+  sendWAList(phone, msgBody, [
+    {
+      rows: [
+        { id: `rate_1_${rideId}`, title: '⭐', description: '1' },
+        { id: `rate_2_${rideId}`, title: '⭐⭐', description: '2' },
+        { id: `rate_3_${rideId}`, title: '⭐⭐⭐', description: '3' },
+        { id: `rate_4_${rideId}`, title: '⭐⭐⭐⭐', description: '4' },
+        { id: `rate_5_${rideId}`, title: '⭐⭐⭐⭐⭐', description: '5' },
+      ],
+    },
   ]).catch(() => {});
 }
 

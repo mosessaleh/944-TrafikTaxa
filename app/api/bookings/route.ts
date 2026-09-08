@@ -11,6 +11,7 @@ import { assessBookingRisk, updateBookingRisk } from '@/lib/risk-assessment';
 import { calculateDistance } from '@/lib/distance';
 import { authorizeCardPayment } from '@/lib/payment-processor';
 import { notifyBookingConfirmedUnified } from '@/lib/notification-service';
+import { getInternalApiKey } from '@/lib/internal-api';
 
 const prismaAny = prisma as any;
 
@@ -703,10 +704,12 @@ export async function POST(request: NextRequest) {
           select: { id: true, token: true, provider: true, type: true }
         });
 
-        console.log(`[DEBUG] Payment method details:`, paymentMethodDetails);
+        if (process.env.NODE_ENV !== 'production') {
+          console.log(`[DEBUG] Payment method resolved for booking ${booking.id}: id=${paymentMethodDetails?.id}, provider=${paymentMethodDetails?.provider}, type=${paymentMethodDetails?.type}`);
+        }
 
         if (!paymentMethodDetails || paymentMethodDetails.provider !== 'stripe') {
-          console.error(`[DEBUG] Invalid payment method for booking ${booking.id}: ${JSON.stringify(paymentMethodDetails)}`);
+          console.error(`[DEBUG] Invalid payment method for booking ${booking.id}: id=${paymentMethodDetails?.id}, provider=${paymentMethodDetails?.provider}`);
         } else {
           // Authorize the payment (reserve funds)
           const authResult = await authorizeCardPayment(booking, paymentMethodDetails);
@@ -751,7 +754,7 @@ export async function POST(request: NextRequest) {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
-                    'x-internal-api-key': process.env.INTERNAL_API_KEY || ''
+                    'x-internal-api-key': getInternalApiKey()
                   },
                   body: JSON.stringify({
                     pickupLat: startLatLon.lat,

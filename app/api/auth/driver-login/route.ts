@@ -18,6 +18,7 @@ export async function POST(req: NextRequest){
         id: true,
         drPass: true,
         isActive: true,
+        car: true,
         company: {
           select: {
             comStatus: true
@@ -35,10 +36,36 @@ export async function POST(req: NextRequest){
       return NextResponse.json({ ok:false, error:'Invalid credentials' }, { status: 401 });
     }
 
+    // Derive the driver's numeric vehicle type id from their assigned car so the
+    // driver app can report the correct type when joining the dispatch socket.
+    let vehicleTypeId = 1;
+    if (driver.car) {
+      try {
+        const vehicle = await prisma.comVehicles.findFirst({
+          where: { regNumber: driver.car },
+          select: { vehicleType: true }
+        });
+        if (vehicle?.vehicleType) {
+          const vt = await prisma.vehicleType.findFirst({
+            where: { key: vehicle.vehicleType },
+            select: { id: true }
+          });
+          if (vt) vehicleTypeId = vt.id;
+        }
+      } catch {}
+    }
+
     const token = signToken({ id: driver.id, driverId: driver.id, type: 'driver' });
     await setSessionCookie(token);
 
-    return NextResponse.json({ ok:true, message:'Logged in successfully' });
+    return NextResponse.json({
+      ok: true,
+      message: 'Logged in successfully',
+      driver: {
+        id: driver.id,
+        vehicleTypeId
+      }
+    });
   }catch(e:any){
     const errorMessage = process.env.NODE_ENV === 'production' ? 'Login failed' : (e?.message || 'Invalid');
     return NextResponse.json({ ok:false, error: errorMessage }, { status:400 });

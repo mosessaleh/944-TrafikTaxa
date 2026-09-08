@@ -10,10 +10,12 @@ import {
   Download,
   Filter,
   MoreHorizontal,
+  Phone,
   RefreshCw,
   Search,
   Send,
   User,
+  UserX,
   X,
   XCircle,
 } from 'lucide-react';
@@ -80,17 +82,27 @@ export default function AdminBookings() {
     if (hash && groups[hash]) setCurrentTab(hash);
   }, [groups]);
 
+  const isSearching = Boolean(searchTerm.trim());
+
   const filteredList = useMemo(() => {
-    return groups[currentTab].filter((ride: any) => {
+    // When a search term is present, search across ALL bookings (not just the
+    // current tab) so a ride number can be found immediately from any tab.
+    const base = isSearching ? rides : groups[currentTab];
+    return base.filter((ride: any) => {
       const term = searchTerm.trim().toLowerCase();
       const fullName = `${ride.user?.firstName || ''} ${ride.user?.lastName || ''}`.toLowerCase();
+
+      // Numeric terms are treated as an exact ride-number lookup; text terms
+      // match name/email/phone/addresses partially.
+      const isNumeric = /^\d+$/.test(term);
       const matchesSearch = !term ||
-        String(ride.id).includes(term) ||
-        fullName.includes(term) ||
-        String(ride.user?.email || '').toLowerCase().includes(term) ||
-        String(ride.user?.phone || '').toLowerCase().includes(term) ||
-        String(ride.pickupAddress || '').toLowerCase().includes(term) ||
-        String(ride.dropoffAddress || '').toLowerCase().includes(term);
+        (isNumeric
+          ? String(ride.id) === term
+          : (fullName.includes(term) ||
+             String(ride.user?.email || '').toLowerCase().includes(term) ||
+             String(ride.user?.phone || '').toLowerCase().includes(term) ||
+             String(ride.pickupAddress || '').toLowerCase().includes(term) ||
+             String(ride.dropoffAddress || '').toLowerCase().includes(term)));
 
       const created = new Date(ride.createdAt);
       const today = new Date();
@@ -102,7 +114,7 @@ export default function AdminBookings() {
       const matchesStatus = statusFilter === 'all' || ride.status === statusFilter;
       return matchesSearch && matchesDate && matchesStatus;
     });
-  }, [currentTab, dateFilter, groups, searchTerm, statusFilter]);
+  }, [currentTab, dateFilter, groups, rides, searchTerm, statusFilter, isSearching]);
 
   const stats = useMemo(() => {
     const today = new Date().toDateString();
@@ -190,12 +202,37 @@ export default function AdminBookings() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, action }),
     });
+    const body = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
       alert(body.error || 'Action failed');
       return;
     }
     await mutate();
+
+    if (action === 'UNASSIGN') {
+      // Reflect the unassigned state in the open details modal
+      if (body?.ride) {
+        setSelectedRide((prev: any) => (prev && prev.id === id
+          ? { ...prev, driverId: null, car: null, driver: null, status: body.ride.status, explanation: body.ride.explanation }
+          : prev));
+      }
+      const assignNew = confirm(
+        `${t('admin.bookings.removeDriver')} ✅\n${body?.message || ''}\n\n${t('admin.bookings.assignNewDriverPrompt')}`
+      );
+      if (assignNew) {
+        const updatedRide = selectedRide && selectedRide.id === id
+          ? { ...selectedRide, driverId: null, car: null, driver: null, status: 'CONFIRMED' }
+          : (body?.ride || { id });
+        openDispatchModal(updatedRide);
+      } else {
+        setSelectedRide(null);
+      }
+      return;
+    }
+
+    if (body?.message) {
+      alert(body.message);
+    }
     setSelectedRide(null);
   }
 
@@ -295,9 +332,18 @@ export default function AdminBookings() {
             <input
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder={`${t('admin.common.search')}...`}
-              className="h-10 w-full rounded-md border border-gray-200 bg-white pl-9 pr-3 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+              placeholder={`${t('admin.common.search')} (${t('admin.bookings.bookingId')} / ${t('admin.bookings.customer')})...`}
+              className="h-10 w-full rounded-md border border-gray-200 bg-white pl-9 pr-9 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
             />
+            {searchTerm && (
+              <button
+                onClick={() => setSearchTerm('')}
+                aria-label={t('admin.common.clear')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 flex h-6 w-6 items-center justify-center rounded text-gray-400 hover:bg-gray-100 hover:text-gray-600"
+              >
+                <X size={14} />
+              </button>
+            )}
           </div>
           <div className="flex flex-col gap-2 sm:flex-row">
             <FilterSelect value={dateFilter} onChange={setDateFilter} icon={<Calendar size={15} />}>
@@ -314,6 +360,18 @@ export default function AdminBookings() {
             </FilterSelect>
           </div>
         </div>
+
+        {isSearching && (
+          <div className="flex items-center justify-between border-b border-blue-100 bg-blue-50 px-4 py-2">
+            <span className="text-xs font-medium text-blue-800">
+              {t('admin.bookings.searchAllHint', 'Searching all bookings')}
+              {' · '}{filteredList.length} {t('admin.bookings.results', 'results')}
+            </span>
+            <button onClick={() => { setSearchTerm(''); setDateFilter('all'); setStatusFilter('all'); }} className="text-xs font-medium text-blue-700 hover:text-blue-900">
+              {t('admin.common.clearFilters')}
+            </button>
+          </div>
+        )}
 
         {selectedBookings.length > 0 && (
           <div className="flex flex-col gap-3 border-b border-blue-100 bg-blue-50 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
@@ -476,24 +534,40 @@ function FilterSelect({ value, onChange, icon, children }: { value: string; onCh
 }
 
 function QuickAction({ ride, t, onAction, onDispatch }: { ride: any; t: (path: string) => string; onAction: (id: number, action: string) => void; onDispatch: (ride: any) => void }) {
+  const hasDriver = Boolean(ride.driverId || ride.driver);
   const action = ride.status === 'PENDING'
     ? { key: 'CONFIRM', label: t('admin.common.confirm'), icon: <CheckCircle size={14} /> }
-    : ride.status === 'CONFIRMED'
-      ? { key: 'DISPATCH', label: t('admin.bookings.dispatch'), icon: <Send size={14} /> }
+    : ride.status === 'CONFIRMED' && !hasDriver
+      ? { key: 'DISPATCH', label: t('admin.bookings.assignDriver'), icon: <Send size={14} /> }
       : ['DISPATCHED', 'ONGOING', 'PICKED_UP'].includes(ride.status)
         ? { key: 'DELIVERED', label: t('admin.bookings.delivered'), icon: <CheckCircle size={14} /> }
         : null;
 
-  if (!action) return null;
+  const canUnassign = hasDriver && ['CONFIRMED', 'DISPATCHED', 'ONGOING'].includes(ride.status);
+
+  if (!action && !canUnassign) return null;
 
   return (
-    <button
-      onClick={() => action.key === 'DISPATCH' ? onDispatch(ride) : onAction(ride.id, action.key)}
-      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-blue-600 px-2.5 text-xs font-medium text-white hover:bg-blue-700"
-    >
-      {action.icon}
-      {action.label}
-    </button>
+    <div className="flex justify-end gap-2">
+      {action && (
+        <button
+          onClick={() => action.key === 'DISPATCH' ? onDispatch(ride) : onAction(ride.id, action.key)}
+          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-blue-600 px-2.5 text-xs font-medium text-white hover:bg-blue-700"
+        >
+          {action.icon}
+          {action.label}
+        </button>
+      )}
+      {canUnassign && (
+        <button
+          onClick={() => onAction(ride.id, 'UNASSIGN')}
+          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-red-200 bg-red-50 px-2.5 text-xs font-medium text-red-700 hover:bg-red-100"
+        >
+          <UserX size={14} />
+          {t('admin.bookings.removeDriver')}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -539,6 +613,33 @@ function BookingModal({ ride, t, language, onClose, onAction, onDispatch }: { ri
                   <div>{ride.user?.email || '-'}</div>
                   <div>{ride.user?.phone || '-'}</div>
                 </div>
+              </section>
+
+              <section className="rounded-lg border border-gray-200 p-4">
+                <h3 className="text-sm font-semibold text-gray-900">{t('admin.bookings.driver')}</h3>
+                {ride.driverId || ride.driver ? (
+                  <div className="mt-3 space-y-1.5 text-sm text-gray-600">
+                    <div className="flex items-center gap-2 font-medium text-gray-900">
+                      <User size={15} className="text-gray-400" />
+                      {driverName(ride)}
+                    </div>
+                    <div>{t('admin.bookings.driverId')}: #{ride.driver?.id ?? ride.driverId}</div>
+                    {driverPhone(ride) && (
+                      <div className="flex items-center gap-2">
+                        <Phone size={14} className="text-gray-400" />
+                        <a href={`tel:${driverPhone(ride)}`} className="text-blue-600 hover:underline">{driverPhone(ride)}</a>
+                      </div>
+                    )}
+                    {driverCar(ride) && <div>{t('admin.bookings.car')}: {driverCar(ride)}</div>}
+                    {ride.driver?.rating != null && <div>{t('admin.bookings.rating')}: {Number(ride.driver.rating).toFixed(2)}</div>}
+                    <div className="flex items-center gap-2">
+                      <span className={`h-2 w-2 rounded-full ${ride.driver?.isOnline ? 'bg-emerald-500' : 'bg-gray-300'}`} />
+                      <span>{ride.driver?.isOnline ? t('admin.bookings.online') : t('admin.bookings.offline')}</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-3 text-sm text-gray-400">{t('admin.bookings.noDriver')}</div>
+                )}
               </section>
             </div>
 
@@ -730,13 +831,20 @@ function ActionButton({ label, icon, onClick, danger = false }: { label: string;
 
 function getBookingActions(ride: any, t: (path: string) => string) {
   const actions: Array<{ key: string; label: string; Icon: any }> = [];
+  const hasDriver = Boolean(ride.driverId || ride.driver);
 
   if (ride.status === 'PENDING') {
     actions.push({ key: 'CONFIRM', label: t('admin.common.confirm'), Icon: CheckCircle });
   }
 
-  if (ride.status === 'CONFIRMED') {
-    actions.push({ key: 'DISPATCH', label: t('admin.bookings.dispatch'), Icon: Send });
+  // Assign a driver when the ride is confirmed but no driver is assigned yet
+  if (ride.status === 'CONFIRMED' && !hasDriver) {
+    actions.push({ key: 'DISPATCH', label: t('admin.bookings.assignDriver'), Icon: Send });
+  }
+
+  // Remove the current driver when assigned but the passenger hasn't been picked up
+  if (hasDriver && ['CONFIRMED', 'DISPATCHED', 'ONGOING'].includes(ride.status)) {
+    actions.push({ key: 'UNASSIGN', label: t('admin.bookings.removeDriver'), Icon: UserX });
   }
 
   if (ride.paymentStatus !== 'PAID' && !['CANCELED', 'REFUNDED'].includes(ride.status)) {
@@ -769,6 +877,20 @@ function getBookingActions(ride: any, t: (path: string) => string) {
 function displayName(ride: any) {
   const name = `${ride.user?.firstName || ''} ${ride.user?.lastName || ''}`.trim();
   return name || ride.passengerName || ride.riderName || '-';
+}
+
+function driverName(ride: any) {
+  const d = ride.driver;
+  const name = d ? `${d.drFname || ''} ${d.drLname || ''}`.trim() : '';
+  return name || '-';
+}
+
+function driverPhone(ride: any) {
+  return ride.driver?.drPhone || '';
+}
+
+function driverCar(ride: any) {
+  return ride.driver?.car || ride.car || '';
 }
 
 function formatStatus(status: string) {

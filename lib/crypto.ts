@@ -80,10 +80,25 @@ function requirePaymentTokenEncryptionKey() {
   }
 }
 
-// NOTE: scryptSync blocks the event loop. Consider refactoring to use async crypto.scrypt
-// with a worker pool for production deployments with high encrypt/decrypt volume.
+// NOTE: scryptSync blocks the event loop. To reduce the cost we cache derived
+// keys by (secret, salt). Each stored ciphertext embeds a unique salt, so the
+// cache mainly accelerates repeated decryptions of the same record. For high
+// throughput, refactor to async crypto.scrypt with a worker pool.
+const derivedKeyCache = new Map<string, Buffer>();
+const DERIVED_KEY_CACHE_MAX = 1000;
+
 function deriveKey(secret: string, salt: Buffer): Buffer {
-  return crypto.scryptSync(secret, salt, KEY_LENGTH);
+  const cacheKey = `${secret}:${salt.toString('hex')}`;
+  const cached = derivedKeyCache.get(cacheKey);
+  if (cached) return cached;
+
+  const key = crypto.scryptSync(secret, salt, KEY_LENGTH);
+
+  if (derivedKeyCache.size >= DERIVED_KEY_CACHE_MAX) {
+    derivedKeyCache.clear();
+  }
+  derivedKeyCache.set(cacheKey, key);
+  return key;
 }
 
 export function encryptCPR(plainCPR: string): string {
@@ -163,6 +178,7 @@ function decryptWithKey(value: string, secret: string): string {
 }
 
 export function encryptPaymentToken(token: string): string {
+  requirePaymentTokenEncryptionKey();
   const encrypted = encryptWithKey(token, PAYMENT_TOKEN_ENCRYPTION_KEY!);
   return `${PAYMENT_TOKEN_PREFIX}${encrypted}`;
 }
@@ -174,6 +190,7 @@ export function decryptPaymentToken(token: string): string {
   }
 
   try {
+    requirePaymentTokenEncryptionKey();
     return decryptWithKey(token.slice(PAYMENT_TOKEN_PREFIX.length), PAYMENT_TOKEN_ENCRYPTION_KEY!);
   } catch (error) {
     console.error('Payment token decryption failed:', error);

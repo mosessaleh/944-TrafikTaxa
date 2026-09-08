@@ -4,6 +4,7 @@ import { prisma } from "@/lib/db";
 import { CryptoPaymentSchema } from "@/lib/validation";
 import { notifyAdmin, notifyUserPaymentReceived } from "@/lib/notify";
 import { verify } from "jsonwebtoken";
+import { z } from "zod";
 
 const JWT_SECRET = getAuthSecret();
 const CRYPTO_PROCESSING_FEE_DKK = 25;
@@ -50,7 +51,10 @@ export async function POST(request: NextRequest) {
     }
 
     const raw = await request.json().catch(() => ({}));
-    const parsed = CryptoPaymentSchema.safeParse(raw);
+    // Require a transaction hash as proof of an attempted on-chain payment.
+    // The payment is recorded as "pending" and must be verified by an admin.
+    const ConfirmSchema = CryptoPaymentSchema.extend({ transactionHash: z.string().min(10) });
+    const parsed = ConfirmSchema.safeParse(raw);
     if (!parsed.success) {
       return NextResponse.json(
         { error: "Invalid payload", details: parsed.error.flatten() },
@@ -58,7 +62,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { symbol, walletId, network, address, amountDkk, amountCoin } = parsed.data;
+    const { symbol, walletId, network, address, amountDkk, amountCoin, transactionHash } = parsed.data;
     const url = new URL(request.url);
     const bookingIdParam = url.searchParams.get("booking_id") || raw.bookingId;
 
@@ -185,7 +189,8 @@ export async function POST(request: NextRequest) {
         address: wallet.address,
         amountDkk: submittedAmountDkk,
         amountCoin,
-        status: "confirmed",
+        // Recorded as pending: on-chain verification must be done by an admin.
+        status: "pending",
       },
     });
 
@@ -209,17 +214,19 @@ export async function POST(request: NextRequest) {
       await notifyUserPaymentReceived((me as any).email, (me as any).firstName, paymentDetails).catch(() => {});
     }
 
-    const subjectAdmin = "Crypto payment confirmed";
+    const subjectAdmin = "Crypto payment submitted (pending verification)";
     const htmlAdmin = `
       <div style="font-family:system-ui,-apple-system,Segoe UI,Roboto">
-        <h2>Crypto Payment Confirmed</h2>
+        <h2>Crypto Payment Submitted</h2>
         <p>User ID: ${me.id}${(me as any).email ? ` (${(me as any).email})` : ""}</p>
         <p>Symbol: ${wallet.symbol.toUpperCase()} - Network: ${wallet.network}</p>
         <p>Address: ${wallet.address}</p>
         <p>Amount: ${submittedAmountDkk} DKK (~ ${amountCoin} ${wallet.symbol.toUpperCase()})</p>
         <p>Includes processing fee: ${CRYPTO_PROCESSING_FEE_DKK} DKK</p>
+        <p>Transaction Hash: <code>${transactionHash}</code></p>
         <p>Payment ID: <code>${pay.id}</code></p>
         <p>Booking ID: <code>${bookingId}</code></p>
+        <p><strong>Action required:</strong> verify the transaction on-chain before confirming.</p>
       </div>
     `;
     await notifyAdmin(subjectAdmin, htmlAdmin).catch(() => {});

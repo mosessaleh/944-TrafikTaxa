@@ -6,7 +6,7 @@ import { processMessage } from '@/lib/whatsapp-ai';
 import { createWhatsAppPaymentSession } from '@/lib/stripe';
 import { sendWAText, sendWAButtons, sendWATemplate } from '@/lib/wa-client';
 
-const sendWA = (to: string, text: string) => sendWAText(to, text, true);
+const sendWA = (to: string, text: string) => sendWAText(to, text);
 import type { AIResponse } from '@/lib/whatsapp-ai';
 import type { BotSession } from '@/lib/wa-sessions';
 import { getUserSession, touchSession, resetSession, createSession } from '@/lib/wa-sessions';
@@ -17,6 +17,35 @@ import { safeEstimateDistance } from '@/lib/geocode-safe';
 import { handleRatingClick, handleRatingComplaintInput, handleComplaintConfirm, sendRatingButtons } from '@/lib/wa-rating';
 import { computePrice, computePriceWithDetails } from '@/lib/price';
 import { trackRegistrationCompleted, trackBookingCreated, trackBookingFailed } from '@/lib/wa-analytics';
+import { limitOrThrow } from '@/lib/rate-limit';
+
+// Idempotency guard: Meta may redeliver the same message. Track recently
+// processed message ids to avoid double-processing (double booking/charge).
+const processedMessageIds = new Map<string, number>();
+const MESSAGE_ID_TTL_MS = 5 * 60 * 1000;
+const MESSAGE_ID_MAX = 1000;
+
+function isDuplicateMessageId(msgId?: string): boolean {
+  if (!msgId) return false;
+  const now = Date.now();
+
+  if (processedMessageIds.has(msgId)) return true;
+
+  if (processedMessageIds.size >= MESSAGE_ID_MAX) {
+    for (const [id, ts] of processedMessageIds) {
+      if (now - ts > MESSAGE_ID_TTL_MS) processedMessageIds.delete(id);
+    }
+    if (processedMessageIds.size >= MESSAGE_ID_MAX) processedMessageIds.clear();
+  }
+  processedMessageIds.set(msgId, now);
+  return false;
+}
+
+const NEW_USER_PROMPT: Record<'ar' | 'dk' | 'en', string> = {
+  ar: '🚕 مرحباً بك في 944 ترافيك!\n\nيلزم التسجيل أولاً قبل الحجز.\nما هو اسمك الكامل؟ (الاسم الأول واسم العائلة)',
+  dk: '🚕 Velkommen til 944 Trafik!\n\nRegistrering er påkrævet før booking.\nHvad er dit fulde navn? (fornavn og efternavn)',
+  en: '🚕 Welcome to 944 Trafik!\n\nRegistration is required before booking.\nWhat is your full name? (first and last name)',
+};
 
 function verifyWhatsAppSignature(body: string, signatureHeader: string): boolean {
   const secret = process.env.WHATSAPP_WEBHOOK_SECRET;
@@ -55,11 +84,10 @@ function parseRelativeDate(rawText: string): Date | null {
   let target = new Date(now);
 
   // Extract time (HH:MM or H am/pm)
-  let hour = now.getHours() + 1; // default: +1 hour
+  let hour = (now.getHours() + 1) % 24; // default: +1 hour
   let minute = 0;
   const timeMatch24 = text.match(/(\d{1,2}):(\d{2})/);
   const timeMatch12 = text.match(/(\d{1,2})\s*(am|pm)/i);
-  const timeMatchWord = text.match(/(\d{1,2})/);
 
   if (timeMatch24) {
     hour = parseInt(timeMatch24[1]);
@@ -70,36 +98,80 @@ function parseRelativeDate(rawText: string): Date | null {
     if (timeMatch12[2].toLowerCase() === 'am' && hour === 12) hour = 0;
     minute = 0;
   }
+  if (hour > 23) hour = 23;
 
-  // Determine date
-  const isTomorrow = /^(tomorrow|imorgen|i morgen|بكرا|بكره|غداً|غدا)$/.test(text)
-    || text.startsWith('tomorrow') || text.startsWith('imorgen') || text.startsWith('i morgen')
-    || text.startsWith('بكرا') || text.startsWith('بكره') || text.startsWith('غداً') || text.startsWith('غدا');
+  const MONTH_NAMES: Record<string, number> = {
+    jan: 0, january: 0, januar: 0,
+    feb: 1, february: 1, februar: 1,
+    mar: 2, march: 2, marts: 2,
+    apr: 3, april: 3,
+    may: 4, maj: 4,
+    jun: 5, june: 5, juni: 5,
+    jul: 6, july: 6, juli: 6,
+    aug: 7, august: 7,
+    sep: 8, september: 8,
+    okt: 9, oct: 9, october: 9, oktober: 9,
+    nov: 10, november: 10,
+    dec: 11, december: 11,
+  };
 
-  const isDayAfter = /^(day after tomorrow|overmorgen|بعد بكرا|بعد بكره|بعد غد|بعد غداً)/i.test(text);
+  const isTomorrow = /(^|\s)(tomorrow|imorgen|i morgen|بكرا|بكره|غداً|غدا)(\s|$)/.test(text);
+  const isDayAfter = /(^|\s)(day after tomorrow|overmorgen|بعد بكرا|بعد بكره|بعد غد|بعد غداً)(\s|$)/.test(text);
 
+  let dateSet = false;
   if (isTomorrow) {
     target.setDate(now.getDate() + 1);
+    dateSet = true;
   } else if (isDayAfter) {
     target.setDate(now.getDate() + 2);
-  } else {
-    // Check for day names
+    dateSet = true;
+  }
+
+  // Specific date: "25. juli" / "July 25"
+  if (!dateSet) {
+    const monthNameMatch = text.match(/(\d{1,2})\s*(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|marts|apr(?:il)?|maj|may|jun(?:e|i)?|jul(?:y|i)?|aug(?:ust)?|sep(?:tember)?|okt|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|januar|februar|april|august|september|oktober|november|december)/i);
+    if (monthNameMatch) {
+      const d = parseInt(monthNameMatch[1]);
+      const mon = MONTH_NAMES[monthNameMatch[2].toLowerCase()];
+      if (mon !== undefined && d >= 1 && d <= 31) {
+        target.setMonth(mon, d);
+        dateSet = true;
+      }
+    }
+  }
+
+  // Numeric date: "25/7", "25.7.2026", "25-7"
+  if (!dateSet) {
+    const numDateMatch = text.match(/(\d{1,2})[\/\-\.]\s*(\d{1,2})(?:[\/\-\.]\s*(\d{2,4}))?/);
+    if (numDateMatch) {
+      const a = parseInt(numDateMatch[1]);
+      const b = parseInt(numDateMatch[2]);
+      const y = numDateMatch[3] ? parseInt(numDateMatch[3]) : null;
+      if (a >= 1 && a <= 31 && b >= 1 && b <= 12) {
+        target.setMonth(b - 1, a);
+        if (y) {
+          target.setFullYear(y < 100 ? 2000 + y : y);
+        } else if (target < now) {
+          target.setFullYear(target.getFullYear() + 1);
+        }
+        dateSet = true;
+      }
+    }
+  }
+
+  // Day names (word-bounded so short forms don't match inside other words)
+  if (!dateSet) {
     for (const [name, dayNum] of Object.entries(DAY_NAMES)) {
-      if (text.includes(name)) {
+      if (new RegExp(`(^|\\s)${name}(\\s|$)`).test(text)) {
         const currentDay = now.getDay();
         let daysUntil = dayNum - currentDay;
         if (daysUntil < 0) daysUntil += 7;
         if (daysUntil === 0) daysUntil = 7; // same day = next week
         target.setDate(now.getDate() + daysUntil);
+        dateSet = true;
         break;
       }
     }
-
-    // Check for specific date patterns like "July 25", "25/7", "25. juli"
-    const datePatterns = [
-      /(\d{1,2})[\/\-\.]\s*(\d{1,2})(?:[\/\-\.]\s*(\d{2,4}))?/, // 25/7 or 25/7/2026
-      /(\d{1,2})\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|januar|februar|marts|april|maj|juni|juli|august|september|oktober|november|december)/i,
-    ];
   }
 
   target.setHours(hour, minute, 0, 0);
@@ -157,7 +229,7 @@ async function doRegister(
     if (exists) return { ok: false, error: msg[l].emailExists };
 
     const hashed = await hashPassword(crypto.randomBytes(16).toString('hex'));
-    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const code = String(crypto.randomInt(100000, 1000000));
 
     const user = await prisma.user.create({
       data: {
@@ -218,7 +290,7 @@ async function geocodeGoogle(address: string): Promise<{ address: string; lat: n
     const data = await res.json();
 
     if (data.status === 'ZERO_RESULTS') {
-      console.log(`[geocodeGoogle] ZERO_RESULTS for "${address}" — rejecting`);
+      if (process.env.NODE_ENV !== 'production') console.log(`[geocodeGoogle] ZERO_RESULTS for "${address}" — rejecting`);
       return null;
     }
 
@@ -238,14 +310,14 @@ async function geocodeGoogle(address: string): Promise<{ address: string; lat: n
     const hasNumber = /\b\d{1,4}\b/.test(queryLower);
 
     if (isBroadType && !isPrecise && (hasStreetIndicators || hasNumber)) {
-      console.log(`[geocodeGoogle] Rejected broad match: "${address}" → "${result.formatted_address}" (types: ${types.join(',')})`);
+      if (process.env.NODE_ENV !== 'production') console.log(`[geocodeGoogle] Rejected broad match: "${address}" → "${result.formatted_address}" (types: ${types.join(',')})`);
       return null;
     }
 
     // REJECT if location_type is not precise enough for street addresses
     const locType = result.geometry?.location_type;
     if ((hasStreetIndicators || hasNumber) && locType && locType !== 'ROOFTOP' && locType !== 'RANGE_INTERPOLATED') {
-      console.log(`[geocodeGoogle] Rejected imprecise location_type: "${address}" (${locType})`);
+        if (process.env.NODE_ENV !== 'production') console.log(`[geocodeGoogle] Rejected imprecise location_type: "${address}" (${locType})`);
       return null;
     }
 
@@ -279,11 +351,11 @@ async function geocodeNominatim(address: string): Promise<{ address: string; lat
       const resultHasNumber = /\b\d{1,4}\b/.test(displayName);
 
       if (isBroadResult && hasStreetTerms) {
-        console.log(`[geocodeNominatim] Rejected broad match: "${address}" → "${displayName}" (${osmType})`);
+        if (process.env.NODE_ENV !== 'production') console.log(`[geocodeNominatim] Rejected broad match: "${address}" → "${displayName}" (${osmType})`);
         return null;
       }
       if (hasNumber && !resultHasNumber && hasStreetTerms) {
-        console.log(`[geocodeNominatim] Rejected missing street number: "${address}" → "${displayName}"`);
+        if (process.env.NODE_ENV !== 'production') console.log(`[geocodeNominatim] Rejected missing street number: "${address}" → "${displayName}"`);
         return null;
       }
 
@@ -305,7 +377,7 @@ async function geocodeGooglePlaces(address: string): Promise<{ address: string; 
     if (data.status === 'OK' && data.candidates?.[0]) {
       const candidate = data.candidates[0];
       if (candidate.formatted_address && candidate.geometry?.location) {
-        console.log(`[geocodeGooglePlaces] Found: "${address}" → "${candidate.formatted_address}"`);
+        if (process.env.NODE_ENV !== 'production') console.log(`[geocodeGooglePlaces] Found: "${address}" → "${candidate.formatted_address}"`);
         return {
           address: candidate.formatted_address,
           lat: candidate.geometry.location.lat,
@@ -359,9 +431,11 @@ async function handleMeterConfirmation(phone: string, rideId: number, isYes: boo
   if (!ride || ride.userId !== user.id) return;
 
   const driverPrice = ride.meterPriceDriver || 0;
+  const s = await getUserSession(phone);
+  const lang = (s?.collected?.['_language'] as 'ar' | 'dk' | 'en') || 'en';
 
   if (!driverPrice || ride.meterPriceStatus !== 'PENDING') {
-    await sendWA(phone, 'No pending meter price to confirm.');
+    await sendWA(phone, lang === 'ar' ? 'لا يوجد سعر عداد معلّق للتأكيد.' : lang === 'dk' ? 'Ingen afventende taxameterpris at bekræfte.' : 'No pending meter price to confirm.');
     return;
   }
 
@@ -375,14 +449,14 @@ async function handleMeterConfirmation(phone: string, rideId: number, isYes: boo
         price: driverPrice,
       },
     });
-    await sendWA(phone, `✅ Price confirmed: ${driverPrice} DKK. Thank you for your honesty!`);
+    await sendWA(phone, lang === 'ar' ? `✅ تم تأكيد السعر: ${driverPrice} DKK. شكراً لأمانتك!` : lang === 'dk' ? `✅ Pris bekræftet: ${driverPrice} DKK. Tak for din ærlighed!` : `✅ Price confirmed: ${driverPrice} DKK. Thank you for your honesty!`);
     sendRatingButtons(phone, rideId).catch(() => {});
   } else {
-    const s = (await getUserSession(phone)) || createSession(phone, { stage: 'booking', userId: user.id, userExists: true, firstName: user.firstName || '' });
-    s.collected['_meterDisputeRideId'] = String(rideId);
-    s.collected['_meterDisputeDriverPrice'] = String(driverPrice);
-    touchSession(s);
-    await sendWA(phone, `❓ The driver reported ${driverPrice} DKK. What was the actual meter price? Please enter the correct amount in DKK.`);
+    const sess = s || createSession(phone, { stage: 'booking', userId: user.id, userExists: true, firstName: user.firstName || '' });
+    sess.collected['_meterDisputeRideId'] = String(rideId);
+    sess.collected['_meterDisputeDriverPrice'] = String(driverPrice);
+    touchSession(sess);
+    await sendWA(phone, lang === 'ar' ? `❓ السائق أبلغ عن ${driverPrice} DKK. ما هو سعر العداد الفعلي؟ الرجاء إدخال المبلغ الصحيح بالكرون.` : lang === 'dk' ? `❓ Chaufføren oplyste ${driverPrice} DKK. Hvad var den faktiske taxameterpris? Indtast det korrekte beløb i DKK.` : `❓ The driver reported ${driverPrice} DKK. What was the actual meter price? Please enter the correct amount in DKK.`);
   }
 }
 
@@ -392,9 +466,10 @@ async function handleMeterDisputeInput(phone: string, msg: string) {
   const rideId = parseInt(s.collected['_meterDisputeRideId']);
   const driverPrice = parseInt(s.collected['_meterDisputeDriverPrice'] || '0');
   const entered = parseFloat(msg);
+  const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
 
   if (isNaN(entered) || entered <= 0) {
-    await sendWA(phone, 'Please enter a valid amount in DKK.');
+    await sendWA(phone, lang === 'ar' ? 'الرجاء إدخال مبلغ صحيح بالكرون.' : lang === 'dk' ? 'Indtast venligst et gyldigt beløb i DKK.' : 'Please enter a valid amount in DKK.');
     return true;
   }
 
@@ -432,7 +507,7 @@ async function handleMeterDisputeInput(phone: string, msg: string) {
   delete s.collected['_meterDisputeDriverPrice'];
   touchSession(s);
 
-  await sendWA(phone, `Noted. The price has been recorded as ${entered} DKK. Our team will investigate and contact you if needed. Thank you.`);
+  await sendWA(phone, lang === 'ar' ? `تم تسجيل السعر ${entered} DKK. سيقوم فريقنا بالتحقيق والتواصل معك عند الحاجة. شكراً لك.` : lang === 'dk' ? `Noteret. Prisen er registreret som ${entered} DKK. Vores team vil undersøge sagen og kontakte dig om nødvendigt. Tak.` : `Noted. The price has been recorded as ${entered} DKK. Our team will investigate and contact you if needed. Thank you.`);
   sendRatingButtons(phone, rideId).catch(() => {});
   return true;
 }
@@ -677,7 +752,8 @@ const MAX_FAVORITES = 10;
 
 async function handleFavoritesList(phone: string, msg: string) {
   const user = await findUserByPhone(phone);
-  const lang = detectLanguage(msg);
+  const existing = await getUserSession(phone);
+  const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
   if (!user) { await sendWA(phone, lang === 'ar' ? 'سجل أولاً.' : 'Register first.'); return; }
 
   try {
@@ -774,7 +850,8 @@ async function handleFavoriteDelete(phone: string, index: number) {
 
 async function handleRideHistory(phone: string, msg: string) {
   const user = await findUserByPhone(phone);
-  const lang = detectLanguage(msg);
+  const existing = await getUserSession(phone);
+  const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
   if (!user) { await sendWA(phone, lang === 'ar' ? 'سجل أولاً.' : 'Register first.'); return; }
 
   try {
@@ -819,12 +896,20 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
 
   const uid = s.userId!;
 
-  let pickupResolved: ResolvedAddress | null = await resolveAddress(rawPickup, uid, '', s.collected['_sharedLat'], s.collected['_sharedLon']);
-  let dropoffResolved: ResolvedAddress | null = await resolveAddress(rawDropoff, uid, '');
+  let userSavedAddress = '';
+  if (uid) {
+    try {
+      const u = await prisma.user.findUnique({ where: { id: uid }, select: { address: true } });
+      if (u) userSavedAddress = u.address || '';
+    } catch {}
+  }
+
+  let pickupResolved: ResolvedAddress | null = await resolveAddress(rawPickup, uid, userSavedAddress, s.collected['_sharedLat'], s.collected['_sharedLon']);
+  let dropoffResolved: ResolvedAddress | null = await resolveAddress(rawDropoff, uid, userSavedAddress);
   let stopResolved: ResolvedAddress | null = null;
   const rawStop = s.collected.stopAddress;
   if (rawStop && rawStop !== 'none' && rawStop !== 'لا' && rawStop !== 'no') {
-    stopResolved = await resolveAddress(rawStop, uid, '');
+    stopResolved = await resolveAddress(rawStop, uid, userSavedAddress);
   }
 
   let dist = 0, dur = 0;
@@ -858,22 +943,37 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
 
   if (dist < 0.1) { console.log('[WA estimate] distance too short (<0.1km), returning null'); return null; }
 
-  const pTime = new Date();
+  // Use the user's requested pickup time (and scheduled flag) so the estimate
+  // matches the main website, which prices by actual pickup time (day/night
+  // tariff, holidays) and scheduled vs immediate minimums.
+  const isScheduled = !!(s.collected.pickupTimeISO && s.collected.pickupTime !== 'now' && s.collected.pickupTime !== 'الآن' && s.collected.pickupTime !== 'nu');
+  let pTime: Date;
+  if (s.collected.pickupTimeISO) {
+    pTime = new Date(s.collected.pickupTimeISO);
+    if (isNaN(pTime.getTime())) pTime = new Date();
+  } else {
+    pTime = new Date();
+  }
+
   let vtName = 'Standard';
   let vid: number | undefined;
   if (s.collected.vehicleTypePreference) {
-    const result = await resolveVehicleType(s.collected.vehicleTypePreference);
+    const result = await resolveVehicleType(s.collected.vehicleTypePreference, { passengerCount: s.collected.passengerCount, hasLuggage: s.collected.hasLuggage });
     if (result.vt) {
       vid = result.vt.id;
       vtName = result.vt.title;
       s.collected.vehicleTypeId = String(vid);
     }
   }
+  if (!vid && s.collected.vehicleTypeId) {
+    const vt = await (prisma as any).vehicleType.findUnique({ where: { id: Number(s.collected.vehicleTypeId) }, select: { id: true, title: true } });
+    if (vt) { vid = vt.id; vtName = vt.title; }
+  }
   if (!vid) {
     const defaultVt = await (prisma as any).vehicleType.findFirst({ where: { active: true }, orderBy: { id: 'asc' }, select: { id: true, title: true } });
     if (defaultVt) { vid = defaultVt.id; vtName = defaultVt.title; }
   }
-  const priceDetails = await computePriceWithDetails(dist, dur, pTime, vid, { isScheduled: false });
+  const priceDetails = await computePriceWithDetails(dist, dur, pTime, vid, { isScheduled });
   const price = priceDetails.finalPrice;
   const minimumApplied = priceDetails.finalPrice > priceDetails.originalPrice;
   const originalPrice = priceDetails.originalPrice;
@@ -907,6 +1007,7 @@ async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | '
 
     const resolvedFrom = book.resolvedPickup || s.collected.pickupAddress || '';
     const resolvedTo = book.resolvedDropoff || s.collected.dropoffAddress || '';
+    const resolvedStop = s.collected.stopAddress || undefined;
 
     const lastBookingId = book.id!;
     const lastBookingTs = Date.now();
@@ -925,7 +1026,7 @@ async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | '
         baseUrl,
       });
 
-      await sendWA(phone, MSG.bookingCard(book.id!, book.vtName!, resolvedFrom, resolvedTo, book.price!, url, lang, s.collected.stopAddress || undefined));
+      await sendWA(phone, MSG.bookingCard(book.id!, book.vtName!, resolvedFrom, resolvedTo, book.price!, url, lang, resolvedStop));
     } catch (e) {
       logWAError('stripe_session_failed', e);
       await sendWA(phone, '❌ Failed to create payment link. Please try again.');
@@ -951,6 +1052,8 @@ async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | '
     ? (lang === 'dk' ? 'NU' : lang === 'en' ? 'Now' : 'فوري')
     : (s.collected.pickupTime || '---');
 
+  const resolvedStop = s.collected.stopAddress || undefined;
+
   const lastBookingId = book.id!;
   const lastBookingTs = Date.now();
   s.stage = 'menu'; s.collected = { _language: lang }; s.chatHistory = [];
@@ -959,7 +1062,7 @@ async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | '
   touchSession(s);
   trackBookingCreated(lastBookingId, phone, book.price!, 'meter', lang);
 
-  await sendWA(phone, MSG.bookingCash(book.id!, book.vtName!, resolvedFrom, resolvedTo, timeDisplay, book.price!, lang, s.collected.stopAddress || undefined));
+  await sendWA(phone, MSG.bookingCash(book.id!, book.vtName!, resolvedFrom, resolvedTo, timeDisplay, book.price!, lang, resolvedStop));
 }
 
 // ========================
@@ -989,7 +1092,7 @@ const LIST_NUMBER_TO_KEY: Record<string, string> = {
   '4': 'LIMO',
 };
 
-async function resolveVehicleType(input: string): Promise<{ vt: VehicleTypeInfo | null; note: string }> {
+async function resolveVehicleType(input: string, opts?: { passengerCount?: string; hasLuggage?: string }): Promise<{ vt: VehicleTypeInfo | null; note: string }> {
   const text = input.toLowerCase().trim();
 
   const allTypes = await (prisma as any).vehicleType.findMany({
@@ -999,67 +1102,97 @@ async function resolveVehicleType(input: string): Promise<{ vt: VehicleTypeInfo 
 
   if (allTypes.length === 0) return { vt: null, note: 'no_vehicle_types' };
 
+  const byKey = (key: string) => allTypes.find(t => t.key === key);
+
+  const mentionsLuggage =
+    /bag|baggage|luggage|suitcase|أغراض|شنط|شنطة|اغراض|حقيبة|حقائب|امتعة|أمتعة|taske|kuffert|bagage/i.test(input) ||
+    (opts?.hasLuggage && /^(yes|true|نعم|ja|1)$/i.test(opts.hasLuggage));
+
+  // Passenger count EXCLUDING driver (DB capacity = passengers + driver)
+  let pax: number | null = null;
+  const pc = (opts?.passengerCount || '').trim();
+  if (/^\d{1,2}$/.test(pc)) pax = parseInt(pc);
+  if (pax === null) {
+    const m = text.match(/\b(\d{1,2})\b/);
+    if (m) {
+      const n = parseInt(m[1]);
+      if (n >= 1 && n <= 16) pax = n;
+    }
+  }
+
   // Handle list position numbers (1-4) from display order
   const trimmedText = text.trim();
   if (['1', '2', '3', '4'].includes(trimmedText)) {
     const key = LIST_NUMBER_TO_KEY[trimmedText];
-    const vt = allTypes.find(t => t.key === key);
+    const vt = byKey(key);
     if (vt) return { vt, note: '' };
   }
 
-  // Try hint match
+  // Explicit luxury/limo
+  if (/(\blimo\b|limousine|luksus|lux|luxury|لوكس|فخم|فخمة|لكزس)/i.test(text)) {
+    const vt = byKey('LIMO');
+    if (vt) return { vt, note: '' };
+  }
+
+  // Explicit van
+  if (/(\bvan\b|minibus|minivan|varevogn|فان|باص|ميكروباص)/i.test(text)) {
+    const vt = byKey('VAN');
+    if (vt) return { vt, note: '' };
+  }
+
+  // Explicit sedan (only valid for ≤4 passengers without luggage)
+  if (/(\bsedan\b|\bcar\b|\bbil\b|سيارة|عادية|سياره|standard|normal|almindelig|personbil)/i.test(text)) {
+    if (mentionsLuggage || (pax !== null && pax >= 5)) {
+      // fall through to passenger/luggage decision rules below
+    } else {
+      const vt = byKey('SEDAN5');
+      if (vt) return { vt, note: '' };
+    }
+  }
+
+  // Decision rules based on passenger count + luggage
+  if (pax !== null) {
+    if (pax >= 7) {
+      const van = byKey('VAN');
+      if (van) return { vt: van, note: '' };
+    }
+    if (pax >= 5) {
+      if (mentionsLuggage) {
+        const van = byKey('VAN');
+        if (van) return { vt: van, note: 'upgraded_for_luggage' };
+      }
+      const seven = byKey('SEVEN_NO_BAG');
+      if (seven) return { vt: seven, note: '' };
+    }
+    // 1-4 passengers
+    if (mentionsLuggage) {
+      const seven = byKey('SEVEN_NO_BAG');
+      if (seven) return { vt: seven, note: 'upgraded_for_luggage' };
+    }
+    const sedan = byKey('SEDAN5');
+    if (sedan) return { vt: sedan, note: '' };
+  }
+
+  // Fallback hint match
   let matchedKey: string | null = null;
   for (const [hint, key] of Object.entries(VEHICLE_HINTS)) {
     if (text.includes(hint)) { matchedKey = key; break; }
   }
 
   if (matchedKey) {
-    const vt = allTypes.find(t => t.key === matchedKey);
+    const vt = byKey(matchedKey);
     if (vt) {
-      // Check if user mentioned luggage/baggage with a small car
-      const mentionsLuggage = /bag|baggage|luggage|أغراض|شنط|شنطة|اغراض|حقيبة|حقائب|taske|kuffert/i.test(input);
-      const mentionsManyPassengers = /\b([5-9]|1[0-6])\b.*(passenger|person|people|راكب|ركاب|شخص|أشخاص|اشخاص|personer|passager)/i.test(input)
-        || /(passenger|person|people|راكب|ركاب|شخص|أشخاص|اشخاص|personer|passager).*\b([5-9]|1[0-6])\b/i.test(input);
-
-      // If user chose sedan but has luggage → suggest VAN or SEVEN_NO_BAG
-      if (matchedKey === 'SEDAN5' && (mentionsLuggage || mentionsManyPassengers)) {
-        // Prefer SEVEN_NO_BAG if available, else VAN
-        const seven = allTypes.find(t => t.key === 'SEVEN_NO_BAG');
-        const van = allTypes.find(t => t.key === 'VAN');
+      // If user chose sedan but has luggage → SEVEN_NO_BAG
+      if (matchedKey === 'SEDAN5' && mentionsLuggage) {
+        const seven = byKey('SEVEN_NO_BAG');
         if (seven) return { vt: seven, note: 'upgraded_for_luggage' };
+      }
+      // If user said "large"/"stor"/"كبيرة" with luggage → VAN
+      if (matchedKey === 'SEVEN_NO_BAG' && mentionsLuggage && pax === null) {
+        const van = byKey('VAN');
         if (van) return { vt: van, note: 'upgraded_for_luggage' };
       }
-
-      // If user said "7" but means 7 people, check SEVEN_NO_BAG capacity
-      if (matchedKey === 'SEVEN_NO_BAG' && mentionsLuggage) {
-        const van = allTypes.find(t => t.key === 'VAN');
-        if (van) return { vt: van, note: 'upgraded_for_luggage' };
-      }
-
       return { vt, note: '' };
-    }
-  }
-
-  // Try to extract a number from input (e.g., "4 passengers", "6 people")
-  // Skip if the input is just a single digit 1-4 (already handled as list position)
-  if (!['1','2','3','4'].includes(trimmedText)) {
-    const numMatch = text.match(/\b(\d{1,2})\b/);
-    if (numMatch) {
-      const num = parseInt(numMatch[1]);
-      if (num >= 1 && num <= 16) {
-        // Find smallest vehicle that fits
-        const fits = allTypes
-          .filter(t => t.capacity >= num)
-          .sort((a, b) => a.capacity - b.capacity);
-        if (fits.length > 0) {
-          const vt = fits[0];
-          const mentionsLuggage = /bag|baggage|luggage|أغراض|شنط|شنطة|اغراض|حقيبة|حقائب|taske|kuffert/i.test(input);
-          if (mentionsLuggage && fits.length > 1 && fits[1]) {
-            return { vt: fits[1], note: 'upgraded_for_luggage' };
-          }
-          return { vt, note: '' };
-        }
-      }
     }
   }
 
@@ -1119,7 +1252,7 @@ async function resolveAddress(
   const text = input.trim().toLowerCase();
 
   // ---- "home" / "البيت" / "hjem" ----
-  if (['home', 'بيت', 'البيت', 'hjem', 'hjemme', 'hus', 'adresse'].some(k => text.includes(k))) {
+  if (/(^|\s)(home|hjem|hjemme|البيت|بيت|بيتي|منزل|منزلي)(\s|$)/.test(text)) {
     if (userSavedAddress) {
       const result = await geocodeGoogle(userSavedAddress) || await geocodeNominatim(userSavedAddress);
       if (result) {
@@ -1180,7 +1313,7 @@ async function resolveAddress(
 async function doCreateBooking(
   session: BotSession,
   paymentMethod: 'meter' | 'fixed'
-): Promise<{ ok: boolean; id?: number; price?: number; vtName?: string; resolvedPickup?: string; resolvedDropoff?: string; error?: string }> {
+): Promise<{ ok: boolean; id?: number; price?: number; vtName?: string; resolvedPickup?: string; resolvedDropoff?: string; error?: string; failedAddress?: string }> {
   const { collected: c, userId: uid } = session;
   if (!uid) return { ok: false, error: 'User unknown' };
 
@@ -1220,7 +1353,7 @@ async function doCreateBooking(
   let vid = 1;
   if (c.vehicleTypeId) vid = Number(c.vehicleTypeId);
   else if (c.vehicleTypePreference) {
-    const result = await resolveVehicleType(c.vehicleTypePreference);
+    const result = await resolveVehicleType(c.vehicleTypePreference, { passengerCount: c.passengerCount, hasLuggage: c.hasLuggage });
     if (result.vt) {
       vid = result.vt.id;
       c.vehicleTypeName = result.vt.title;
@@ -1273,9 +1406,14 @@ async function doCreateBooking(
 
   const isMeter = paymentMethod === 'meter';
 
+  const passengerCount = (() => {
+    const p = parseInt(c.passengerCount || '');
+    return Number.isFinite(p) && p >= 1 && p <= 16 ? p : 1;
+  })();
+
   const booking = await (prisma as any).ride.create({
     data: {
-      userId: uid, riderName: session.firstName || 'User', passengers: 1,
+      userId: uid, riderName: session.firstName || 'User', passengers: passengerCount,
       pickupAddress: pickupResolved.address, dropoffAddress: dropoffResolved.address,
       stopAddress: stopResolved?.address || (rawStop && !/^(none|no|nej|skip|لا|رفض|بدون|ingen)$/i.test(rawStop.trim()) ? rawStop.trim() : null),
       startLatLon: { lat: pickupResolved.lat, lon: pickupResolved.lon },
@@ -1403,7 +1541,8 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       await sendWA(phone, RESET_MSG[lang].replace('{name}', u.firstName));
     } else {
       touchSession(createSession(phone));
-      await sendWA(phone, 'Welcome to 944 Trafik! 🚕\n\nLet\'s start with registration. What is your first name?');
+      const lang = detectLanguage(msg);
+      await sendWA(phone, NEW_USER_PROMPT[lang]);
     }
     return;
   }
@@ -1421,7 +1560,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
   // End chat command — stops forwarding to driver
   if (cancelLower === 'endchat' || cancelLower === 'إنهاء' || cancelLower === 'انهاء' || cancelLower === 'slut') {
     const existing = await getUserSession(phone);
-    const lang = existing?.collected?.['_language'] || detectLanguage(msg);
+    const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
     if (!existing) {
       const sess = createSession(phone, { collected: { _language: lang, _chatDisabled: 'true' } });
       touchSession(sess);
@@ -1599,7 +1738,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       // New user — start registration
       const s2 = createSession(phone, { collected: { _language: lang } });
       touchSession(s2);
-      await sendWA(phone, 'Welcome to 944 Trafik! 🚕\n\nLet\'s start with registration. What is your first name?');
+      await sendWA(phone, NEW_USER_PROMPT[lang]);
     }
     return;
   }
@@ -1607,7 +1746,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
   // ---- Cancel booking (immediate: 3min window, scheduled: 20min+checks) ----
   if (cancelLower === 'cancel' || cancelLower === 'إلغاء' || cancelLower === 'الغاء' || cancelLower === 'annuller') {
     const existing = await getUserSession(phone);
-    const lang = existing?.collected?.['_language'] || detectLanguage(msg);
+    const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
 
     // If awaiting confirm but not yet booked, just discard
     if (existing?.collected?.['_awaitingConfirm'] === 'true') {
@@ -1685,10 +1824,10 @@ async function handleMessage(phone: string, text: string, contactName: string) {
           }
           // Notify driver via WhatsApp
           try {
-            const driver = await prisma.comDriver.findUnique({ where: { id: cancellationRide.driverId }, select: { phone: true } });
-            if (driver?.phone) {
+            const driver = await prisma.comDriver.findUnique({ where: { id: cancellationRide.driverId }, select: { drPhone: true } });
+            if (driver?.drPhone) {
               await sendWA(
-                `+${driver.phone}`,
+                `+${driver.drPhone}`,
                 lang === 'ar'
                   ? `تم إلغاء الرحلة #${rideId} من قبل العميل.`
                   : lang === 'dk'
@@ -1785,7 +1924,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       touchSession(existing);
       await handleConfirmBooking(existing, phone, (existing.collected['_language'] as 'ar' | 'dk' | 'en') || 'en');
     } else {
-      const lang = existing?.collected?.['_language'] || detectLanguage(msg);
+      const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
       await sendWA(phone, lang === 'ar' ? 'لا يوجد حجز بانتظار التأكيد. أرسل /reset للبدء من جديد.' : lang === 'dk' ? 'Ingen booking venter på bekræftelse. Send /reset for at starte forfra.' : 'No booking awaiting confirmation. Send /reset to start over.');
     }
     return;
@@ -1815,7 +1954,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       touchSession(existing);
       await sendWA(phone, RESET_MSG[lang]);
     } else {
-      const lang = existing?.collected?.['_language'] || detectLanguage(msg);
+      const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
       await sendWA(phone, lang === 'ar' ? 'لا يوجد حجز بانتظار التأكيد.' : lang === 'dk' ? 'Ingen booking venter på bekræftelse.' : 'No booking awaiting confirmation.');
     }
     return;
@@ -1873,12 +2012,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       s = createSession(phone, { stage: 'registration' });
       touchSession(s);
       const lang = detectLanguage(msg);
-      const regPrompt = lang === 'ar'
-        ? '🚕 مرحباً بك في 944 ترافيك!\n\nيلزم التسجيل أولاً قبل الحجز.\nما هو اسمك الكامل؟ (الاسم الأول واسم العائلة)'
-        : lang === 'dk'
-          ? '🚕 Velkommen til 944 Trafik!\n\nRegistrering er påkrævet før booking.\nHvad er dit fulde navn? (fornavn og efternavn)'
-          : '🚕 Welcome to 944 Trafik!\n\nRegistration is required before booking.\nWhat is your full name? (first and last name)';
-      await sendWA(phone, regPrompt);
+      await sendWA(phone, NEW_USER_PROMPT[lang]);
       return;
     }
     touchSession(s);
@@ -1926,12 +2060,21 @@ async function handleMessage(phone: string, text: string, contactName: string) {
 
     if (ai.action === 'show_summary' || ai.action === 'ask_payment' || ai.action === 'confirm_booking') {
       const redirect = dl === 'ar'
-        ? '⚠️ يرجى إكمال التسجيل أولاً قبل الحجز.\nما هو اسمك الكامل؟'
+        ? '⚠️ يرجى إكمال التسجيل أولاً قبل الحجز.'
         : dl === 'dk'
-          ? '⚠️ Udfyld venligst registrering før booking.\nHvad er dit fulde navn?'
-          : '⚠️ Please complete registration before booking.\nWhat is your full name?';
+          ? '⚠️ Udfyld venligst registrering før booking.'
+          : '⚠️ Please complete registration before booking.';
       await sendWA(phone, redirect);
-      s.stage = 'registration'; s.collected = { _language: dl }; touchSession(s);
+      s.stage = 'registration';
+      delete s.collected.pickupAddress;
+      delete s.collected.dropoffAddress;
+      delete s.collected.stopAddress;
+      delete s.collected.pickupTime;
+      delete s.collected.pickupTimeISO;
+      delete s.collected.vehicleTypePreference;
+      delete s.collected.paymentPreference;
+      s.collected['_language'] = dl;
+      touchSession(s);
       return;
     }
 
@@ -2004,7 +2147,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
         return;
       }
 
-      const newCode = String(Math.floor(100000 + Math.random() * 900000));
+      const newCode = String(crypto.randomInt(100000, 1000000));
       await prisma.user.update({
         where: { id: s.userId! },
         data: { emailVerifyCode: newCode, emailVerifyExpires: new Date(Date.now() + 36e5) },
@@ -2013,7 +2156,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       sendEmail(user.email, 'Verify your email - 944 Trafik',
         `<p>Your verification code: <b>${newCode}</b>. It expires in 1 hour.</p>`).catch(() => {});
 
-      const lang = s.collected['_language'] || detectLanguage(msg);
+      const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
       await sendWA(phone, MSG.codeResent[lang](user.email));
       return;
     }
@@ -2030,7 +2173,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
 
       if (user.emailVerifyCode === code) {
         if (user.emailVerifyExpires && new Date(user.emailVerifyExpires) < new Date()) {
-          const lang = s.collected['_language'] || detectLanguage(msg);
+          const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
           await sendWA(phone, MSG.codeExpired[lang]);
           return;
         }
@@ -2043,11 +2186,11 @@ async function handleMessage(phone: string, text: string, contactName: string) {
         s.stage = 'menu'; s.userExists = true;
         touchSession(s);
 
-        const lang = s.collected['_language'] || 'en';
+        const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
         await sendWA(phone, MSG.emailVerified[lang](s.firstName));
         return;
       } else {
-        const lang = s.collected['_language'] || detectLanguage(msg);
+        const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
         await sendWA(phone, MSG.wrongCode[lang]);
         return;
       }
@@ -2056,14 +2199,15 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     // Not a 6-digit code - check if user wants to skip/reset
     if (msg === '/reset' || msg === '/start') {
       resetSession(phone);
-      s = createSession(phone, { stage: 'menu', userId: s.userId, userExists: true, firstName: s.firstName });
+      const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
+      s = createSession(phone, { stage: 'menu', userId: s.userId, userExists: true, firstName: s.firstName, collected: { _language: lang } });
       touchSession(s);
-      await sendWA(phone, `Hello ${s.firstName}! How can I help you?`);
+      await sendWA(phone, RESET_MSG[lang]);
       return;
     }
 
     // Ask for code again with hint
-    const lang = s.collected['_language'] || detectLanguage(msg);
+    const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
     await sendWA(phone, MSG.askCode[lang]);
     return;
   }
@@ -2230,7 +2374,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       const resolved = await geocodeGooglePlaces(addr);
       if (resolved) {
         s.collected[key] = resolved.address;
-        console.log(`[WA] Resolved landmark ${key}: "${addr}" → "${resolved.address}"`);
+        if (process.env.NODE_ENV !== 'production') console.log(`[WA] Resolved landmark ${key}: "${addr}" → "${resolved.address}"`);
       }
     }
   }
@@ -2320,14 +2464,6 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       const lang = detectedLang;
       await sendWA(phone, MSG.regSuccess[lang](e));
       return;
-    }
-
-    // ===== EMAIL VERIFICATION =====
-    case 'verify_email': {
-      // Actually this case is handled by stage, not action
-      // The AI might try to confirm_registration when user enters code
-      // But the code entry is handled below
-      break;
     }
 
     // ===== BOOKING: Payment Choice =====
@@ -2451,6 +2587,17 @@ export async function POST(request: NextRequest) {
           const contact = contacts[i] || contacts[0] || {};
           const phone = contact.wa_id || msg.from;
           if (!phone) continue;
+
+          // Skip redelivered messages (Meta retries can cause duplicate charges)
+          if (isDuplicateMessageId(msg.id)) continue;
+
+          // Per-phone rate limit to prevent cost-abuse (OpenAI) and DB spam
+          try {
+            await limitOrThrow(`wa-inbound:${phone}`, { points: 20, durationSec: 60 });
+          } catch {
+            sendWA(phone, 'You are sending messages too quickly. Please wait a moment.').catch(() => {});
+            continue;
+          }
 
           let text = '';
           let msgType = 'text';

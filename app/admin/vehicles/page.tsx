@@ -27,8 +27,28 @@ export default function AdminVehicles(){
   });
 
   async function save(row:any){
-    await fetch('/api/admin/vehicle-types',{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(row) });
-    mutate();
+    const payload = {
+      id: row.id,
+      key: String(row.key || '').toUpperCase().replace(/[^A-Z0-9_]/g, '_'),
+      title: String(row.title || '').trim(),
+      capacity: Number(row.capacity),
+      multiplier: Number(row.multiplier),
+      active: Boolean(row.active)
+    };
+
+    if (!payload.key) { alert('Key (vehicle type) is required'); return; }
+    if (!payload.title) { alert('Title is required'); return; }
+    if (!Number.isFinite(payload.capacity) || payload.capacity < 1 || payload.capacity > 16) { alert('Capacity must be a whole number between 1 and 16'); return; }
+    if (!Number.isFinite(payload.multiplier) || payload.multiplier <= 0) { alert('Multiplier must be a positive number (e.g. 1.25)'); return; }
+
+    const res = await fetch('/api/admin/vehicle-types',{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    const body = await res.json().catch(()=>({}));
+    if (!res.ok) {
+      const details = body?.details ? ('\n' + (Array.isArray(body.details) ? body.details.map((d:any)=>`${d.field}: ${d.message}`).join('\n') : String(body.details))) : '';
+      alert('Save failed: ' + (body?.error || res.status) + details);
+      return;
+    }
+    await mutate();
   }
 
   async function addNew(){
@@ -37,16 +57,34 @@ export default function AdminVehicles(){
       return;
     }
 
-    await fetch('/api/admin/vehicle-types',{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(newVehicle) });
-    mutate();
+    const payload = {
+      key: newVehicle.key.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_'),
+      title: newVehicle.title.trim(),
+      capacity: Number(newVehicle.capacity),
+      multiplier: Number(newVehicle.multiplier),
+      active: newVehicle.active
+    };
+
+    const res = await fetch('/api/admin/vehicle-types',{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    const body = await res.json().catch(()=>({}));
+    if (!res.ok) {
+      alert('Failed to add vehicle type: ' + (body?.error || res.status));
+      return;
+    }
+    await mutate();
     setShowModal(false);
     setNewVehicle({ key: '', title: '', capacity: 4, multiplier: 1.0, active: true });
   }
 
   async function deleteItem(id: number){
     if (!confirm('Are you sure you want to delete this vehicle type?')) return;
-    await fetch(`/api/admin/vehicle-types?id=${id}`,{ method:'DELETE' });
-    mutate();
+    const res = await fetch(`/api/admin/vehicle-types?id=${id}`,{ method:'DELETE' });
+    const body = await res.json().catch(()=>({}));
+    if (!res.ok) {
+      alert('Delete failed: ' + (body?.error || res.status));
+      return;
+    }
+    await mutate();
   }
 
   return (
@@ -182,7 +220,7 @@ export default function AdminVehicles(){
                     <td className="px-4 py-3">
                         <input 
                             defaultValue={r.key} 
-                            onChange={e=> r.key=e.target.value} 
+                            onChange={e=> r.key=e.target.value.toUpperCase()} 
                             className="w-full bg-transparent border-none p-0 text-sm font-medium text-gray-900 uppercase focus:ring-0"
                         />
                     </td>

@@ -18,7 +18,7 @@ const UpdateSchema = z.object({
   color: z.union([z.string(), z.null()]).optional(),
   fuel: z.union([z.string(), z.null()]).optional(),
   status: z.number().int().optional(),
-  taxiPermitNumber: z.string().min(1).optional(),
+  taxiPermitNumber: z.union([z.string(), z.null()]).optional(),
   notes: z.union([z.string(), z.null()]).optional(),
 }).refine((data) => Object.keys(data).length > 0, {
   message: "At least one field must be provided for update"
@@ -110,19 +110,19 @@ export async function PUT(request: Request, { params }: { params: { id: string }
       data: {
         comId: data.comId,
         uId: data.uId,
-        vehicleType: data.vehicleType,
+        vehicleType: data.vehicleType === '' ? null : data.vehicleType,
         regNumber: data.regNumber,
         make: data.make,
         model: data.model,
-        variant: data.variant,
+        variant: data.variant === '' ? null : data.variant,
         year: data.year,
-        vinNumber: data.vinNumber,
+        vinNumber: data.vinNumber === '' ? null : data.vinNumber,
         seats: data.seats,
-        color: data.color,
-        fuel: data.fuel,
+        color: data.color === '' ? null : data.color,
+        fuel: data.fuel === '' ? null : data.fuel,
         status: data.status,
-        taxiPermitNumber: data.taxiPermitNumber,
-        notes: data.notes,
+        taxiPermitNumber: data.taxiPermitNumber === '' ? null : data.taxiPermitNumber,
+        notes: data.notes === '' ? null : data.notes,
       },
       include: {
         company: {

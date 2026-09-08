@@ -4,8 +4,9 @@ import { prisma } from '@/lib/db';
 import { sendEmail } from '@/lib/email';
 import { requirePermission, getUserFromCookie } from '@/lib/auth';
 import { chargeSavedPaymentMethod } from '@/lib/payment-processor';
+import { getSocketServer } from '@/lib/socket-server';
 
-const Schema = z.object({ id: z.number().int(), action: z.enum(['CONFIRM','DISPATCH','START','COMPLETE','CANCEL','MARK_PAID','PROCESS','CONFIRM_BOOKING','REFUNDING','REFUNDED','DELIVERED']) });
+const Schema = z.object({ id: z.number().int(), action: z.enum(['CONFIRM','DISPATCH','START','COMPLETE','CANCEL','MARK_PAID','PROCESS','CONFIRM_BOOKING','REFUNDING','REFUNDED','DELIVERED','UNASSIGN']) });
 
 function emailTpl(subject:string, body:string){
   return { subject, html: `<div style="font-family:Arial,Helvetica,sans-serif;line-height:1.6;color:#0f172a">\n  <h2 style="margin:0 0 12px">${subject}</h2>\n  <p>${body}</p>\n  <p style="margin-top:16px;color:#475569;font-size:13px">— 944 Trafik<br/>Frederikssund — Phone: 26444944 — Email: trafik@944.dk</p>\n</div>` };
@@ -152,6 +153,63 @@ export async function POST(req: NextRequest){
         console.error('Error processing DELIVERED action:', error);
         return NextResponse.json({ ok:false, error:'Failed to complete ride delivery' }, { status:500 });
       }
+    }
+
+    // Special handling for UNASSIGN action (remove driver assignment)
+    if (action==='UNASSIGN') {
+      if (!ride.driverId) {
+        return NextResponse.json({ ok:false, error:'Ride has no assigned driver' }, { status:400 });
+      }
+      const previousDriverId = ride.driverId;
+
+      // Notify the assigned driver and clear their busy state + current ride,
+      // then clear any socket offers for this ride.
+      try {
+        const io = getSocketServer();
+        if (io) {
+          io.to(`driver_${previousDriverId}`).emit('rideCancelled', { rideId: id, reason: 'Ride unassigned by dispatcher' });
+        }
+
+        // Clear the driver's assignment (only if they are on this ride)
+        await prisma.comDriver.updateMany({
+          where: { id: previousDriverId, currentRideId: id },
+          data: { currentRideId: null, isBusy: false, rideAccepted: 0 }
+        });
+
+        const activeOffers = (global as any).activeOffers;
+        if (activeOffers instanceof Map) {
+          activeOffers.delete(id);
+        }
+
+        const scheduledOffers = (global as any).scheduledOffers;
+        if (scheduledOffers instanceof Map) {
+          const offerState = scheduledOffers.get(id);
+          if (offerState) {
+            if (offerState.timerId) clearTimeout(offerState.timerId);
+            scheduledOffers.delete(id);
+          }
+        }
+
+        const rejectedRides = (global as any).rejectedRides;
+        if (rejectedRides instanceof Map) {
+          rejectedRides.delete(id);
+        }
+      } catch (e) {
+        console.warn('[admin] failed to clear socket state on unassign', e);
+      }
+
+      updatedRide = await prisma.ride.update({
+        where: { id },
+        data: {
+          driverId: null,
+          car: null,
+          driverQueue: [],
+          status: 'CONFIRMED',
+          explanation: 'Driver unassigned by dispatcher',
+        }
+      });
+
+      return NextResponse.json({ ok:true, ride: updatedRide, message: `Driver #${previousDriverId} was unassigned from ride #${id}.` });
     }
 
     // Special handling for MARK_PAID action

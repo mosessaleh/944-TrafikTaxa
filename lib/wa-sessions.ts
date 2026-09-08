@@ -26,9 +26,12 @@ initRedis().then((client) => {
 }).catch(() => {});
 
 function getSecret(): string {
+  // Use a dedicated secret for session-token HMAC. Never fall back to the
+  // WhatsApp access token (which is sent to Meta and may leak in logs).
   return process.env.WHATSAPP_WEBHOOK_SECRET
-    || process.env.WHATSAPP_ACCESS_TOKEN
-    || (() => { throw new Error('WHATSAPP_WEBHOOK_SECRET or WHATSAPP_ACCESS_TOKEN is required for session token generation'); })();
+    || process.env.AUTH_SECRET
+    || process.env.JWT_SECRET
+    || (() => { throw new Error('WHATSAPP_WEBHOOK_SECRET or AUTH_SECRET is required for session token generation'); })();
 }
 
 function generateSessionToken(phone: string): string {

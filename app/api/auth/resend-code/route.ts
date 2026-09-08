@@ -24,6 +24,7 @@ export async function POST(req: Request){
 
     return NextResponse.json({ ok:true });
   }catch(e:any){
-    return NextResponse.json({ ok:false, error:e?.message||'Invalid request' }, { status:400 });
+    const errorMessage = process.env.NODE_ENV === 'production' ? 'Invalid request' : (e?.message || 'Invalid request');
+    return NextResponse.json({ ok:false, error: errorMessage }, { status:400 });
   }
 }

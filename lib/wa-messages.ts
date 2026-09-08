@@ -78,10 +78,10 @@ export const MSG = {
   },
   bookingCard: (bookingId: number, vtName: string, from: string, to: string, price: number, paymentUrl: string, lang: 'ar'|'dk'|'en', stop?: string) => {
     const cancelNote = lang === 'ar'
-      ? '\n\n⏱️ يمكنك إلغاء الحجز خلال 3 دقائق بإرسال "cancel".'
+      ? '\n\nيمكنك إلغاء الطلب بإرسال "cancel" قبل إتمام الدفع.'
       : lang === 'dk'
-        ? '\n\n⏱️ Du kan annullere bookingen inden for 3 minutter ved at sende "cancel".'
-        : '\n\n⏱️ You can cancel this booking within 3 minutes by sending "cancel".';
+        ? '\n\nDu kan annullere ved at sende "cancel", inden betalingen gennemføres.'
+        : '\n\nYou can cancel by sending "cancel" before completing payment.';
     const stopLine = stop ? (lang === 'ar' ? `\n🛑 ${stop}` : lang === 'dk' ? `\n🛑 ${stop}` : `\n🛑 ${stop}`) : '';
     if (lang === 'ar') {
       return `📋 الحجز #${bookingId}\n🚕 ${vtName}\n📍 ${from} → ${to}${stopLine}\n💰 ${price} DKK\n\nللدفع بالبطاقة:\n${paymentUrl}\n\nسيتم تأكيد الحجز بعد إتمام الدفع.${cancelNote}`;
@@ -95,11 +95,6 @@ export const MSG = {
     ar: '✅ تم إلغاء الحجز بنجاح.',
     dk: '✅ Bookingen er annulleret.',
     en: '✅ Booking cancelled successfully.',
-  },
-  cancelExpired: {
-    ar: '❌ انتهت مهلة الإلغاء (3 دقائق). لا يمكن إلغاء الحجز الآن.',
-    dk: '❌ Annulleringsfristen (3 minutter) er udløbet. Bookingen kan ikke annulleres nu.',
-    en: '❌ Cancellation window (3 minutes) has expired. The booking cannot be cancelled now.',
   },
   cancelFailed: {
     ar: '❌ فشل إلغاء الحجز. يرجى التواصل مع الدعم.',
@@ -127,9 +122,9 @@ export const MSG = {
     en: '✅ Ride cancelled. No driver was assigned yet.',
   },
   minimumFareNote: {
-    ar: (minPrice: number) => `⚠️ السعر المحسوب أقل من ${minPrice} كرون، وهو الحد الأدنى للأجرة. سيتم تطبيق الحد الأدنى ${minPrice} DKK.`,
-    dk: (minPrice: number) => `⚠️ Den beregnede pris er under ${minPrice} kr., som er minimumsprisen. Minimumsprisen på ${minPrice} DKK vil blive anvendt.`,
-    en: (minPrice: number) => `⚠️ The calculated fare is below the ${minPrice} DKK minimum. The minimum fare of ${minPrice} DKK will be applied.`,
+    ar: (minPrice: number) => `⚠️ تم تطبيق الحد الأدنى للأجرة ${minPrice} DKK لأن السعر المحسوب كان أقل من ذلك.`,
+    dk: (minPrice: number) => `⚠️ Minimumsprisen på ${minPrice} DKK er anvendt, da den beregnede pris var lavere.`,
+    en: (minPrice: number) => `⚠️ The minimum fare of ${minPrice} DKK has been applied because the calculated price was lower.`,
   },
 };
 
@@ -144,14 +139,18 @@ export const RESET_MSG: Record<string, string> = {
 2️⃣ إلى أين نذهب؟
 3️⃣ محطة في الطريق؟ (اختياري - اكتب "لا" للتخطي)
 4️⃣ متى تريد الرحلة؟
-5️⃣ نوع السيارة: عادية(4)/كبيرة(6-7)/فان(8)/لكزس
+5️⃣ نوع السيارة:
+   • عادية — 4 ركاب، أمتعة محدودة
+   • كبيرة — 6 ركاب بدون أمتعة (أو 4 مع أمتعة)
+   • فان — 7 ركاب أو أمتعة كثيرة
+   • لكزس — فاخرة
 6️⃣ طريقة الدفع: كاش أو بطاقة
 
 مثال للرسالة الواحدة:
-"المحطة المركزية إلى المطار، فان، الآن، كاش"
+"من المحطة المركزية إلى المطار، فان، الآن، كاش"
 
 أوامر سريعة:
-/reset • cancel • rebook 123
+/reset • cancel • rebook 123 • edit 123
 
 جاهز؟ من أين ننطلق؟`,
   dk: `🔄 Nulstillet!
@@ -161,12 +160,16 @@ export const RESET_MSG: Record<string, string> = {
 2️⃣ Hvor skal du hen?
 3️⃣ Stop undervejs? (valgfrit)
 4️⃣ Hvornår?
-5️⃣ Bil: Standard(4)/Stor(6-7)/Van(8)/Luksus
+5️⃣ Bil:
+   • Standard — 4 passagerer, begrænset bagage
+   • Stor — 6 passagerer uden bagage (eller 4 med bagage)
+   • Van — 7 passagerer eller meget bagage
+   • Luksus — premium
 6️⃣ Betaling: Kontant/Kort
 
 Eksempel: "Fra Hovedbanegården til lufthavnen, varevogn, nu, kontant"
 
-Kommandoer: /reset • cancel • rebook 123
+Kommandoer: /reset • cancel • rebook 123 • edit 123
 
 Klar? Hvor skal du afhentes?`,
   en: `🔄 Reset!
@@ -176,7 +179,11 @@ Klar? Hvor skal du afhentes?`,
 2️⃣ Dropoff location?
 3️⃣ Any stop along the way? (optional - type "no")
 4️⃣ When do you need the ride?
-5️⃣ Vehicle: Standard(4)/Large(6-7)/Van(8)/Luxury
+5️⃣ Vehicle:
+   • Standard — 4 passengers, limited luggage
+   • Large — 6 passengers without luggage (or 4 with luggage)
+   • Van — 7 passengers or lots of luggage
+   • Luxury — premium
 6️⃣ Payment: Cash or Card
 
 Example: "Central Station to Airport, van, now, cash"
@@ -265,7 +272,7 @@ export const FAV_MSG = {
     en: '⭐ *Your saved addresses:*\n\n',
   },
   emptyFavs: {
-    ar: 'ليس لديك عناوين محفوظة بعد.\n\nلإضافة عنوان: اكتب "احفظ" متبوعاً بالتسمية ثم العنوان.\nمثال: *احفظ البيت شارع الملك فهد، الرياض*',
+    ar: 'ليس لديك عناوين محفوظة بعد.\n\nلإضافة عنوان: اكتب "احفظ" متبوعاً بالتسمية ثم العنوان.\nمثال: *احفظ البيت Nørregade 12, 3600 Frederikssund*',
     dk: 'Du har ingen gemte adresser endnu.\n\nFor at tilføje en: skriv "gem" efterfulgt af navn og adresse.\nEksempel: *gem hjem Nørregade 12, 3600 Frederikssund*',
     en: 'You have no saved addresses yet.\n\nTo add one: type "save" followed by a label and the address.\nExample: *save home 123 Main St, Copenhagen*',
   },
@@ -295,7 +302,7 @@ export const FAV_MSG = {
     en: '❌ You reached the limit (10 saved addresses). Delete one first.',
   },
   favSaveHint: {
-    ar: 'لحفظ عنوان: *احفظ [تسمية] [العنوان]*\nمثال: *احفظ البيت شارع الملك فهد، الرياض*\n\nلحذف: *حذف [الرقم]*\nمثال: *حذف 2*',
+    ar: 'لحفظ عنوان: *احفظ [تسمية] [العنوان]*\nمثال: *احفظ البيت Nørregade 12, 3600 Frederikssund*\n\nلحذف: *حذف [الرقم]*\nمثال: *حذف 2*',
     dk: 'Gem adresse: *gem [navn] [adresse]*\nEksempel: *gem hjem Nørregade 12, 3600*\n\nSlet: *slet [nummer]*\nEksempel: *slet 2*',
     en: 'Save address: *save [label] [address]*\nExample: *save home 123 Main St, Copenhagen*\n\nDelete: *delete [number]*\nExample: *delete 2*',
   },
@@ -332,14 +339,6 @@ export const HIST_MSG = {
     CONFIRMED: { ar: 'مؤكدة', dk: 'Bekræftet', en: 'Confirmed' },
     DISPATCHED: { ar: 'في الطريق', dk: 'På vej', en: 'Dispatched' },
     ONGOING: { ar: 'جارية', dk: 'I gang', en: 'Ongoing' },
-  },
-};
-
-export const CHAT_MSG = {
-  driverMessage: {
-    ar: (msg: string, rideId: number) => `💬 *رسالة من السائق:*\n\n"${msg}"\n\n📋 رقم الرحلة: ${rideId}\n\nيمكنك الرد على هذه الرسالة للتواصل مع السائق.`,
-    dk: (msg: string, rideId: number) => `💬 *Besked fra chauffør:*\n\n"${msg}"\n\n📋 Tur #${rideId}\n\nSvar på denne besked for at skrive til chaufføren.`,
-    en: (msg: string, rideId: number) => `💬 *Message from driver:*\n\n"${msg}"\n\n📋 Ride #${rideId}\n\nReply to this message to chat with the driver.`,
   },
 };
 

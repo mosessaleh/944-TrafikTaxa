@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getUserFromRequest } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { createNotification } from '@/lib/notification-service';
+import { validateCSRFForBrowserRequest } from '@/lib/csrf';
 
 const prismaAny = prisma as any;
 
@@ -19,6 +20,11 @@ export async function POST(
     const user = await getUserFromRequest(request);
     if (!user || user.type !== 'user') {
       return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+    }
+
+    // CSRF protection for browser (cookie) sessions
+    if (!(await validateCSRFForBrowserRequest(request, user.id))) {
+      return NextResponse.json({ ok: false, error: 'Invalid CSRF token' }, { status: 403 });
     }
 
     const bookingId = Number(params.id);

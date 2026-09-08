@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthSecret, getUserFromCookie } from '@/lib/auth';
 import { encryptPaymentToken } from '@/lib/crypto';
 import { prisma } from '@/lib/db';
+import { stripe } from '@/lib/stripe';
 import { verify } from 'jsonwebtoken';
 import { z } from 'zod';
 
@@ -111,6 +112,46 @@ export async function POST(request: NextRequest) {
 
     const body = await request.json();
     const validatedData = CreatePaymentMethodSchema.parse(body);
+
+    // For Stripe, the token must be a real PaymentMethod already attached to the
+    // user's Stripe customer. Never accept arbitrary/unverified client tokens.
+    if (validatedData.provider === 'stripe') {
+      const userWithCustomer = await (prisma as any).user.findUnique({
+        where: { id: user.id },
+        select: { stripeCustomerId: true }
+      });
+      const customerId = userWithCustomer?.stripeCustomerId;
+      if (!customerId) {
+        return NextResponse.json(
+          { error: 'User does not have a Stripe customer' },
+          { status: 400 }
+        );
+      }
+
+      let paymentMethod: any;
+      try {
+        paymentMethod = await stripe().paymentMethods.retrieve(validatedData.token);
+      } catch {
+        return NextResponse.json(
+          { error: 'Invalid Stripe payment method token' },
+          { status: 400 }
+        );
+      }
+
+      if (paymentMethod.type !== 'card') {
+        return NextResponse.json(
+          { error: 'Only card payment methods are supported' },
+          { status: 400 }
+        );
+      }
+
+      if ((paymentMethod as any).customer !== customerId) {
+        return NextResponse.json(
+          { error: 'Payment method is not attached to your account. Use the setup flow.' },
+          { status: 400 }
+        );
+      }
+    }
 
     // If setting as default, unset other defaults first
     if (validatedData.isDefault) {

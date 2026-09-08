@@ -3,9 +3,10 @@ import { z } from 'zod';
 import { verify } from 'jsonwebtoken';
 import { prisma } from '@/lib/db';
 import { hashPassword } from '@/lib/auth';
+import { revokeDriverSessions } from '@/lib/session-manager';
 import { requireAuthSecret } from '@/lib/security-config';
 
-const Schema = z.object({ token: z.string().min(10), password: z.string().min(8) });
+const Schema = z.object({ token: z.string().min(10), password: z.string().min(8).regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/, 'Password must contain uppercase, lowercase, and a number') });
 
 export async function POST(req: Request){
   try {
@@ -39,6 +40,9 @@ export async function POST(req: Request){
         resetExpires: null
       } as any
     });
+
+    // Invalidate all existing driver sessions after password reset
+    await revokeDriverSessions(decoded.driverId);
 
     return NextResponse.json({ ok: true, message: 'Password reset successfully' });
   } catch (error: any) {

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import crypto from 'crypto';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { getUserFromCookie } from '@/lib/auth';
@@ -44,7 +45,7 @@ export async function PUT(req: Request){
   const data = Schema.parse(await req.json());
   const emailChanged = data.email.toLowerCase() !== (me as any).email.toLowerCase();
   const update:any = { firstName:data.firstName, lastName:data.lastName, phone:data.phone, address:data.address };
-  if(emailChanged){ update.pendingEmail = data.email; update.pendingEmailCode = String(Math.floor(100000+Math.random()*900000)); update.pendingEmailExpires = new Date(Date.now()+1000*60*30); }
+  if(emailChanged){ update.pendingEmail = data.email; update.pendingEmailCode = String(crypto.randomInt(100000, 999999)); update.pendingEmailExpires = new Date(Date.now()+1000*60*30); }
   await prisma.user.update({ where:{ id: me.id }, data: update });
   return NextResponse.json({ ok:true, pendingEmail: emailChanged? data.email: null });
 }

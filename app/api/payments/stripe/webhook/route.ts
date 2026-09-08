@@ -37,6 +37,27 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ received: true });
       }
 
+      // Verify the session is actually paid and the amount matches the booking price.
+      // Never trust the checkout session amount without cross-checking the DB price.
+      if (session.payment_status !== 'paid') {
+        console.error(`[Stripe Webhook] Booking #${bookingId}: session not paid (${session.payment_status})`);
+        return NextResponse.json({ received: true });
+      }
+
+      if (session.currency !== 'dkk') {
+        console.error(`[Stripe Webhook] Booking #${bookingId}: unexpected currency ${session.currency}`);
+        return NextResponse.json({ received: true });
+      }
+
+      const expectedAmountOre = Math.round(Number(booking.price) * 100);
+      const paidAmountOre = Number(session.amount_total);
+      if (!Number.isFinite(paidAmountOre) || paidAmountOre !== expectedAmountOre) {
+        console.error(
+          `[Stripe Webhook] Booking #${bookingId}: amount mismatch (expected ${expectedAmountOre} øre, paid ${paidAmountOre} øre)`
+        );
+        return NextResponse.json({ received: true });
+      }
+
       // Update booking as paid
       await (prisma as any).ride.update({
         where: { id: booking.id },

@@ -8,9 +8,9 @@ import { validateRequestOrigin } from '@/lib/security-headers';
 
 const Schema = z.object({
   email: z.string().email(),
-  password: z.string().min(8),
-  firstName: z.string().min(1).regex(/^[^\u0600-\u06FF\s\-'\.]+$/u, "First name contains invalid characters"),
-  lastName: z.string().min(1).regex(/^[^\u0600-\u06FF\s\-'\.]+$/u, "Last name contains invalid characters"),
+  password: z.string().min(8).regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/, 'Password must contain uppercase, lowercase, and a number'),
+  firstName: z.string().min(1).regex(/^[\u0600-\u06FF\s\-'.a-zA-Z]+$/u, "First name contains invalid characters"),
+  lastName: z.string().min(1).regex(/^[\u0600-\u06FF\s\-'.a-zA-Z]+$/u, "Last name contains invalid characters"),
   phone: z.string().min(6),
   address: z.string().min(1)
 });

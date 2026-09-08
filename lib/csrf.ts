@@ -57,8 +57,7 @@ export async function getCSRFToken(_userId: number): Promise<string | null> {
 }
 
 // Middleware function to validate CSRF token
-export async function validateCSRFMiddleware(request: Request, userId: number): Promise<boolean> {
-  try {
+export async function validateCSRFMiddleware(request: Request, userId: number): Promise<boolean> {  try {
     if (!userId || !Number.isFinite(Number(userId))) {
       return false;
     }
@@ -96,4 +95,15 @@ export function createCSRFTokenResponse(): { csrfToken: string } {
   return {
     csrfToken: generateCSRFToken()
   };
+}
+
+// Validate CSRF for routes that support both browser (cookie) and native
+// (bearer token) authentication. Native clients are not susceptible to CSRF
+// because they do not carry ambient cookie credentials.
+export async function validateCSRFForBrowserRequest(request: Request, userId: number): Promise<boolean> {
+  const authHeader = request.headers.get('authorization');
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return true;
+  }
+  return validateCSRFMiddleware(request, userId);
 }

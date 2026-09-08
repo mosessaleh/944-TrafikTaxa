@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { getAuthSecret, getUserFromCookie } from '@/lib/auth';
 import { normalizeInput, sanitizeName, sanitizeAddress } from '@/lib/sanitize';
 import { limitOrThrow, clientIpKey } from '@/lib/rate-limit';
+import { validateCSRFForBrowserRequest } from '@/lib/csrf';
 import { verify } from 'jsonwebtoken';
 
 const JWT_SECRET = getAuthSecret();
@@ -114,6 +115,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // CSRF protection for browser (cookie) sessions
+    if (!(await validateCSRFForBrowserRequest(request, user.id))) {
+      return NextResponse.json(
+        { ok: false, error: 'Invalid CSRF token' },
+        { status: 403 }
+      );
+    }
+
     // Parse request body
     const body = await request.json();
 
@@ -207,6 +216,14 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json(
         { ok: false, error: 'Authentication required' },
         { status: 401 }
+      );
+    }
+
+    // CSRF protection for browser (cookie) sessions
+    if (!(await validateCSRFForBrowserRequest(request, user.id))) {
+      return NextResponse.json(
+        { ok: false, error: 'Invalid CSRF token' },
+        { status: 403 }
       );
     }
 

@@ -193,13 +193,18 @@ export async function sendWAButtons(
   };
   if (footerText) interactive.footer = { text: footerText };
 
-  return waFetch('messages', {
-    messaging_product: 'whatsapp',
-    recipient_type: 'individual',
-    to: phone,
-    type: 'interactive',
-    interactive,
-  });
+  const send = async () => {
+    const ok = await waFetch('messages', {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: phone,
+      type: 'interactive',
+      interactive,
+    });
+    logMessage({ phone, direction: 'outbound', type: 'interactive', content: bodyText, status: ok ? 'sent' : 'failed', errorMessage: ok ? undefined : 'send failed' });
+    return ok;
+  };
+  return enqueueWa(send);
 }
 
 export async function sendWAList(
@@ -217,23 +222,28 @@ export async function sendWAList(
     return sendWAText(phone, `${bodyText}\n\n${rows.join('\n')}`);
   }
 
-  return waFetch('messages', {
-    messaging_product: 'whatsapp',
-    recipient_type: 'individual',
-    to: phone,
-    type: 'interactive',
-    interactive: {
-      type: 'list',
-      body: { text: bodyText },
-      action: {
-        button: buttonText || 'Select',
-        sections: sections.map(s => ({
-          title: s.title,
-          rows: s.rows.map(r => ({ id: r.id, title: r.title, ...(r.description ? { description: r.description } : {}) })),
-        })),
+  const send = async () => {
+    const ok = await waFetch('messages', {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: phone,
+      type: 'interactive',
+      interactive: {
+        type: 'list',
+        body: { text: bodyText },
+        action: {
+          button: buttonText || 'Select',
+          sections: sections.map(s => ({
+            title: s.title,
+            rows: s.rows.map(r => ({ id: r.id, title: r.title, ...(r.description ? { description: r.description } : {}) })),
+          })),
+        },
       },
-    },
-  });
+    });
+    logMessage({ phone, direction: 'outbound', type: 'interactive', content: bodyText, status: ok ? 'sent' : 'failed', errorMessage: ok ? undefined : 'send failed' });
+    return ok;
+  };
+  return enqueueWa(send);
 }
 
 export async function sendWATemplate(

@@ -2,6 +2,8 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { calculateDistance, getDistanceAndDuration } from '@/lib/distance';
 import { computePrice } from '@/lib/price';
+import { getUserFromCookie } from '@/lib/auth';
+import { getInternalApiKey } from '@/lib/internal-api';
 
 interface VehicleWithStatus {
   id: number;
@@ -25,8 +27,17 @@ interface OnlineDriver {
   currentRideId: number | null;
 }
 
+const INTERNAL_BASE_URL = 'http://localhost:3000';
+
 export async function GET(request: Request) {
   try {
+    // Requires an authenticated session: this endpoint exposes live driver
+    // locations and license plates, so it must never be publicly accessible.
+    const user = await getUserFromCookie();
+    if (!user) {
+      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+    }
+
     const { searchParams } = new URL(request.url);
     const pickupLat = searchParams.get('pickupLat');
     const pickupLon = searchParams.get('pickupLon');
@@ -34,11 +45,8 @@ export async function GET(request: Request) {
     const dropoffLat = searchParams.get('dropoffLat');
     const dropoffLon = searchParams.get('dropoffLon');
 
-    console.log('Available-vehicles: Request params:', { pickupLat, pickupLon, vehicleTypeId, dropoffLat, dropoffLon });
-
     // For testing - return empty array if no params
     if (!pickupLat && !pickupLon && !vehicleTypeId) {
-      console.log('Available-vehicles: No params provided, returning empty for testing');
       return NextResponse.json({
         ok: true,
         vehicles: [],
@@ -48,16 +56,14 @@ export async function GET(request: Request) {
 
     // If strategy parameters are provided, use the vehicle selection strategy
     if (pickupLat && pickupLon && vehicleTypeId) {
-      console.log('Available-vehicles: Using strategy with params:', { pickupLat, pickupLon, vehicleTypeId });
-      console.log('Available-vehicles: Using strategy with params:', { pickupLat, pickupLon, vehicleTypeId });
       try {
       const strategyResponse = await fetch(
-          `${process.env.NEXTAUTH_URL || 'http://localhost:3000'}/api/vehicle-selection`,
+          `${INTERNAL_BASE_URL}/api/vehicle-selection`,
           {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'x-internal-api-key': process.env.INTERNAL_API_KEY || ''
+              'x-internal-api-key': getInternalApiKey()
             },
             body: JSON.stringify({
               pickupLat: parseFloat(pickupLat),
@@ -68,7 +74,6 @@ export async function GET(request: Request) {
           }
         );
 
-        console.log('Available-vehicles: Strategy response status:', strategyResponse.status);
         if (strategyResponse.status === 403) {
           return NextResponse.json({
             ok: false,
@@ -77,7 +82,6 @@ export async function GET(request: Request) {
         }
         if (strategyResponse.ok) {
           const strategyData = await strategyResponse.json();
-          console.log('Available-vehicles: Strategy data:', { ok: strategyData.ok, vehiclesCount: strategyData.vehicles?.length });
           if (strategyData.ok && strategyData.vehicles?.length > 0) {
             // Get full vehicle details for the selected vehicles
             const vehicles = await (prisma as any).comVehicles.findMany({
@@ -149,8 +153,6 @@ export async function GET(request: Request) {
               vehicles: vehiclesWithStatus,
               strategyUsed: true
             });
-          } else {
-            console.log('Available-vehicles: Strategy data not ok or no vehicles');
           }
         }
       } catch (strategyError) {
@@ -160,16 +162,9 @@ export async function GET(request: Request) {
           error: 'Vehicle selection strategy unavailable'
         }, { status: 500 });
       }
-    } else {
-      // No strategy parameters provided - return all online vehicles for map display
-      console.log('Available-vehicles: No strategy params, returning all online vehicles for map display');
-  
-      // Debug: Check online drivers
-      console.log('Available-vehicles: Checking online drivers...');
     }
 
     // Fallback/Map display: Get all online drivers with their car assignments
-    console.log('Available-vehicles: Starting fallback query for online drivers');
     const onlineDrivers = await prisma.comDriver.findMany({
       where: {
         isOnline: true,
@@ -182,12 +177,13 @@ export async function GET(request: Request) {
         currentRideId: true
       }
     }) as OnlineDriver[];
-    console.log('Available-vehicles: Found online drivers:', onlineDrivers.length);
-    console.log('Available-vehicles: Sample drivers:', onlineDrivers.slice(0, 3));
 
     if (onlineDrivers.length === 0) {
-      console.log('No online drivers found, returning mock vehicles for testing');
-      // Return mock vehicles for testing when no real vehicles exist
+      // Do not fabricate mock vehicles in production
+      if (process.env.NODE_ENV !== 'development') {
+        return NextResponse.json({ ok: true, vehicles: [], strategyUsed: false });
+      }
+      // Return mock vehicles for testing when no real vehicles exist (dev only)
       const mockVehicles = [
         {
           id: 1,
@@ -227,7 +223,6 @@ export async function GET(request: Request) {
     }
 
     const carPlates = onlineDrivers.map((d: OnlineDriver) => d.car).filter((car): car is string => car !== null);
-    console.log('Available-vehicles: Car plates:', carPlates.slice(0, 5));
 
     // Get vehicles with location data
     let vehicles: any[];
@@ -250,8 +245,6 @@ export async function GET(request: Request) {
           status: true
         }
       });
-      console.log('Available-vehicles: Found vehicles:', vehicles.length);
-      console.log('Available-vehicles: Sample vehicles:', vehicles.slice(0, 3));
     } catch (vehicleError) {
       console.error('Error fetching vehicles:', vehicleError);
       return NextResponse.json({ ok: true, vehicles: [] });
@@ -290,13 +283,7 @@ export async function GET(request: Request) {
     return NextResponse.json({
       ok: true,
       vehicles: availableVehicles,
-      strategyUsed: false, // Indicate this is not using smart selection
-      debug: {
-        onlineDriversCount: onlineDrivers.length,
-        carPlatesCount: carPlates.length,
-        vehiclesCount: vehicles.length,
-        availableVehiclesCount: availableVehicles.length
-      }
+      strategyUsed: false // Indicate this is not using smart selection
     });
   } catch (e: any) {
     console.error('Failed to fetch available vehicles:', e?.stack || e?.message || e);

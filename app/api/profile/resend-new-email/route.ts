@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import crypto from 'crypto';
 import { prisma } from '@/lib/db';
 import { getUserFromCookie } from '@/lib/auth';
 import { sendEmail } from '@/lib/email';
@@ -18,7 +19,7 @@ export async function POST(req: Request){
     const user = await prisma.user.findUnique({ where: { id: me.id } });
     if (!user?.pendingEmail) return NextResponse.json({ ok:false, error:'If an account exists you will receive an email.' }, { status:200 });
 
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const code = crypto.randomInt(100000, 999999).toString();
     const expires = new Date(Date.now() + 1000 * 60 * 15);
 
     await prisma.user.update({ where: { id: me.id }, data: { pendingEmailCode: code, pendingEmailExpires: expires } });

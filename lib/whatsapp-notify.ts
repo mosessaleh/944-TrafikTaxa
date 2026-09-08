@@ -1,7 +1,16 @@
 import { prisma } from '@/lib/db';
 import { sendWAText, sendWATemplate } from '@/lib/wa-client';
 import { logWAError } from '@/lib/wa-logger';
-import { resetSession } from '@/lib/wa-sessions';
+import { resetSession, getUserSession } from '@/lib/wa-sessions';
+
+type Lang = 'ar' | 'dk' | 'en';
+
+async function getLang(phone: string): Promise<Lang> {
+  const s = await getUserSession(phone);
+  const lang = s?.collected?.['_language'];
+  if (lang === 'ar' || lang === 'dk' || lang === 'en') return lang;
+  return 'en';
+}
 
 async function sendTemplateOrText(
   phone: string,
@@ -12,54 +21,6 @@ async function sendTemplateOrText(
   const sent = await sendWATemplate(phone, templateName, 'en', params);
   if (!sent) {
     await sendWAText(phone, fallbackText);
-  }
-}
-
-/**
- * Notify customer that a driver accepted their ride
- */
-export async function notifyDriverAccepted(rideId: number) {
-  try {
-    const ride = await prisma.ride.findUnique({
-      where: { id: rideId },
-      select: {
-        id: true,
-        pickupAddress: true,
-        dropoffAddress: true,
-        user: { select: { phone: true, firstName: true } },
-        driver: {
-          select: {
-            drFname: true,
-            drLname: true,
-            car: true,
-            drPhone: true,
-          },
-        },
-      },
-    });
-
-    if (!ride?.user?.phone) return;
-
-    const driver = ride.driver as any;
-    const driverName = driver ? `${driver.drFname} ${driver.drLname}` : 'Driver';
-    const carInfo = driver?.car || 'N/A';
-
-    const msg = `🚕 *Driver assigned!*\n\n`
-      + `Driver: ${driverName}\n`
-      + `Car: ${carInfo}\n`
-      + `📋 Ride #${ride.id}\n`
-      + `📍 ${ride.pickupAddress} → ${ride.dropoffAddress}\n\n`
-      + `The driver is on the way to pick you up.`;
-
-    await sendTemplateOrText(ride.user.phone, 'driver_assigned', [
-      driverName,
-      carInfo,
-      String(ride.id),
-      ride.pickupAddress,
-      ride.dropoffAddress,
-    ], msg);
-  } catch (e) {
-    logWAError('[WA Notify] Driver accepted error:', e);
   }
 }
 
@@ -79,10 +40,13 @@ export async function notifyCustomerPickedUp(rideId: number) {
 
     if (!ride?.user?.phone) return;
 
-    const msg = `✅ *You've been picked up!*\n\n`
-      + `📋 Ride #${ride.id}\n`
-      + `📍 Heading to: ${ride.dropoffAddress}\n\n`
-      + `Enjoy your ride! 🚕`;
+    const lang = await getLang(ride.user.phone);
+
+    const msg = lang === 'ar'
+      ? `✅ *تم اصطحابك!*\n\n📋 رقم الرحلة: #${ride.id}\n📍 الوجهة: ${ride.dropoffAddress}\n\nاستمتع برحلتك! 🚕`
+      : lang === 'dk'
+        ? `✅ *Du er blevet hentet!*\n\n📋 Tur #${ride.id}\n📍 Destination: ${ride.dropoffAddress}\n\nGod tur! 🚕`
+        : `✅ *You've been picked up!*\n\n📋 Ride #${ride.id}\n📍 Heading to: ${ride.dropoffAddress}\n\nEnjoy your ride! 🚕`;
 
     await sendTemplateOrText(ride.user.phone, 'ride_picked_up', [
       String(ride.id),
@@ -110,18 +74,22 @@ export async function notifyCustomerCompleted(rideId: number, invoiceId: number)
 
     if (!ride?.user?.phone) return;
 
+    const lang = await getLang(ride.user.phone);
     const baseUrl = process.env.PUBLIC_BASE_URL || process.env.NEXTAUTH_URL || 'http://localhost:3000';
     const invoiceLink = `${baseUrl}/invoice/${invoiceId}`;
 
     const priceDisplay = Number(ride.price).toFixed(2);
-    const paymentMethod = ride.paymentMethod === 'cash' ? 'Cash' : 'Card';
+    const paymentLabel = lang === 'ar'
+      ? (ride.paymentMethod === 'meter' ? 'كاش (عداد)' : 'بطاقة')
+      : lang === 'dk'
+        ? (ride.paymentMethod === 'meter' ? 'Kontant (taxameter)' : 'Kort')
+        : (ride.paymentMethod === 'meter' ? 'Cash (meter)' : 'Card');
 
-    const msg = `🏁 *Ride completed!*\n\n`
-      + `📋 Ride #${ride.id}\n`
-      + `💰 Price: ${priceDisplay} DKK\n`
-      + `💵 Payment: ${paymentMethod}\n\n`
-      + `🧾 *Receipt:* ${invoiceLink}\n\n`
-      + `Thank you for choosing 944 Trafik! 🚕`;
+    const msg = lang === 'ar'
+      ? `🏁 *اكتملت الرحلة!*\n\n📋 رقم الرحلة: #${ride.id}\n💰 السعر: ${priceDisplay} DKK\n💵 الدفع: ${paymentLabel}\n\n🧾 *الفاتورة:* ${invoiceLink}\n\nشكراً لاختيارك 944 ترافيك! 🚕`
+      : lang === 'dk'
+        ? `🏁 *Turen er gennemført!*\n\n📋 Tur #${ride.id}\n💰 Pris: ${priceDisplay} DKK\n💵 Betaling: ${paymentLabel}\n\n🧾 *Kvittering:* ${invoiceLink}\n\nTak fordi du valgte 944 Trafik! 🚕`
+        : `🏁 *Ride completed!*\n\n📋 Ride #${ride.id}\n💰 Price: ${priceDisplay} DKK\n💵 Payment: ${paymentLabel}\n\n🧾 *Receipt:* ${invoiceLink}\n\nThank you for choosing 944 Trafik! 🚕`;
 
     await sendTemplateOrText(ride.user.phone, 'ride_completed', [
       String(ride.id),

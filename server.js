@@ -117,6 +117,13 @@ async function canAccessBooking(bookingId, socket) {
   }
 }
 
+// Sanitize chat text: strip control chars and angle brackets to prevent HTML/XSS injection
+function sanitizeChatText(input) {
+  if (typeof input !== 'string') return '';
+  try { input = input.normalize('NFC'); } catch (_) { /* ignore */ }
+  return input.replace(/[\p{Cc}\p{Cs}<>]/gu, '').trim();
+}
+
 const PICKUP_PROXIMITY_THRESHOLD_METERS = 30;
 const PICKUP_COUNTDOWN_DURATION_SEC = 300;
 
@@ -3131,6 +3138,12 @@ async function cancelRideWithRefund(ride, options = {}) {
 // Function to auto-assign ride to the closest available driver
 async function autoAssignRide(ride, vehicleInfo) {
   try {
+    // Atomically claim the ride for assignment. This check-and-set is
+    // synchronous (no await before it) so it cannot interleave with another
+    // dispatcher (e.g. checkForNewRides vs reassignRide) assigning the same ride.
+    if (global.activeOffers.has(ride.id)) return;
+    global.activeOffers.set(ride.id, -1); // sentinel: assignment in progress
+
     // (removed verbose log)
     // original: console.log(`Starting auto-assign for ride ${ride.id} with ${vehicleInfo.length} potential vehicles`);
     // Parse vehicle info to get driver IDs and times
@@ -3291,7 +3304,9 @@ async function autoAssignRide(ride, vehicleInfo) {
 
     // (removed verbose log)
     // original: console.log(`No available drivers found for ride ${ride.id} - checked ${availableDrivers.length} drivers`);
+    if (global.activeOffers.get(ride.id) === -1) global.activeOffers.delete(ride.id);
   } catch (error) {
+    if (global.activeOffers.get(ride.id) === -1) global.activeOffers.delete(ride.id);
     console.error('Error in auto-assign ride:', error);
   }
 }
@@ -4127,9 +4142,13 @@ app.prepare().then(() => {
       const jwt = require('jsonwebtoken');
       const decoded = jwt.verify(authToken, SOCKET_JWT_SECRET, { algorithms: ['HS256'] });
       socket.data = socket.data || {};
-      const resolvedDriverId = decoded?.driverId || (decoded?.type === 'driver' ? decoded?.id : null);
-      socket.data.userId = decoded?.id || decoded?.userId || decoded?.sub || null;
+      const tokenType = decoded?.type;
+      const resolvedDriverId = decoded?.driverId || (tokenType === 'driver' ? decoded?.id : null);
+      // Only derive a user id for user tokens; driver tokens must never be
+      // treated as user ids (prevents cross-entity IDOR in canAccessBooking).
+      socket.data.userId = tokenType === 'user' ? (decoded?.id || decoded?.userId || decoded?.sub || null) : null;
       socket.data.driverId = resolvedDriverId || null;
+      socket.data.jti = decoded?.jti || null;
     } catch (error) {
       console.log('Connection rejected: invalid token', error.message);
       socket.disconnect();
@@ -4965,9 +4984,11 @@ app.prepare().then(() => {
 
     socket.on('sendMessage', async (data) => {
       const bookingId = Number(data?.bookingId);
-      const message = typeof data?.message === 'string' ? data.message.trim() : '';
-      const sender = typeof data?.sender === 'string' ? data.sender.trim() : '';
-      if (!Number.isInteger(bookingId) || bookingId <= 0 || !message || message.length > 1000 || !sender || sender.length > 80) {
+      const rawMessage = typeof data?.message === 'string' ? data.message : '';
+      const message = sanitizeChatText(rawMessage);
+      // Derive sender from the authenticated identity, never trust the client payload
+      const sender = socket.data?.driverId ? 'driver' : (socket.data?.userId ? 'user' : '');
+      if (!Number.isInteger(bookingId) || bookingId <= 0 || !message || message.length > 1000 || !sender) {
         socket.emit('error', { type: 'invalid_chat_payload', message: 'Invalid chat message payload' });
         return;
       }

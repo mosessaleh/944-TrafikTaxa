@@ -50,6 +50,31 @@ export async function checkTokenBlacklist(jti?: string): Promise<boolean> {
   }
 }
 
+const USER_REVOKE_PREFIX = 'userrevoke:';
+
+export async function revokeUserSessions(userId: number): Promise<void> {
+  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+  await prisma.tokenBlacklist.upsert({
+    where: { jti: `${USER_REVOKE_PREFIX}${userId}` },
+    update: { expiresAt, createdAt: new Date() },
+    create: { jti: `${USER_REVOKE_PREFIX}${userId}`, expiresAt, createdAt: new Date() },
+  });
+}
+
+export async function isUserSessionRevoked(userId: number, iat?: number): Promise<boolean> {
+  if (!iat) return false;
+  try {
+    const entry = await prisma.tokenBlacklist.findUnique({
+      where: { jti: `${USER_REVOKE_PREFIX}${userId}` },
+    });
+    if (!entry) return false;
+    const revokedAt = Math.floor(entry.createdAt.getTime() / 1000);
+    return iat < revokedAt;
+  } catch {
+    return false;
+  }
+}
+
 export async function hashPassword(password: string){ return hsh(password); }
 export async function comparePassword(plain: string, hashed: string){ return cmp(plain, hashed); }
 
@@ -132,6 +157,11 @@ export async function getUserFromCookie(){
     // Check token expiration (JWT library handles this, but double-check)
     const now = Math.floor(Date.now() / 1000);
     if (dec.exp && dec.exp < now) {
+      return null;
+    }
+
+    // Reject tokens whose jti has been explicitly blacklisted (e.g. logout)
+    if (dec.jti && await checkTokenBlacklist(dec.jti)) {
       return null;
     }
 
@@ -220,6 +250,11 @@ export async function getUserFromCookie(){
         return null;
       }
 
+      // Reject sessions issued before the user's sessions were revoked
+      if (await isUserSessionRevoked(user.id, dec.iat)) {
+        return null;
+      }
+
       if (process.env.NODE_ENV !== 'production') {
         console.log('🔐 getUserFromCookie: Returning user object:', { id: user.id, type: 'user', email: user.email });
       }
@@ -272,6 +307,11 @@ export async function getUserFromBearerToken(request: Request) {
     });
 
     if (!user) {
+      return null;
+    }
+
+    // Reject sessions issued before the user's sessions were revoked
+    if (await isUserSessionRevoked(user.id, decoded.iat)) {
       return null;
     }
 
@@ -348,17 +388,17 @@ export async function requireDriverByJWT(req: Request){
   const token = authHeader.substring(7);
 
   try {
-    console.log('requireDriverByJWT - Verifying token');
     const decoded: any = verify(token, SECRET, { algorithms: ['HS256'] });
     const driverId = Number(decoded?.driverId ?? decoded?.id);
-    console.log('requireDriverByJWT - Token decoded:', {
-      driverId,
-      rawDriverId: decoded?.driverId,
-      rawId: decoded?.id,
-      type: decoded?.type,
-      exp: decoded?.exp,
-      jti: decoded?.jti
-    });
+    if (process.env.NODE_ENV !== 'production') {
+      console.log('requireDriverByJWT - Token decoded:', {
+        driverId,
+        rawDriverId: decoded?.driverId,
+        rawId: decoded?.id,
+        type: decoded?.type,
+        exp: decoded?.exp
+      });
+    }
 
     if (!Number.isFinite(driverId) || driverId <= 0 || decoded?.type !== 'driver') {
       console.log('requireDriverByJWT - Invalid token payload');

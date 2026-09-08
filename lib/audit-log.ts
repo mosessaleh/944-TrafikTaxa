@@ -2,11 +2,16 @@ import { prisma } from '@/lib/db';
 
 function stripPII(metadata?: Record<string, any>): Record<string, any> | undefined {
   if (!metadata) return undefined;
-  const safe = { ...metadata };
-  delete safe.cpr;
-  delete safe.password;
-  delete safe.cardNumber;
-  delete safe.phone;
+  const safe: Record<string, any> = {};
+  const PII_KEYS = new Set([
+    'cpr', 'password', 'hashedPassword', 'cardNumber', 'phone', 'token',
+    'paymentToken', 'accessToken', 'apiKey', 'authorization', 'cvv', 'card',
+    'address', 'fullName',
+  ]);
+  for (const [key, value] of Object.entries(metadata)) {
+    if (PII_KEYS.has(key)) continue;
+    safe[key] = value;
+  }
   return safe;
 }
 
@@ -68,7 +73,7 @@ export class AuditLogger {
           userId: data.userId || null,
           ipAddress: data.ipAddress || null,
           userAgent: data.userAgent || null,
-          metadata: data.metadata || {},
+          metadata: stripPII(data.metadata) || {},
           severity,
           timestamp: new Date(),
         },

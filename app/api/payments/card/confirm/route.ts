@@ -134,6 +134,19 @@ export async function POST(request: Request) {
 
       // Prefer booking/invoice identifiers from Stripe metadata (server-controlled)
       const metadata = (paymentIntent as any).metadata || {};
+
+      // Bind the PaymentIntent to the authenticated user. The intent must have
+      // been created for this user; otherwise a foreign/reused intent could be
+      // submitted to mark a booking paid.
+      const isAdmin = me.type === 'user' && (me as any).role === 'ADMIN';
+      if (!isAdmin && metadata.userId && String(metadata.userId) !== String(me.id)) {
+        console.error("card/confirm: PaymentIntent belongs to a different user", {
+          intentUser: metadata.userId,
+          currentUser: me.id,
+        });
+        return NextResponse.json({ error: "Access denied" }, { status: 403 });
+      }
+
       const metaBookingId = metadata.bookingId ? Number(metadata.bookingId) : undefined;
       const metaInvoiceId = metadata.invoiceId ? Number(metadata.invoiceId) : undefined;
       const metaExpectedAmountDkk = metadata.expectedAmountDkk

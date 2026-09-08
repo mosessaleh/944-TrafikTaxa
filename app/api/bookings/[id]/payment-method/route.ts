@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getUserFromCookie } from '@/lib/auth';
+import { validateCSRFMiddleware } from '@/lib/csrf';
 import { notifyUserInvoiceReady } from '@/lib/notify';
 import { authorizeCardPayment } from '@/lib/payment-processor';
 import { sendEmail } from '@/lib/email';
@@ -16,6 +17,11 @@ export async function POST(
     const me = await getUserFromCookie();
     if (!me) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    // CSRF protection for this state-changing cookie-authenticated route
+    if (!(await validateCSRFMiddleware(request, me.id))) {
+      return NextResponse.json({ error: 'Invalid CSRF token' }, { status: 403 });
     }
 
     // 2. Parse booking ID

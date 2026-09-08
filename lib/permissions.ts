@@ -86,6 +86,15 @@ export function isStaffRole(role: unknown): role is StaffRole {
 export function hasPermission(role: unknown, permission: Permission): boolean {
   if (!isStaffRole(role)) return false;
 
+  // Dangerous permissions are restricted to SUPER_ADMIN only, even though
+  // both ADMIN and SUPER_ADMIN hold `admin.full`.
+  if (
+    (permission === 'danger.manage' || permission === 'users.manage_roles') &&
+    role !== 'SUPER_ADMIN'
+  ) {
+    return false;
+  }
+
   const permissions = ROLE_PERMISSIONS[role];
   return permissions.includes('admin.full') || permissions.includes(permission);
 }

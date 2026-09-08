@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getUserFromCookie } from '@/lib/auth';
+import { validateCSRFMiddleware } from '@/lib/csrf';
 
 export async function PATCH(req: Request, { params }: { params: { id: string } }) {
   try {
@@ -9,6 +10,11 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
 
     if (u.type !== 'user') {
       return NextResponse.json({ ok: false, error: 'Forbidden' }, { status: 403 });
+    }
+
+    // CSRF protection for this state-changing cookie-authenticated route
+    if (!(await validateCSRFMiddleware(req, u.id))) {
+      return NextResponse.json({ ok: false, error: 'Invalid CSRF token' }, { status: 403 });
     }
 
     const bookingId = parseInt(params.id);

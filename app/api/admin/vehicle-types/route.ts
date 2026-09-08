@@ -20,22 +20,39 @@ export async function GET(){
 
 export async function POST(req: Request){
   try{ await requirePermission('settings.manage'); }catch(e:any){ return NextResponse.json({ ok:false }, { status:403 }); }
-  const body = await req.json();
-  const data = Upsert.parse(body);
+  let data;
+  try {
+    const body = await req.json();
+    data = Upsert.parse(body);
+  } catch (e: any) {
+    return NextResponse.json({
+      ok: false,
+      error: 'Invalid vehicle type data',
+      details: e?.issues ? e.issues.map((i: any) => ({ field: i.path?.join('.'), message: i.message })) : String(e?.message || e)
+    }, { status: 400 });
+  }
 
   if (data.id) {
-    // Update existing
-    const item = await prisma.vehicleType.update({
-      where: { id: data.id },
-      data: { key: data.key, title: data.title, capacity: data.capacity, multiplier: data.multiplier, active: data.active }
-    });
-    return NextResponse.json({ ok:true, item });
+    try {
+      // Update existing
+      const item = await prisma.vehicleType.update({
+        where: { id: data.id },
+        data: { key: data.key, title: data.title, capacity: data.capacity, multiplier: data.multiplier, active: data.active }
+      });
+      return NextResponse.json({ ok:true, item });
+    } catch (e: any) {
+      return NextResponse.json({ ok:false, error: e?.message || 'Failed to update vehicle type' }, { status: 500 });
+    }
   } else {
-    // Create new
-    const item = await prisma.vehicleType.create({
-      data: { key: data.key, title: data.title, capacity: data.capacity, multiplier: data.multiplier, active: data.active }
-    });
-    return NextResponse.json({ ok:true, item });
+    try {
+      // Create new
+      const item = await prisma.vehicleType.create({
+        data: { key: data.key, title: data.title, capacity: data.capacity, multiplier: data.multiplier, active: data.active }
+      });
+      return NextResponse.json({ ok:true, item });
+    } catch (e: any) {
+      return NextResponse.json({ ok:false, error: e?.message || 'Failed to create vehicle type' }, { status: 500 });
+    }
   }
 }
 

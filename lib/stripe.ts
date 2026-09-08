@@ -8,8 +8,8 @@ function getStripe() {
     if (!secretKey) {
       throw new Error('STRIPE_SECRET_KEY environment variable is required');
     }
-    // Use Stripe client with the default API version configured on your dashboard
-    stripe = new Stripe(secretKey);
+    // Use Stripe client with a pinned API version to avoid breaking changes
+    stripe = new Stripe(secretKey, { apiVersion: '2025-09-30.clover' });
   }
   return stripe;
 }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { calculateDistance, getDistanceAndDuration } from '@/lib/distance';
 import { computePrice } from '@/lib/price';
+import { isInternalApiKeyValid } from '@/lib/internal-api';
 import Holidays from 'date-holidays';
 
 interface VehicleSelectionRequest {
@@ -72,16 +73,7 @@ const ALLOWED_TYPES: Record<number, number[]> = {
 };
 
 function isInternalAuthorized(request: NextRequest) {
-  const expectedApiKey = process.env.INTERNAL_API_KEY;
-  if (!expectedApiKey) {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('INTERNAL_API_KEY is required');
-    }
-    return request.headers.get('x-internal-api-key') === 'dev-internal-key';
-  }
-
-  const providedApiKey = request.headers.get('x-internal-api-key');
-  return providedApiKey === expectedApiKey;
+  return isInternalApiKeyValid(request.headers.get('x-internal-api-key'));
 }
 
 function estimateEtaMinutes(distanceKm: number) {
@@ -401,7 +393,10 @@ export async function POST(request: NextRequest) {
       const vehicle = vehicleMap.get(driver.car);
       if (!vehicle) continue;
 
-      const resolvedVehicleTypeId = raw.vehicleTypeId || VEHICLE_TYPE_MAP[vehicle.vehicleType] || vehicleTypeId;
+      // Prefer the DB vehicle type (managed by the admin) over the stale value
+      // reported by the driver app socket, which defaults to SEDAN5 and never
+      // updates when the vehicle type is changed in the admin panel.
+      const resolvedVehicleTypeId = VEHICLE_TYPE_MAP[vehicle.vehicleType] || raw.vehicleTypeId || vehicleTypeId;
       const distanceKm = calculateDistance(pickupLat, pickupLon, raw.location.lat, raw.location.lng);
       const etaMinutes = estimateEtaMinutes(distanceKm);
       const rating = Number(driver.rating || 0);

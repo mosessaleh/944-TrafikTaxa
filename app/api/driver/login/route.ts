@@ -274,6 +274,25 @@ export async function POST(request: NextRequest) {
       clientIp,
     );
 
+    // Derive the driver's numeric vehicle type id from their assigned car so the
+    // app reports the correct type when joining the dispatch socket.
+    let vehicleTypeId = 1;
+    if (driver.car) {
+      try {
+        const vehicle = await prisma.comVehicles.findFirst({
+          where: { regNumber: driver.car },
+          select: { vehicleType: true }
+        });
+        if (vehicle?.vehicleType) {
+          const vt = await prisma.vehicleType.findFirst({
+            where: { key: vehicle.vehicleType },
+            select: { id: true }
+          });
+          if (vt) vehicleTypeId = vt.id;
+        }
+      } catch {}
+    }
+
     return jsonWithCors(request, {
       success: true,
       message: 'Login successful',
@@ -285,6 +304,7 @@ export async function POST(request: NextRequest) {
         id: driver.id,
         name: `${driver.drFname} ${driver.drLname}`,
         car: driver.car,
+        vehicleTypeId,
         rating: driver.rating ? parseFloat(driver.rating.toString()) : 5.0,
         fiveStarCount: driver.fiveStarCount || 0,
       },

@@ -32,7 +32,11 @@ export function verifyJWT(token: string, secret: string): { valid: boolean; payl
       .replace(/\+/g, '-')
       .replace(/\//g, '_')
       .replace(/=+$/g, '');
-    if (signature !== expected) return { valid: false, error: 'Bad signature' };
+    const sigBuf = Buffer.from(signature);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return { valid: false, error: 'Bad signature' };
+    }
     const payloadJson = Buffer.from(encPayload.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
     const payload = JSON.parse(payloadJson);
     const now = Math.floor(Date.now() / 1000);
