@@ -1,744 +1,551 @@
 "use client";
 import { Suspense, useEffect, useRef, useState, useCallback } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import io, { Socket } from 'socket.io-client';
+import io, { Socket } from "socket.io-client";
 
+// ---------------------------------------------------------------------------
 // Types
-interface User {
-  id: string;
-  role?: string;
-  type?: string;
-}
+// ---------------------------------------------------------------------------
+type LatLng = { lat: number; lng: number };
 
-interface DriverLocation {
-  lat: number;
-  lng: number;
-}
-
-interface Driver {
-  id: string;
-  drFname: string;
-  drLname: string;
-  lastLocation?: DriverLocation;
-  car?: string; // Vehicle registration number
-  profileImage?: string;
-}
-
-interface Booking {
-  id: string;
-  userId: string;
-  driverId?: string;
+interface BookingData {
+  id: number | string;
+  userId: number | string;
+  driverId?: number | string | null;
   status: string;
   pickupAddress: string;
   dropoffAddress: string;
   stopAddress?: string | null;
   pickupTime: string;
   price: number;
-  startLatLon?: [number, number] | { lat: number; lng: number };
-  stopLatLon?: [number, number] | { lat: number; lng: number };
-  driver?: Driver;
+  scheduled?: boolean;
+  createdAt?: string;
+  paymentMethod?: string | null;
+  startLatLon?: [number, number] | LatLng | null;
+  stopLatLon?: [number, number] | LatLng | null;
+  driver?: DriverData | null;
 }
 
-interface ChatMessage {
-  message: string;
-  sender: 'passenger' | 'driver';
-  timestamp: string;
+interface DriverData {
+  id?: number | string;
+  firstName?: string;
+  lastName?: string;
+  name?: string;
+  drFname?: string;
+  drLname?: string;
+  car?: string | null;
+  drPhone?: string | null;
+  rating?: number | null;
+  lastLocation?: [number, number] | LatLng | null;
 }
 
-interface BookingUpdateData {
-  bookingId: string;
+interface BookingUpdatePayload {
+  bookingId: number | string;
   status: string;
+  driverId?: number | string | null;
+  driver?: DriverData | null;
+  timestamp?: string;
 }
 
+interface DriverInfoUpdatePayload {
+  bookingId: number | string;
+  driverId?: number | string | null;
+  driver?: DriverData | null;
+  location?: LatLng | null;
+  eta?: { timeMinutes?: number | null; distanceKm?: number | null } | null;
+  timestamp?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function toLatLng(raw: [number, number] | LatLng | null | undefined): LatLng | null {
+  if (!raw) return null;
+  if (Array.isArray(raw)) {
+    const lat = Number(raw[0]);
+    const lng = Number(raw[1]);
+    if (Number.isNaN(lat) || Number.isNaN(lng)) return null;
+    return { lat, lng };
+  }
+  const lat = Number(raw.lat);
+  const lng = Number(raw.lng);
+  if (Number.isNaN(lat) || Number.isNaN(lng)) return null;
+  return { lat, lng };
+}
+
+function normalizeDriver(d: DriverData | null | undefined): DriverData | null {
+  if (!d) return null;
+  return {
+    ...d,
+    name:
+      d.name ||
+      [d.firstName, d.lastName].filter(Boolean).join(" ") ||
+      [d.drFname, d.drLname].filter(Boolean).join(" ") ||
+      undefined,
+    firstName: d.firstName || d.drFname,
+    lastName: d.lastName || d.drLname,
+    car: d.car || undefined,
+  };
+}
+
+function statusLabel(status: string, hasDriver: boolean): string {
+  switch (status) {
+    case "PENDING":
+      return "Booking received — searching for a driver...";
+    case "PROGRESSING":
+      return "Processing your booking...";
+    case "CONFIRMED":
+      return hasDriver ? "Driver assigned — waiting for acceptance..." : "Searching for a driver...";
+    case "DISPATCHED":
+    case "ACCEPTED":
+      return "Driver is on the way!";
+    case "ONGOING":
+    case "IN_PROGRESS":
+      return "Driver is arriving at your pickup location...";
+    case "COMPLETED":
+      return "Ride completed";
+    case "CANCELED":
+      return "Ride canceled";
+    case "REFUNDING":
+      return "Processing your refund...";
+    case "REFUNDED":
+      return "Ride refunded";
+    default:
+      return "Updating booking...";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Page content
+// ---------------------------------------------------------------------------
 function WaitingForDriverContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const bookingId = searchParams.get("bookingId");
-  const forceAccess = searchParams.get("force") === "true";
 
-  const [bookingDetails, setBookingDetails] = useState<Booking | null>(null);
-  const [countdown, setCountdown] = useState(180);
-  const [autoCancelCountdown, setAutoCancelCountdown] = useState(600); // 10 minutes
-  const [canCancel, setCanCancel] = useState(false);
-  const [searchingStatus, setSearchingStatus] = useState<string>("Searching for a driver...");
-  const [driverFound, setDriverFound] = useState(false);
+  const [booking, setBooking] = useState<BookingData | null>(null);
+  const [driver, setDriver] = useState<DriverData | null>(null);
+  const [driverLocation, setDriverLocation] = useState<LatLng | null>(null);
+  const [eta, setEta] = useState<{ timeMinutes?: number | null; distanceKm?: number | null } | null>(null);
+  const [status, setStatus] = useState<string>("PENDING");
   const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [loading, setLoading] = useState(true);
   const [mapError, setMapError] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [now, setNow] = useState<number>(Date.now());
+  const [canceling, setCanceling] = useState(false);
 
+  // Refs (mutable state mirrors, to avoid stale closures inside socket callbacks)
   const mapRef = useRef<any>(null);
   const driverMarkerRef = useRef<any>(null);
   const passengerMarkerRef = useRef<any>(null);
+  const stopMarkerRef = useRef<any>(null);
   const routeRendererRef = useRef<any>(null);
-  const locationIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const socketRef = useRef<Socket | null>(null);
-  const autoCancelIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
-  const [chatInput, setChatInput] = useState('');
-  const [showChat, setShowChat] = useState(false);
+  const bookingRef = useRef<BookingData | null>(null);
+  const driverRef = useRef<DriverData | null>(null);
+  const driverLocationRef = useRef<LatLng | null>(null);
+  const etaRef = useRef<any>(null);
+  const mapInitPromiseRef = useRef<Promise<void> | null>(null);
+  const hasFitBoundsRef = useRef(false);
 
-  // Initialize Google Maps
-  const initializeMap = useCallback(async () => {
-    if (typeof window === 'undefined' || mapRef.current) return;
+  useEffect(() => { bookingRef.current = booking; }, [booking]);
+  useEffect(() => { driverRef.current = driver; }, [driver]);
+  useEffect(() => { driverLocationRef.current = driverLocation; }, [driverLocation]);
+  useEffect(() => { etaRef.current = eta; }, [eta]);
 
-    const apiKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY;
-    if (!apiKey) {
-      console.error('waiting-for-driver: Google Maps API key not found');
+  // 1-second tick (used for the immediate-cancel countdown window)
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  // -------------------------------------------------------------------------
+  // Google Maps
+  // -------------------------------------------------------------------------
+  const ensureMap = useCallback((): Promise<void> => {
+    if (mapInitPromiseRef.current) return mapInitPromiseRef.current;
+
+    mapInitPromiseRef.current = new Promise<void>((resolve) => {
+      const apiKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY;
+      const container = document.getElementById("waiting-map");
+      if (!apiKey || !container) {
+        setMapError(true);
+        resolve();
+        return;
+      }
+
+      const onReady = () => {
+        const google = (window as any).google;
+        if (!google?.maps || mapRef.current) {
+          resolve();
+          return;
+        }
+        try {
+          const map = new google.maps.Map(container, {
+            center: { lat: 56.2639, lng: 9.5018 },
+            zoom: 7,
+            mapTypeControl: false,
+            streetViewControl: false,
+            fullscreenControl: false,
+          });
+          mapRef.current = map;
+        } catch (err) {
+          console.error("waiting-for-driver: failed to create map", err);
+          setMapError(true);
+        }
+        resolve();
+      };
+
+      if ((window as any).google?.maps) {
+        onReady();
+      } else {
+        const script = document.createElement("script");
+        script.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}&libraries=places&language=da`;
+        script.async = true;
+        script.onload = () => onReady();
+        script.onerror = () => {
+          console.error("waiting-for-driver: failed to load Google Maps");
+          setMapError(true);
+          resolve();
+        };
+        document.head.appendChild(script);
+      }
+    });
+
+    return mapInitPromiseRef.current;
+  }, []);
+  const drawRoute = useCallback((from: LatLng) => {
+    const google = (window as any).google;
+    const map = mapRef.current;
+    const b = bookingRef.current;
+    if (!google?.maps || !map) return;
+
+    const pickup = toLatLng(b?.startLatLon as any);
+    if (!pickup) return;
+
+    const stop = toLatLng(b?.stopLatLon as any);
+
+    // Draw driver marker
+    if (!driverMarkerRef.current) {
+      driverMarkerRef.current = new google.maps.Marker({
+        position: from,
+        map,
+        icon: {
+          url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(
+            `<svg width="40" height="40" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg"><circle cx="20" cy="20" r="18" fill="white" stroke="black" stroke-width="2"/><path d="M8 15l4-8h16l4 8v12a2 2 0 0 1-2 2h-2a2 2 0 0 1-2-2v-2H12v2a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V15z" fill="#22c55e"/><circle cx="12" cy="22" r="2" fill="white"/><circle cx="28" cy="22" r="2" fill="white"/></svg>`
+          ),
+          scaledSize: new google.maps.Size(40, 40),
+          anchor: new google.maps.Point(20, 20),
+        },
+        title: "Driver",
+      });
+    } else {
+      driverMarkerRef.current.setPosition(from);
+    }
+
+    // Draw pickup marker
+    if (!passengerMarkerRef.current) {
+      passengerMarkerRef.current = new google.maps.Marker({
+        position: pickup,
+        map,
+        icon: {
+          url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(
+            `<svg width="30" height="30" viewBox="0 0 30 30" xmlns="http://www.w3.org/2000/svg"><circle cx="15" cy="15" r="14" fill="white" stroke="black" stroke-width="2"/><circle cx="15" cy="10" r="4" fill="#3b82f6"/><path d="M8 25c0-5 7-8 7-8s7 3 7 8" fill="#3b82f6"/></svg>`
+          ),
+          scaledSize: new google.maps.Size(30, 30),
+          anchor: new google.maps.Point(15, 15),
+        },
+        title: "Pickup location",
+      });
+    }
+
+    // Draw stop marker
+    if (stop && !stopMarkerRef.current) {
+      stopMarkerRef.current = new google.maps.Marker({
+        position: stop,
+        map,
+        icon: {
+          url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(
+            `<svg width="28" height="28" viewBox="0 0 28 28" xmlns="http://www.w3.org/2000/svg"><circle cx="14" cy="14" r="13" fill="white" stroke="black" stroke-width="2"/><circle cx="14" cy="14" r="5" fill="#f59e0b"/></svg>`
+          ),
+          scaledSize: new google.maps.Size(28, 28),
+          anchor: new google.maps.Point(14, 14),
+        },
+        title: "Stop location",
+      });
+    }
+
+    // Draw route (driver -> pickup, via stop if present)
+    if (!routeRendererRef.current) {
+      routeRendererRef.current = new google.maps.DirectionsRenderer({
+        map,
+        suppressMarkers: true,
+        polylineOptions: { strokeColor: "#3b82f6", strokeWeight: 4 },
+      });
+    }
+
+    const directionsService = new google.maps.DirectionsService();
+    const request: any = {
+      origin: from,
+      destination: pickup,
+      travelMode: google.maps.TravelMode.DRIVING,
+    };
+    if (stop) request.waypoints = [{ location: stop, stopover: true }];
+
+    directionsService.route(request, (result: any, dirStatus: any) => {
+      if (dirStatus === google.maps.DirectionsStatus.OK && routeRendererRef.current) {
+        routeRendererRef.current.setDirections(result);
+      }
+    });
+
+    // Fit bounds only on the first draw so live updates don't keep re-zooming the map.
+    if (!hasFitBoundsRef.current) {
+      const bounds = new google.maps.LatLngBounds();
+      bounds.extend(from);
+      bounds.extend(pickup);
+      if (stop) bounds.extend(stop);
+      map.fitBounds(bounds);
+      hasFitBoundsRef.current = true;
+    }
+  }, []);
+
+  const refreshMap = useCallback(async () => {
+    const loc = driverLocationRef.current;
+    if (!loc) return;
+    await ensureMap();
+    drawRoute(loc);
+  }, [ensureMap, drawRoute]);
+
+  // -------------------------------------------------------------------------
+  // Booking loading + socket
+  // -------------------------------------------------------------------------
+  const applyBooking = useCallback((data: any) => {
+    const b: BookingData = data.ride || data;
+    if (!b || !b.id) return;
+    setBooking(b);
+    setStatus(b.status || "PENDING");
+
+    const d = normalizeDriver(b.driver);
+    if (d) {
+      setDriver(d);
+      const loc = toLatLng(d.lastLocation as any);
+      if (loc) setDriverLocation(loc);
+    }
+
+    if (["COMPLETED", "CANCELED", "REFUNDED"].includes(b.status)) {
+      setTimeout(() => router.push("/bookings"), 1500);
+    }
+  }, [router]);
+
+  const loadBooking = useCallback(async () => {
+    if (!bookingId) return;
+    try {
+      const res = await fetch(`/api/bookings/${bookingId}`, { credentials: "include" });
+      if (res.status === 401) {
+        router.push("/login?redirect=" + encodeURIComponent(window.location.pathname + window.location.search));
+        return;
+      }
+      if (res.status === 404) {
+        router.push("/404");
+        return;
+      }
+      if (!res.ok) throw new Error("Failed to load booking");
+      const data = await res.json();
+      applyBooking(data);
+    } catch (err) {
+      console.error("waiting-for-driver: failed to load booking", err);
+      setError("Failed to load booking details. Please try again.");
+    } finally {
+      setLoading(false);
+    }
+  }, [bookingId, router, applyBooking]);
+
+  const handleBookingUpdate = useCallback((payload: BookingUpdatePayload) => {
+    if (String(payload.bookingId) !== String(bookingId)) return;
+    const s = payload.status;
+
+    if (s === "COMPLETED") {
+      setStatus(s);
+      setTimeout(() => router.push("/bookings"), 1500);
+      return;
+    }
+    if (s === "CANCELED" || s === "REFUNDED") {
+      setStatus(s);
+      setTimeout(() => router.push("/bookings"), 1500);
       return;
     }
 
+    setStatus(s);
+
+    // A driver was assigned or the status changed meaningfully -> refetch full booking.
+    if (s === "DISPATCHED" || s === "ACCEPTED" || s === "ONGOING" || s === "IN_PROGRESS" || s === "CONFIRMED") {
+      loadBooking();
+    }
+  }, [bookingId, router, loadBooking]);
+
+  const handleDriverInfoUpdate = useCallback((payload: DriverInfoUpdatePayload) => {
+    if (String(payload.bookingId) !== String(bookingId)) return;
+
+    if (payload.driver) {
+      const d = normalizeDriver(payload.driver);
+      if (d) setDriver((prev) => ({ ...prev, ...d }));
+    }
+    if (payload.location) {
+      const loc = toLatLng(payload.location);
+      if (loc) {
+        setDriverLocation(loc);
+      }
+    }
+    if (payload.eta) {
+      setEta(payload.eta);
+    }
+  }, [bookingId]);
+
+  const connectSocket = useCallback(async () => {
+    if (!bookingId) return;
     try {
-      // Check if Google Maps is already loaded
-      if (!(window as any).google) {
-        // Load Google Maps API
-        const script = document.createElement('script');
-        script.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}&libraries=places&language=da`;
-        script.async = true;
-        script.defer = true;
-        document.head.appendChild(script);
-
-        // Wait for Google Maps to load
-        await new Promise<void>((resolve, reject) => {
-          script.onload = () => resolve();
-          script.onerror = () => reject(new Error('Failed to load Google Maps'));
-          // Timeout after 10 seconds
-          setTimeout(() => reject(new Error('Google Maps load timeout')), 10000);
-        });
+      const tokenRes = await fetch("/api/socket-token", { credentials: "include" });
+      if (!tokenRes.ok) {
+        console.warn("waiting-for-driver: could not get socket token");
+        return;
       }
+      const { token } = await tokenRes.json();
+      if (!token) return;
 
-      const google = (window as any).google;
-      if (!google || !google.maps) {
-        throw new Error('Google Maps not available');
-      }
+      const socketUrl = process.env.NEXT_PUBLIC_SOCKET_URL || window.location.origin;
+      const socket = io(socketUrl, { auth: { token } });
+      socketRef.current = socket;
 
-      const mapContainer = document.getElementById('waiting-map');
-      if (!mapContainer) return;
-
-      const map = new google.maps.Map(mapContainer, {
-        center: { lat: 56.2639, lng: 9.5018 },
-        zoom: 7,
-        mapTypeControl: false,
-        streetViewControl: false,
-        fullscreenControl: false
+      socket.on("connect", () => {
+        setConnected(true);
+        socket.emit("joinBooking", { bookingId });
       });
-      mapRef.current = map;
+
+      socket.on("bookingUpdate", handleBookingUpdate);
+      socket.on("driverInfoUpdate", handleDriverInfoUpdate);
+
+      socket.on("connect_error", (err) => {
+        console.error("waiting-for-driver: socket connection error", err);
+        setConnected(false);
+      });
+
+      socket.on("disconnect", () => setConnected(false));
     } catch (err) {
-      console.error('waiting-for-driver: failed to initialize map', err);
-      setMapError(true);
-      // Don't throw error, just log it - map is optional
+      console.error("waiting-for-driver: failed to connect socket", err);
     }
-  }, []);
+  }, [bookingId, handleBookingUpdate, handleDriverInfoUpdate]);
 
-  // Play sound when driver is found
-  useEffect(() => {
-    if (driverFound) {
-      try {
-        const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
-        if (audioContext.state === 'suspended') {
-          audioContext.resume().then(() => {
-            playSound(audioContext);
-          }).catch(err => console.warn('waiting-for-driver: could not resume audio context', err));
-        } else {
-          playSound(audioContext);
-        }
-      } catch (err) {
-        console.warn('waiting-for-driver: could not play notification sound', err);
-      }
-    }
-  }, [driverFound]);
-
-  const playSound = (audioContext: AudioContext) => {
-    try {
-      const oscillator = audioContext.createOscillator();
-      const gainNode = audioContext.createGain();
-
-      oscillator.connect(gainNode);
-      gainNode.connect(audioContext.destination);
-
-      oscillator.frequency.setValueAtTime(800, audioContext.currentTime);
-      oscillator.type = 'sine';
-
-      gainNode.gain.setValueAtTime(0.3, audioContext.currentTime);
-      gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.5);
-
-      oscillator.start(audioContext.currentTime);
-      oscillator.stop(audioContext.currentTime + 0.5);
-    } catch (err) {
-      console.warn('waiting-for-driver: could not play sound', err);
-    }
-  };
-
-  // Initialize chat when driver is found
-  useEffect(() => {
-    if (driverFound && bookingId && socketRef.current) {
-      socketRef.current.emit('joinChat', { bookingId });
-
-      socketRef.current.on('newMessage', (data: ChatMessage) => {
-        setChatMessages(prev => [...prev, data]);
-      });
-    }
-  }, [driverFound, bookingId]);
-
-  // Initialize map when driver is found
-  useEffect(() => {
-    if (driverFound && bookingDetails) {
-      initializeMap().then(() => {
-        updateMap(bookingDetails);
-      }).catch(err => {
-        console.error('waiting-for-driver: map initialization failed', err);
-        setMapError(true);
-      });
-    }
-  }, [driverFound, bookingDetails]);
-
-  // Periodic refresh of booking data
-  useEffect(() => {
-    const refreshInterval = setInterval(refreshBookingData, 30000); // Refresh every 30 seconds
-
-    return () => clearInterval(refreshInterval);
-  }, [bookingId, driverFound]);
-
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      if (locationIntervalRef.current) {
-        clearInterval(locationIntervalRef.current);
-      }
-      if (autoCancelIntervalRef.current) {
-        clearInterval(autoCancelIntervalRef.current);
-      }
-      if (socketRef.current) {
-        socketRef.current.disconnect();
-      }
-    };
-  }, []);
-
-  // Main effect for initialization and socket setup
+  // Initial load
   useEffect(() => {
     if (!bookingId) {
       router.replace("/");
       return;
     }
+    loadBooking();
+    connectSocket();
+  }, [bookingId, router, loadBooking, connectSocket]);
 
-    const initializePage = async () => {
-      try {
-        setIsLoading(true);
-        setError(null);
-
-        // Validate access
-        await validateAccess();
-
-        // Initialize socket
-        const socketUrl = process.env.NEXT_PUBLIC_SOCKET_URL || window.location.origin;
-        const socket = io(socketUrl);
-        socketRef.current = socket;
-
-        socket.on('connect', () => {
-          socket.emit('joinBooking', { bookingId });
-        });
-
-        socket.on('bookingUpdate', (data: BookingUpdateData) => {
-          if (data.bookingId == bookingId) {
-            handleBookingUpdate(data);
-          }
-        });
-
-        socket.on('driverLocationUpdate', (data: any) => {
-          if (driverFound && driverMarkerRef.current && mapRef.current) {
-            const newLocation = { lat: data.location.lat, lng: data.location.lng };
-            driverMarkerRef.current.setPosition(newLocation);
-
-            // Update route if passenger location available
-    if (bookingDetails?.startLatLon) {
-      const passengerLatLng = Array.isArray(bookingDetails.startLatLon)
-        ? { lat: bookingDetails.startLatLon[0], lng: bookingDetails.startLatLon[1] }
-        : { lat: bookingDetails.startLatLon.lat, lng: bookingDetails.startLatLon.lng };
-
-      const stopLatLng = bookingDetails.stopLatLon
-        ? Array.isArray(bookingDetails.stopLatLon)
-          ? { lat: bookingDetails.stopLatLon[0], lng: bookingDetails.stopLatLon[1] }
-          : { lat: bookingDetails.stopLatLon.lat, lng: bookingDetails.stopLatLon.lng }
-        : null;
-
-      const google = (window as any).google;
-      if (google && google.maps) {
-        const directionsService = new google.maps.DirectionsService();
-        const routeRenderer = routeRendererRef.current;
-        if (routeRenderer) {
-          const request: any = {
-            origin: newLocation,
-            destination: passengerLatLng,
-            travelMode: google.maps.TravelMode.DRIVING
-          };
-
-          if (stopLatLng) {
-            request.waypoints = [
-              { location: stopLatLng, stopover: true }
-            ];
-          }
-
-          directionsService.route(request, (result: any, status: any) => {
-            if (status === google.maps.DirectionsStatus.OK) {
-              routeRenderer.setDirections(result);
-            }
-          });
-        }
-      }
-    }
-          }
-        });
-
-        socket.on('connect_error', (err) => {
-          console.error('waiting-for-driver: socket connection error', err);
-          setError('Connection error. Please refresh the page.');
-        });
-
-        socket.on('disconnect', () => {});
-
-      } catch (err) {
-        console.error('waiting-for-driver: page initialization error', err);
-        setError('Failed to load booking details. Please try again.');
-        setIsLoading(false);
-      }
-    };
-
-    initializePage();
-
-    // Countdown timer
-    const timer = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          setCanCancel(true);
-          clearInterval(timer);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    // Auto cancel timer (10 minutes)
-    autoCancelIntervalRef.current = setInterval(() => {
-      setAutoCancelCountdown((prev) => {
-        if (prev <= 1) {
-          // Auto cancel if no driver assigned
-          if (!bookingDetails?.driverId) {
-            handleAutoCancel();
-          }
-          if (autoCancelIntervalRef.current) {
-            clearInterval(autoCancelIntervalRef.current);
-          }
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => {
-      clearInterval(timer);
-      if (autoCancelIntervalRef.current) {
-        clearInterval(autoCancelIntervalRef.current);
-      }
-    };
-  }, [bookingId, router]);
-
-  const validateAccess = async () => {
-    try {
-      // Check authentication
-      const authResponse = await fetch("/api/auth/me", { credentials: "include" });
-      if (!authResponse.ok) {
-        router.push('/login?redirect=' + encodeURIComponent(window.location.pathname + window.location.search));
-        return;
-      }
-
-      const authData = await authResponse.json();
-      const user: User = authData.user;
-
-      // Fetch booking
-      const bookingResponse = await fetch(`/api/bookings/${bookingId}`, { credentials: "include" });
-      if (!bookingResponse.ok) {
-        if (bookingResponse.status === 401) {
-          router.push('/login?redirect=' + encodeURIComponent(window.location.pathname + window.location.search));
-        } else {
-          router.push('/404');
-        }
-        return;
-      }
-
-      const data = await bookingResponse.json();
-      const booking: Booking = data.ride || data;
-
-      if (!booking) {
-        throw new Error('Booking data is missing');
-      }
-
-      const isAdmin = user.role === 'ADMIN' || user.type === 'admin';
-      if (!isAdmin && !forceAccess && String(booking.userId) !== String(user.id)) {
-        router.push('/404');
-        return;
-      }
-
-      setBookingDetails(booking);
-
-      // Check current status
-      if (booking.driverId && (booking.status === 'DISPATCHED' || booking.status === 'ONGOING')) {
-        setDriverFound(true);
-        setCanCancel(false); // Hide cancel button when driver is already assigned
-        setSearchingStatus("Driver found! Driver is on the way...");
-        updateMap(booking);
-      } else if (booking.status === 'CONFIRMED' && booking.driverId) {
-        setCanCancel(false); // Hide cancel button when driver is assigned
-        setSearchingStatus("Driver assigned! Waiting for driver to accept...");
-        // Show map if driver location is available
-        if (booking.driver?.lastLocation) {
-          setDriverFound(true);
-          updateMap(booking);
-        }
-      }
-
-      setIsLoading(false);
-    } catch (err) {
-      console.error('waiting-for-driver: access validation failed', err);
-      setError('Failed to load booking details');
-      setIsLoading(false);
-      throw err;
-    }
-  };
-
-  const handleBookingUpdate = (data: BookingUpdateData) => {
-    if (data.status === 'CONFIRMED') {
-      setSearchingStatus("Driver assigned! Waiting for driver to accept...");
-      setCanCancel(false); // Hide cancel button when driver is assigned
-      // Stop auto cancel timer
-      if (autoCancelIntervalRef.current) {
-        clearInterval(autoCancelIntervalRef.current);
-        autoCancelIntervalRef.current = null;
-      }
-      // Fetch updated booking to show driver info
-      fetch(`/api/bookings/${bookingId}`, { credentials: 'include' })
-        .then(res => res.json())
-        .then(updatedData => {
-          const updatedBooking: Booking = updatedData.ride || updatedData;
-          setBookingDetails(updatedBooking);
-          // Show map if driver location is available
-          if (updatedBooking.driver?.lastLocation) {
-            setDriverFound(true);
-            updateMap(updatedBooking);
-          }
-        })
-        .catch(err => console.error('waiting-for-driver: failed to fetch updated booking', err));
-    } else if (data.status === 'DISPATCHED' || data.status === 'ONGOING') {
-      setDriverFound(true);
-      setSearchingStatus("Driver found! Driver is on the way...");
-      setCanCancel(false); // Hide cancel button when driver accepts
-      // Stop auto cancel timer
-      if (autoCancelIntervalRef.current) {
-        clearInterval(autoCancelIntervalRef.current);
-        autoCancelIntervalRef.current = null;
-      }
-      // Fetch updated booking
-      fetch(`/api/bookings/${bookingId}`, { credentials: 'include' })
-        .then(res => res.json())
-        .then(updatedData => {
-          const updatedBooking: Booking = updatedData.ride || updatedData;
-          setBookingDetails(updatedBooking);
-          updateMap(updatedBooking);
-        })
-        .catch(err => console.error('waiting-for-driver: failed to fetch updated booking', err));
-    } else if (data.status === 'COMPLETED') {
-      setSearchingStatus("Ride completed! Redirecting...");
-      setTimeout(() => router.push("/bookings"), 3000);
-    } else if (data.status === 'CANCELED') {
-      setSearchingStatus("Ride canceled! Redirecting...");
-      setTimeout(() => router.push("/bookings"), 3000);
-    }
-  };
-
-  // Function to periodically refresh booking data
-  const refreshBookingData = async () => {
+  // Polling fallback (in case the socket drops)
+  useEffect(() => {
     if (!bookingId) return;
+    const t = setInterval(() => {
+      loadBooking();
+    }, 15000);
+    return () => clearInterval(t);
+  }, [bookingId, loadBooking]);
 
-    try {
-      const response = await fetch(`/api/bookings/${bookingId}`, { credentials: 'include' });
-      if (response.ok) {
-        const data = await response.json();
-        const updatedBooking: Booking = data.ride || data;
-
-        // Update booking details if changed
-        if (JSON.stringify(updatedBooking) !== JSON.stringify(bookingDetails)) {
-          setBookingDetails(updatedBooking);
-
-          // Update map if driver location changed
-          if (updatedBooking.driver?.lastLocation && driverFound) {
-            updateMap(updatedBooking);
-          }
-        }
-      }
-    } catch (error) {
-      console.error('waiting-for-driver: failed to refresh booking data', error);
+  // Initialize map when a driver location becomes available
+  useEffect(() => {
+    if (driverLocation) {
+      refreshMap().catch((err) => console.error("waiting-for-driver: map refresh failed", err));
     }
-  };
+  }, [driverLocation?.lat, driverLocation?.lng]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const updateMap = async (booking: Booking) => {
-    if (!booking.driver?.lastLocation) {
-      console.warn('waiting-for-driver: no driver location available');
-      return;
-    }
-
-    if (mapError || !mapRef.current) {
-      console.warn('waiting-for-driver: map not available, skipping update');
-      return;
-    }
-
-    const google = (window as any).google;
-    const driverLocationRaw = booking.driver.lastLocation;
-    const driverLocation: { lat: number; lng: number } = Array.isArray(driverLocationRaw)
-      ? { lat: driverLocationRaw[0], lng: driverLocationRaw[1] }
-      : { lat: driverLocationRaw.lat, lng: driverLocationRaw.lng };
-
-    const passengerLatLngRaw = booking.startLatLon;
-    const passengerLatLng: { lat: number; lng: number } | null = passengerLatLngRaw
-      ? Array.isArray(passengerLatLngRaw)
-        ? { lat: passengerLatLngRaw[0], lng: passengerLatLngRaw[1] }
-        : { lat: passengerLatLngRaw.lat, lng: passengerLatLngRaw.lng }
-      : null;
-
-    const stopLatLngRaw = booking.stopLatLon;
-    const stopLatLng: { lat: number; lng: number } | null = stopLatLngRaw
-      ? Array.isArray(stopLatLngRaw)
-        ? { lat: stopLatLngRaw[0], lng: stopLatLngRaw[1] }
-        : { lat: stopLatLngRaw.lat, lng: stopLatLngRaw.lng }
-      : null;
-
-    if (!passengerLatLng || isNaN(passengerLatLng.lat) || isNaN(passengerLatLng.lng)) {
-      console.warn('waiting-for-driver: passenger location not available');
-      return;
-    }
-
-    // Clear existing markers and route
-    if (driverMarkerRef.current) driverMarkerRef.current.setMap(null);
-    if (passengerMarkerRef.current) passengerMarkerRef.current.setMap(null);
-    if (routeRendererRef.current) routeRendererRef.current.setMap(null);
-
-    // Add driver marker
-    driverMarkerRef.current = new google.maps.Marker({
-      position: { lat: driverLocation.lat, lng: driverLocation.lng },
-      map: mapRef.current,
-      icon: {
-        url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(`
-          <svg width="40" height="40" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="20" cy="20" r="18" fill="white" stroke="black" stroke-width="2"/>
-            <path d="M8 15l4-8h16l4 8v12a2 2 0 0 1-2 2h-2a2 2 0 0 1-2-2v-2H12v2a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V15z" fill="#22c55e"/>
-            <circle cx="12" cy="22" r="2" fill="white"/>
-            <circle cx="28" cy="22" r="2" fill="white"/>
-          </svg>
-        `),
-        scaledSize: new google.maps.Size(40, 40),
-        anchor: new google.maps.Point(20, 20)
-      },
-      title: `Driver: ${booking.driver.drFname} ${booking.driver.drLname}`
-    });
-
-    // Add passenger marker
-    passengerMarkerRef.current = new google.maps.Marker({
-      position: passengerLatLng,
-      map: mapRef.current,
-      icon: {
-        url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(`
-          <svg width="30" height="30" viewBox="0 0 30 30" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="15" cy="15" r="14" fill="white" stroke="black" stroke-width="2"/>
-            <circle cx="15" cy="10" r="4" fill="#3b82f6"/>
-            <path d="M8 25c0-5 7-8 7-8s7 3 7 8" fill="#3b82f6"/>
-          </svg>
-        `),
-        scaledSize: new google.maps.Size(30, 30),
-        anchor: new google.maps.Point(15, 15)
-      },
-      title: 'Pickup Location'
-    });
-
-    // Add stop marker if available
-    if (stopLatLng) {
-      new google.maps.Marker({
-        position: stopLatLng,
-        map: mapRef.current,
-        icon: {
-          url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(`
-            <svg width="28" height="28" viewBox="0 0 28 28" xmlns="http://www.w3.org/2000/svg">
-              <circle cx="14" cy="14" r="13" fill="white" stroke="black" stroke-width="2"/>
-              <circle cx="14" cy="14" r="5" fill="#f59e0b"/>
-            </svg>
-          `),
-          scaledSize: new google.maps.Size(28, 28),
-          anchor: new google.maps.Point(14, 14)
-        },
-        title: 'Stop Location'
-      });
-    }
-
-    // Draw route
-    const directionsService = new google.maps.DirectionsService();
-    routeRendererRef.current = new google.maps.DirectionsRenderer({
-      map: mapRef.current,
-      suppressMarkers: true,
-      polylineOptions: { strokeColor: '#3b82f6', strokeWeight: 4 }
-    });
-
-    const baseRequest: any = {
-      origin: { lat: driverLocation.lat, lng: driverLocation.lng },
-      destination: passengerLatLng,
-      travelMode: google.maps.TravelMode.DRIVING
+  // Cleanup
+  useEffect(() => {
+    return () => {
+      if (socketRef.current) socketRef.current.disconnect();
     };
+  }, []);
 
-    if (stopLatLng) {
-      baseRequest.waypoints = [
-        { location: stopLatLng, stopover: true }
-      ];
+  // -------------------------------------------------------------------------
+  // Cancel
+  // -------------------------------------------------------------------------
+  const cancelInfo = (() => {
+    if (!booking) return { canCancel: false, remainingSeconds: null, note: null as string | null };
+    const st = booking.status;
+    if (["COMPLETED", "CANCELED", "REFUNDED", "REFUNDING"].includes(st)) {
+      return { canCancel: false, remainingSeconds: null, note: null };
+    }
+    if (st === "DISPATCHED" || st === "ONGOING" || st === "IN_PROGRESS" || st === "ACCEPTED") {
+      return { canCancel: false, remainingSeconds: null, note: "Driver already assigned — contact support to cancel." };
     }
 
-    directionsService.route(baseRequest, (result: any, status: any) => {
-      if (status === google.maps.DirectionsStatus.OK && routeRendererRef.current) {
-        routeRendererRef.current.setDirections(result);
-      } else {
-        console.warn('waiting-for-driver: directions request failed', status);
+    if (booking.scheduled) {
+      const pickup = new Date(booking.pickupTime).getTime();
+      const diffMin = (pickup - now) / 60000;
+      if (diffMin <= 0) {
+        return { canCancel: false, remainingSeconds: null, note: "Pickup time has passed." };
       }
-    });
-
-    // Fit bounds
-    const bounds = new google.maps.LatLngBounds();
-    bounds.extend({ lat: driverLocation.lat, lng: driverLocation.lng });
-    bounds.extend(passengerLatLng);
-    if (stopLatLng) {
-      bounds.extend(stopLatLng);
-    }
-    mapRef.current.fitBounds(bounds);
-
-    // Start updating driver location
-    const updateDriverLocation = async () => {
-      try {
-        const response = await fetch(`/api/bookings/${booking.id}`, { credentials: 'include' });
-        if (response.ok) {
-          const data = await response.json();
-          const updatedBooking: Booking = data.ride || data;
-          if (updatedBooking.driver?.lastLocation && driverMarkerRef.current) {
-            const newLocationRaw = updatedBooking.driver.lastLocation;
-            const newLocation = Array.isArray(newLocationRaw)
-              ? { lat: newLocationRaw[0], lng: newLocationRaw[1] }
-              : { lat: newLocationRaw.lat, lng: newLocationRaw.lng };
-            driverMarkerRef.current.setPosition({ lat: newLocation.lat, lng: newLocation.lng });
-
-            // Update route if needed
-            if (routeRendererRef.current && passengerLatLng) {
-              const refreshRequest: any = {
-                origin: { lat: newLocation.lat, lng: newLocation.lng },
-                destination: passengerLatLng,
-                travelMode: google.maps.TravelMode.DRIVING
-              };
-
-              if (stopLatLng) {
-                refreshRequest.waypoints = [
-                  { location: stopLatLng, stopover: true }
-                ];
-              }
-
-              directionsService.route(refreshRequest, (result: any, status: any) => {
-                if (status === google.maps.DirectionsStatus.OK && routeRendererRef.current) {
-                  routeRendererRef.current.setDirections(result);
-                }
-              });
-            }
-          }
-        }
-      } catch (err) {
-        console.error('waiting-for-driver: failed to update driver location', err);
+      if (diffMin <= 30) {
+        return { canCancel: true, remainingSeconds: null, note: "Canceling within 30 minutes of pickup incurs a 50 DKK fee." };
       }
-    };
-
-    // Clear any existing interval
-    if (locationIntervalRef.current) {
-      clearInterval(locationIntervalRef.current);
+      return { canCancel: true, remainingSeconds: null, note: "Free cancellation before pickup." };
     }
 
-    locationIntervalRef.current = setInterval(updateDriverLocation, 10000);
-  };
+    // Immediate ride: cancel only within the first 3 minutes of booking.
+    const createdAt = booking.createdAt ? new Date(booking.createdAt).getTime() : null;
+    if (!createdAt) return { canCancel: false, remainingSeconds: null, note: null };
+    const remaining = Math.floor((createdAt + 180000 - now) / 1000);
+    if (remaining > 0) {
+      return { canCancel: true, remainingSeconds: remaining, note: null };
+    }
+    return { canCancel: false, remainingSeconds: null, note: "More than 3 minutes have passed — please contact support to cancel." };
+  })();
 
-  const sendMessage = () => {
-    if (!chatInput.trim() || !socketRef.current || !bookingId) return;
-
-    const message: ChatMessage = {
-      message: chatInput.trim(),
-      sender: 'passenger',
-      timestamp: new Date().toISOString()
-    };
-
-    socketRef.current.emit('sendMessage', {
-      bookingId,
-      ...message
-    });
-    setChatInput('');
+  const formatTime = (seconds: number) => {
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    return `${m}:${s.toString().padStart(2, "0")}`;
   };
 
   const handleCancelBooking = async () => {
-    if (!canCancel || !bookingId) return;
-
+    if (!bookingId || canceling) return;
+    setCanceling(true);
+    setError(null);
     try {
-      const response = await fetch(`/api/bookings/${bookingId}/cancel`, {
+      let csrfToken = "";
+      try {
+        const csrfRes = await fetch("/api/csrf", { credentials: "include" });
+        const csrfData = await csrfRes.json();
+        csrfToken = csrfData.csrfToken || "";
+      } catch (e) { /* ignore */ }
+
+      const res = await fetch(`/api/bookings/${bookingId}/cancel`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-csrf-token": await fetch('/api/csrf', { credentials: 'include' })
-            .then(r => r.json())
-            .then(d => d.csrfToken || '')
-            .catch(() => '')
-        },
+        headers: { "Content-Type": "application/json", "x-csrf-token": csrfToken },
         credentials: "include",
       });
 
-      if (response.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
         router.push("/bookings");
       } else {
-        setError("Failed to cancel booking");
+        setError(data.error || "Failed to cancel booking. Please contact support.");
       }
     } catch (err) {
-      console.error("waiting-for-driver: failed to cancel booking", err);
-      setError("Error canceling booking");
+      console.error("waiting-for-driver: cancel failed", err);
+      setError("Error canceling booking. Please contact support.");
+    } finally {
+      setCanceling(false);
     }
   };
 
-  const handleAutoCancel = async () => {
-    if (!bookingId) return;
-
-    try {
-      const response = await fetch(`/api/bookings/${bookingId}/cancel`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-csrf-token": await fetch('/api/csrf', { credentials: 'include' })
-            .then(r => r.json())
-            .then(d => d.csrfToken || '')
-            .catch(() => '')
-        },
-        credentials: "include",
-      });
-
-      if (response.ok) {
-        setSearchingStatus("Booking auto-canceled due to no driver found. Redirecting...");
-        setTimeout(() => router.push("/bookings"), 3000);
-      } else {
-        setError("Failed to auto-cancel booking");
-      }
-    } catch (err) {
-      console.error("waiting-for-driver: failed to auto-cancel booking", err);
-      setError("Error auto-canceling booking");
-    }
-  };
-
-  const formatTime = (seconds: number) => {
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
-    return `${mins}:${secs.toString().padStart(2, '0')}`;
-  };
-
-  if (isLoading) {
+  // -------------------------------------------------------------------------
+  // Render
+  // -------------------------------------------------------------------------
+  if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center">
         <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-500"></div>
@@ -746,16 +553,13 @@ function WaitingForDriverContent() {
     );
   }
 
-  if (error || !bookingDetails) {
+  if (error && !booking) {
     return (
       <div className="min-h-screen flex items-center justify-center p-4">
         <div className="max-w-md w-full bg-white rounded-2xl shadow-lg p-6 text-center">
           <div className="text-red-500 text-lg font-semibold mb-4">Error</div>
-          <p className="text-gray-600">{error || "Booking not found"}</p>
-          <button
-            onClick={() => router.push("/")}
-            className="mt-4 px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600"
-          >
+          <p className="text-gray-600">{error}</p>
+          <button onClick={() => router.push("/")} className="mt-4 px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600">
             Go Home
           </button>
         </div>
@@ -763,154 +567,132 @@ function WaitingForDriverContent() {
     );
   }
 
+  if (!booking) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-white rounded-2xl shadow-lg p-6 text-center">
+          <p className="text-gray-600">Booking not found.</p>
+          <button onClick={() => router.push("/")} className="mt-4 px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600">
+            Go Home
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const hasDriver = Boolean(driver);
+  const showMap = hasDriver || Boolean(driverLocation);
+
   return (
     <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
       <div className="max-w-md w-full bg-white rounded-2xl shadow-lg overflow-hidden">
-        {/* Upper section - Booking details */}
+        {/* Booking details */}
         <div className="p-6 border-b border-gray-200">
-          <h1 className="text-xl font-bold text-gray-900 mb-4">Booking #{bookingDetails.id}</h1>
+          <div className="flex items-center justify-between mb-4">
+            <h1 className="text-xl font-bold text-gray-900">Booking #{booking.id}</h1>
+            <span className={`text-xs px-2 py-1 rounded-full ${connected ? "bg-green-50 text-green-600" : "bg-gray-100 text-gray-500"}`}>
+              {connected ? "● Live" : "○ Reconnecting..."}
+            </span>
+          </div>
           <div className="space-y-2 text-sm text-gray-600">
             <div className="flex justify-between">
-              <span>From:</span>
-              <span className="font-medium">{bookingDetails.pickupAddress}</span>
+              <span className="text-gray-400">From:</span>
+              <span className="font-medium text-right">{booking.pickupAddress}</span>
             </div>
-            {bookingDetails.stopAddress && (
+            {booking.stopAddress && (
               <div className="flex justify-between">
-                <span>Stop:</span>
-                <span className="font-medium">{bookingDetails.stopAddress}</span>
+                <span className="text-gray-400">Stop:</span>
+                <span className="font-medium text-right">{booking.stopAddress}</span>
               </div>
             )}
             <div className="flex justify-between">
-              <span>To:</span>
-              <span className="font-medium">{bookingDetails.dropoffAddress}</span>
+              <span className="text-gray-400">To:</span>
+              <span className="font-medium text-right">{booking.dropoffAddress}</span>
             </div>
             <div className="flex justify-between">
-              <span>Time:</span>
-              <span className="font-medium">
-                {new Date(bookingDetails.pickupTime).toLocaleString()}
-              </span>
+              <span className="text-gray-400">Time:</span>
+              <span className="font-medium">{new Date(booking.pickupTime).toLocaleString()}</span>
             </div>
             <div className="flex justify-between">
-              <span>Price:</span>
-              <span className="font-medium">{bookingDetails.price} DKK</span>
+              <span className="text-gray-400">Price:</span>
+              <span className="font-medium">{booking.price} DKK</span>
             </div>
           </div>
         </div>
 
-        {/* Map section - Show when driver is found */}
-        {driverFound && (
-          <div className="border-t border-gray-200">
-            {mapError ? (
-              <div className="h-64 w-full bg-gray-100 flex items-center justify-center">
-                <div className="text-center text-gray-500">
-                  <div className="text-4xl mb-2">🗺️</div>
-                  <p>Map unavailable</p>
-                  <p className="text-sm">Driver location tracking still active</p>
-                </div>
+        {/* Driver info + map */}
+        {hasDriver && (
+          <>
+            <div className="border-t border-gray-200 p-4 flex items-center gap-4">
+              <div className="w-14 h-14 bg-gray-200 rounded-full flex items-center justify-center text-2xl shrink-0">
+                👤
               </div>
-            ) : (
-              <div id="waiting-map" className="h-64 w-full bg-gray-100 flex items-center justify-center">
-                <div className="text-center text-gray-500">
-                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-500 mx-auto mb-2"></div>
-                  <p>Loading map...</p>
-                </div>
+              <div className="min-w-0">
+                <h3 className="text-lg font-semibold text-gray-900 truncate">{driver?.name || "Your driver"}</h3>
+                {driver?.car && <p className="text-sm text-gray-600">Vehicle: {driver.car}</p>}
+                {driver?.drPhone && <p className="text-sm text-gray-600">Phone: {driver.drPhone}</p>}
               </div>
-            )}
-          </div>
-        )}
+              {eta?.timeMinutes != null && (
+                <div className="ml-auto text-right shrink-0">
+                  <div className="text-2xl font-bold text-blue-600">{eta.timeMinutes} min</div>
+                  {eta.distanceKm != null && <div className="text-xs text-gray-500">{eta.distanceKm} km away</div>}
+                </div>
+              )}
+            </div>
 
-        {/* Driver info section - Show when driver is found */}
-        {driverFound && bookingDetails?.driver && (
-          <div className="border-t border-gray-200 p-4">
-            <div className="flex items-center space-x-4">
-              <div className="w-16 h-16 bg-gray-200 rounded-full flex items-center justify-center">
-                {bookingDetails.driver.profileImage ? (
-                  <img src={bookingDetails.driver.profileImage} alt="Driver" className="w-16 h-16 rounded-full object-cover" />
+            {showMap && (
+              <div className="border-t border-gray-200">
+                {mapError ? (
+                  <div className="h-56 w-full bg-gray-100 flex items-center justify-center text-gray-500">
+                    Map unavailable — driver tracking still active
+                  </div>
                 ) : (
-                  <span className="text-2xl">👤</span>
+                  <div id="waiting-map" className="h-56 w-full bg-gray-100" />
                 )}
               </div>
-              <div>
-                <h3 className="text-lg font-semibold text-gray-900">
-                  {bookingDetails.driver.drFname} {bookingDetails.driver.drLname}
-                </h3>
-                <p className="text-gray-600">
-                  Vehicle: {bookingDetails.driver.car || 'N/A'}
-                </p>
-              </div>
-            </div>
-          </div>
+            )}
+          </>
         )}
 
-        {/* Lower section - Searching for car */}
-        <div className="p-6 text-center">
+        {/* Status + actions */}
+        <div className="p-6 text-center border-t border-gray-200">
           <div className="mb-4">
-            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-500 mx-auto mb-4"></div>
-            <p className="text-lg font-medium text-gray-900">{searchingStatus}</p>
+            {!hasDriver && (
+              <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-500 mx-auto mb-4"></div>
+            )}
+            <p className="text-lg font-medium text-gray-900">{statusLabel(status, hasDriver)}</p>
+            {connected && <p className="text-xs text-gray-400 mt-1">You will be notified automatically of any update.</p>}
           </div>
 
-          {driverFound && (
-            <div className="mb-4">
-              <button
-                onClick={() => setShowChat(!showChat)}
-                className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700"
-              >
-                {showChat ? 'Hide Chat' : 'Chat with Driver'}
-              </button>
-            </div>
+          {error && (
+            <div className="mb-4 p-3 bg-red-50 text-red-700 text-sm rounded-lg">{error}</div>
           )}
 
-          <div className="mt-8">
-            <button
-              onClick={handleCancelBooking}
-              disabled={!canCancel}
-              className={`w-full py-3 px-6 rounded-xl font-semibold transition-colors ${
-                canCancel
-                  ? "bg-red-600 text-white hover:bg-red-700"
-                  : "bg-gray-300 text-gray-500 cursor-not-allowed"
-              }`}
-            >
-              Cancel booking
-            </button>
-            {!canCancel && (
-              <p className="text-sm text-gray-500 mt-2">
-                ({formatTime(countdown)})
-              </p>
+          <div className="mt-6">
+            {cancelInfo.canCancel ? (
+              <>
+                <button
+                  onClick={handleCancelBooking}
+                  disabled={canceling}
+                  className="w-full py-3 px-6 rounded-xl font-semibold bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 transition-colors"
+                >
+                  {canceling ? "Canceling..." : "Cancel booking"}
+                </button>
+                {cancelInfo.remainingSeconds != null && cancelInfo.remainingSeconds > 0 && (
+                  <p className="text-sm text-gray-500 mt-2">You can cancel within the next {formatTime(cancelInfo.remainingSeconds)}.</p>
+                )}
+              </>
+            ) : (
+              <button
+                disabled
+                className="w-full py-3 px-6 rounded-xl font-semibold bg-gray-200 text-gray-400 cursor-not-allowed"
+              >
+                Cancel unavailable
+              </button>
             )}
+            {cancelInfo.note && <p className="text-sm text-gray-500 mt-2">{cancelInfo.note}</p>}
           </div>
         </div>
-
-        {/* Chat Modal */}
-        {showChat && (
-          <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-            <div className="bg-white rounded-lg w-80 h-96 flex flex-col">
-              <div className="p-4 border-b flex justify-between items-center">
-                <h3 className="font-semibold">Chat with Driver</h3>
-                <button onClick={() => setShowChat(false)} className="text-gray-500">✕</button>
-              </div>
-              <div className="flex-1 p-4 overflow-y-auto">
-                {chatMessages.map((msg, idx) => (
-                  <div key={idx} className={`mb-2 ${msg.sender === 'passenger' ? 'text-right' : 'text-left'}`}>
-                    <div className={`inline-block p-2 rounded-lg ${msg.sender === 'passenger' ? 'bg-blue-500 text-white' : 'bg-gray-200'}`}>
-                      {msg.message}
-                    </div>
-                  </div>
-                ))}
-              </div>
-              <div className="p-4 border-t flex">
-                <input
-                  type="text"
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  onKeyPress={(e) => e.key === 'Enter' && sendMessage()}
-                  className="flex-1 border rounded-l px-2 py-1"
-                  placeholder="Type message..."
-                />
-                <button onClick={sendMessage} className="bg-blue-500 text-white px-4 py-1 rounded-r">Send</button>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

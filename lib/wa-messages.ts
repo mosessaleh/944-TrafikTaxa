@@ -126,6 +126,21 @@ export const MSG = {
     dk: '✅ Turen er annulleret. Ingen chauffør var tildelt endnu.',
     en: '✅ Ride cancelled. No driver was assigned yet.',
   },
+  cancelTooLate: {
+    ar: '❌ مرت أكثر من 3 دقائق على الحجز، لذا لا يمكن إلغاؤه من هنا. يرجى الاتصال بالدعم لإلغاء الرحلة.',
+    dk: '❌ Der er gået mere end 3 minutter siden bookingen, så den kan ikke annulleres her. Kontakt venligst support for at annullere turen.',
+    en: '❌ More than 3 minutes have passed since booking, so it cannot be cancelled here. Please contact support to cancel the ride.',
+  },
+  noActiveRideToEdit: {
+    ar: 'لا توجد رحلة نشطة حالياً لتعديلها.',
+    dk: 'Der er ingen aktiv tur at redigere lige nu.',
+    en: 'There is no active ride to edit right now.',
+  },
+  editDriverAssigned: {
+    ar: '❌ لا يمكن تعديل الرحلة بعد تعيين سائق. يرجى الاتصال بالدعم.',
+    dk: '❌ Kan ikke ændre turen efter en chauffør er tildelt. Kontakt venligst support.',
+    en: '❌ Cannot edit the ride after a driver is assigned. Please contact support.',
+  },
   minimumFareNote: {
     ar: (minPrice: number) => `⚠️ تم تطبيق الحد الأدنى للأجرة ${minPrice} DKK لأن السعر المحسوب كان أقل من ذلك.`,
     dk: (minPrice: number) => `⚠️ Minimumsprisen på ${minPrice} DKK er anvendt, da den beregnede pris var lavere.`,
@@ -198,6 +213,63 @@ Commands: /reset • cancel • rebook 123 • edit 123
 Ready? Where should we pick you up?`,
 };
 
+export const COMMAND_MENU = {
+  body: {
+    ar: '🤖 *القائمة الرئيسية*\n\nاختر الأمر الذي تريده من القائمة:',
+    dk: '🤖 *Hovedmenu*\n\nVælg den kommando, du ønsker:',
+    en: '🤖 *Main Menu*\n\nChoose the command you want:',
+  },
+  sectionTitle: {
+    ar: 'الأوامر المتاحة',
+    dk: 'Tilgængelige kommandoer',
+    en: 'Available commands',
+  },
+  rows: {
+    ar: [
+      { id: 'cmd_reset', title: '🔄 البدء من جديد', description: 'ابدأ حجزاً جديداً' },
+      { id: 'cmd_rebook', title: '🔁 إعادة حجز رحلة', description: 'أعد طلب رحلة سابقة' },
+      { id: 'cmd_edit', title: '✏️ تعديل رحلة', description: 'عدّل عنوان رحلة نشطة' },
+      { id: 'cmd_cancel', title: '❌ إلغاء رحلة', description: 'إلغاء حجز نشط' },
+      { id: 'cmd_history', title: '📋 سجل الرحلات', description: 'آخر 10 رحلات' },
+      { id: 'cmd_favorites', title: '⭐ المفضلة', description: 'عناوينك المحفوظة' },
+    ],
+    dk: [
+      { id: 'cmd_reset', title: '🔄 Start forfra', description: 'Start en ny booking' },
+      { id: 'cmd_rebook', title: '🔁 Genbestil tur', description: 'Bestil en tidligere tur igen' },
+      { id: 'cmd_edit', title: '✏️ Rediger tur', description: 'Rediger adresse på aktiv tur' },
+      { id: 'cmd_cancel', title: '❌ Annuller tur', description: 'Annuller aktiv booking' },
+      { id: 'cmd_history', title: '📋 Turehistorik', description: 'Seneste 10 ture' },
+      { id: 'cmd_favorites', title: '⭐ Favoritter', description: 'Dine gemte adresser' },
+    ],
+    en: [
+      { id: 'cmd_reset', title: '🔄 Start Over', description: 'Start a new booking' },
+      { id: 'cmd_rebook', title: '🔁 Rebook a Ride', description: 'Reorder a previous ride' },
+      { id: 'cmd_edit', title: '✏️ Edit Ride', description: 'Edit address of an active ride' },
+      { id: 'cmd_cancel', title: '❌ Cancel Ride', description: 'Cancel an active booking' },
+      { id: 'cmd_history', title: '📋 Ride History', description: 'Last 10 rides' },
+      { id: 'cmd_favorites', title: '⭐ Favorites', description: 'Your saved addresses' },
+    ],
+  },
+};
+
+export const REBOOK_PROMPT = {
+  ar: '🔁 *إعادة حجز رحلة*\n\nالرجاء إرسال رقم الرحلة التي تريد إعادة طلبها.\nمثال: *rebook 123*\n\nلعرض رحلاتك السابقة أرسل /history',
+  dk: '🔁 *Genbestil en tur*\n\nSend venligst nummeret på den tur, du vil bestille igen.\nEksempel: *rebook 123*\n\nSend /history for at se dine tidligere ture',
+  en: '🔁 *Rebook a Ride*\n\nPlease send the ride number you want to order again.\nExample: *rebook 123*\n\nSend /history to see your past rides',
+};
+
+export const CANCEL_BUTTON_LABEL = {
+  ar: '❌ إلغاء الرحلة',
+  dk: '❌ Annuller tur',
+  en: '❌ Cancel ride',
+};
+
+export const SUPPORT_CANCEL_HINT = {
+  ar: (phone: string) => `لا يمكن الإلغاء من هنا حالياً. لإلغاء الرحلة يرجى الاتصال بالدعم على الرقم: ${phone}`,
+  dk: (phone: string) => `Kan ikke annulleres herfra lige nu. Ring venligst til support på ${phone} for at annullere turen.`,
+  en: (phone: string) => `Cannot be cancelled from here right now. Please call support at ${phone} to cancel the ride.`,
+};
+
 export const HELP_MSG: Record<string, string> = {
   ar: `ℹ️ *قائمة الأوامر المتاحة:*
 
@@ -212,16 +284,11 @@ export const HELP_MSG: Record<string, string> = {
 • rebook 123 — إعادة حجز رحلة سابقة
 • edit 123 — تعديل عنوان رحلة مجدولة
 • /history — آخر 10 رحلات
-• endchat — إنهاء الدردشة مع السائق
 
 ⭐ *العناوين المحفوظة:*
 • /favorites — عرض المحفوظة
 • احفظ [اسم] [عنوان] — حفظ عنوان
-• حذف [رقم] — حذف عنوان
-
-💬 *الدردشة مع السائق:*
-• بعد تعيين سائق، أي رسالة ترسلها تصل للسائق مباشرة
-• اكتب "endchat" لإنهاء الدردشة`,
+• حذف [رقم] — حذف عنوان`,
   dk: `ℹ️ *Tilgængelige kommandoer:*
 
 🚕 *Bestil en tur:*
@@ -235,16 +302,11 @@ export const HELP_MSG: Record<string, string> = {
 • rebook 123 — genbestil en tidligere tur
 • edit 123 — rediger adresse på planlagt tur
 • /history — seneste 10 ture
-• endchat — afslut chat med chauffør
 
 ⭐ *Gemte adresser:*
 • /favorites — vis gemte adresser
 • gem [navn] [adresse] — gem adresse
-• slet [nummer] — slet adresse
-
-💬 *Chat med chauffør:*
-• Når en chauffør er tildelt, sendes dine beskeder direkte
-• Skriv "endchat" for at afslutte chatten`,
+• slet [nummer] — slet adresse`,
   en: `ℹ️ *Available Commands:*
 
 🚕 *Book a ride:*
@@ -258,16 +320,11 @@ export const HELP_MSG: Record<string, string> = {
 • rebook 123 — rebook a past ride
 • edit 123 — edit address of scheduled ride
 • /history — last 10 rides
-• endchat — end chat with driver
 
 ⭐ *Saved Addresses:*
 • /favorites — view saved addresses
 • save [label] [address] — save an address
-• delete [number] — delete an address
-
-💬 *Chat with driver:*
-• After a driver is assigned, your messages go directly to them
-• Type "endchat" to stop chatting`,
+• delete [number] — delete an address`,
 };
 
 export const FAV_MSG = {

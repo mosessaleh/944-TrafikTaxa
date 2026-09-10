@@ -10,8 +10,9 @@ const realtimeService = require('./lib/realtime-service');
 const DriverStatusMonitor = require('./lib/driver-status-monitor');
 const { sendPushToDriver } = require('./lib/notification-service');
 const { sendEmail } = require('./lib/email');
-const { sendWAText } = require('./lib/wa-client');
-const { chargeCancellationFee } = require('./lib/payment-processor');
+const { sendWAText, sendWAButtons } = require('./lib/wa-client');
+const { CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT } = require('./lib/wa-messages');
+const { applyCancellationPayment } = require('./lib/payment-processor');
 const {
   ensureDriverScheduleTables,
   canDriverReceiveRide,
@@ -115,13 +116,6 @@ async function canAccessBooking(bookingId, socket) {
     console.error('Error verifying booking access:', error);
     return false;
   }
-}
-
-// Sanitize chat text: strip control chars and angle brackets to prevent HTML/XSS injection
-function sanitizeChatText(input) {
-  if (typeof input !== 'string') return '';
-  try { input = input.normalize('NFC'); } catch (_) { /* ignore */ }
-  return input.replace(/[\p{Cc}\p{Cs}<>]/gu, '').trim();
 }
 
 const PICKUP_PROXIMITY_THRESHOLD_METERS = 30;
@@ -2988,35 +2982,28 @@ async function cancelRideWithRefund(ride, options = {}) {
   const io = global.io;
   const timestamp = new Date().toISOString();
 
-  let paymentResult = null;
-  const originalPriceDkk = Math.max(0, Math.round(ride.price || 0));
-  const shouldProcessPayment = Boolean(ride.paymentRef || ride.savedPaymentMethodId);
+  let paymentStatus = ride.paymentStatus;
+  let explanation = reason;
 
-  if (shouldProcessPayment) {
+  if (ride.paymentMethod === 'card' || ride.paymentMethod === 'invoice') {
     try {
-      paymentResult = await chargeCancellationFee(
-        {
-          ...ride,
-          savedPaymentMethod: ride.savedPaymentMethod
-        }
+      const result = await applyCancellationPayment(
+        { ...ride, savedPaymentMethod: ride.savedPaymentMethod },
+        0
       );
+      if (result.success && result.refunded) {
+        paymentStatus = 'REFUNDED';
+        explanation = result.chargedFeeDkk > 0
+          ? `Cancellation fee ${result.chargedFeeDkk} DKK applied`
+          : 'Refunded - no vehicles available';
+      } else if (result.success && result.chargedFeeDkk > 0) {
+        paymentStatus = 'PAID';
+        explanation = `Cancellation fee ${result.chargedFeeDkk} DKK applied`;
+      }
     } catch (error) {
       console.error(`Error handling refund/authorization cancel for ride ${ride.id}:`, error);
     }
   }
-
-  let paymentStatus = ride.paymentStatus;
-  if (paymentResult?.success) {
-    paymentStatus = paymentResult.canceledAuthorization ? 'UNPAID' : 'PAID';
-  }
-
-  const explanation = paymentResult?.success
-    ? paymentResult.refundId
-      ? `Payment refunded - Refund: ${paymentResult.refundId}`
-      : paymentResult.canceledAuthorization
-        ? 'Authorization canceled - No charge'
-        : `Payment updated - Transaction: ${paymentResult.transactionId}`
-    : reason;
 
   await prisma.ride.update({
     where: { id: ride.id },
@@ -4623,7 +4610,7 @@ app.prepare().then(() => {
         try {
           const rideForNotif = await prisma.ride.findUnique({
             where: { id: data.rideId },
-            select: { id: true, pickupAddress: true, dropoffAddress: true, userId: true, startLatLon: true },
+            select: { id: true, pickupAddress: true, dropoffAddress: true, userId: true, startLatLon: true, createdAt: true },
           });
           // (removed verbose log)
           // original: console.log(`[WA Notify] rideForNotif found:`, !!rideForNotif, 'userId:', rideForNotif?.userId);
@@ -4655,11 +4642,27 @@ app.prepare().then(() => {
               }
 
               const etaText = etaMinutes > 0 ? `\n⏱ ETA: ~${etaMinutes} min` : '';
-              const msg = `🚕 *Driver assigned!*\n\nDriver: ${driverName}\nCar: ${carInfo}${etaText}\n📋 Ride #${rideForNotif.id}\n📍 ${rideForNotif.pickupAddress} → ${rideForNotif.dropoffAddress}\n\nThe driver is on the way.\n\n💬 *Chat with your driver / الدردشة مع السائق:*\nYou can now send messages here — they will be forwarded to your driver. Simply reply to this chat.\nيمكنك الآن إرسال رسائل هنا وسيتم توجيهها إلى السائق. ما عليك سوى الرد على هذه المحادثة.`;
+              const driverPhoneText = driver.drPhone ? `\n📞 ${driver.drPhone}` : '';
+              const msg = `🚕 *Driver assigned!*\n\nDriver: ${driverName}\nCar: ${carInfo}${etaText}${driverPhoneText}\n📋 Ride #${rideForNotif.id}\n📍 ${rideForNotif.pickupAddress} → ${rideForNotif.dropoffAddress}\n\nThe driver is on the way.`;
 
-              const sent = await sendWAText(user.phone, msg);
-              // (removed verbose log)
-              // original: console.log(`[WA Notify] ${sent ? 'Sent' : 'Failed to send'} to ${user.phone} for ride #${data.rideId}`);
+              // Within 3 minutes of booking the rider can still cancel from here;
+              // otherwise include the support phone number instead.
+              const withinCancelWindow = rideForNotif.createdAt
+                ? (Date.now() - new Date(rideForNotif.createdAt).getTime()) / 1000 <= 180
+                : false;
+
+              if (withinCancelWindow) {
+                await sendWAButtons(user.phone, msg, [
+                  { id: `cancel_ride_${rideForNotif.id}`, title: CANCEL_BUTTON_LABEL.en }
+                ]);
+              } else {
+                let supportPhone = '26444944';
+                try {
+                  const s = await prisma.settings.findFirst({ select: { contactPhone: true } });
+                  if (s?.contactPhone) supportPhone = String(s.contactPhone);
+                } catch {}
+                await sendWAText(user.phone, `${msg}\n\n${SUPPORT_CANCEL_HINT.en(supportPhone)}`);
+              }
             } else {
               // (removed verbose log)
             // original: console.log('[WA Notify] No user phone found — skipping');
@@ -4953,20 +4956,6 @@ app.prepare().then(() => {
       }
     });
 
-    // Chat functionality
-    socket.on('joinChat', async (data) => {
-      if (!data?.bookingId) return;
-      const authorized = await canAccessBooking(data.bookingId, socket);
-      if (!authorized) {
-        console.log(`Unauthorized chat join attempt for booking ${data.bookingId}`);
-        socket.emit('error', { type: 'unauthorized_chat', message: 'Not allowed to join this chat' });
-        return;
-      }
-      socket.join(`chat_${data.bookingId}`);
-      // (removed verbose log)
-      // original: console.log(`User joined chat for booking ${data.bookingId}`);
-    });
-
     // Booking updates functionality
     socket.on('joinBooking', async (data) => {
       if (!data?.bookingId) return;
@@ -4980,66 +4969,6 @@ app.prepare().then(() => {
       socket.join(`booking_${data.bookingId}`);
       // (removed verbose log)
       // original: console.log(`User joined booking updates for booking ${data.bookingId}`);
-    });
-
-    socket.on('sendMessage', async (data) => {
-      const bookingId = Number(data?.bookingId);
-      const rawMessage = typeof data?.message === 'string' ? data.message : '';
-      const message = sanitizeChatText(rawMessage);
-      // Derive sender from the authenticated identity, never trust the client payload
-      const sender = socket.data?.driverId ? 'driver' : (socket.data?.userId ? 'user' : '');
-      if (!Number.isInteger(bookingId) || bookingId <= 0 || !message || message.length > 1000 || !sender) {
-        socket.emit('error', { type: 'invalid_chat_payload', message: 'Invalid chat message payload' });
-        return;
-      }
-      const authorized = await canAccessBooking(bookingId, socket);
-      if (!authorized) {
-        // (removed verbose log)
-      // original: console.log(`Unauthorized sendMessage attempt for booking ${bookingId}`);
-        socket.emit('error', { type: 'unauthorized_chat', message: 'Not allowed to send messages to this chat' });
-        return;
-      }
-      const messageData = {
-        bookingId,
-        message,
-        sender,
-        timestamp: new Date().toISOString()
-      };
-      io.to(`chat_${bookingId}`).emit('newMessage', messageData);
-      // (removed verbose log)
-      // original: console.log(`Message sent in chat ${bookingId}`);
-
-      // Persist message to DB
-      try {
-        await prisma.chatMessage.create({
-          data: {
-            rideId: bookingId,
-            sender: sender,
-            message: message,
-            source: 'socket',
-          }
-        });
-
-        // If sender is driver, also notify rider via WhatsApp
-        if (sender === 'driver' || sender.startsWith('Driver')) {
-          const ride = await prisma.ride.findUnique({
-            where: { id: bookingId },
-            select: { userId: true },
-          });
-          if (ride) {
-            const user = await prisma.user.findUnique({
-              where: { id: ride.userId },
-              select: { phone: true },
-            });
-            if (user?.phone) {
-              const waMsg = `💬 *Message from driver / رسالة من السائق / Besked fra chauffør:*\n\n"${message}"\n\n📋 Ride #${bookingId}\n\nReply / رد / Svar for at skrive til chaufføren.`;
-              sendWAText(user.phone, waMsg).catch(() => {});
-            }
-          }
-        }
-      } catch (e) {
-        console.error('[Chat] DB persist failed:', e);
-      }
     });
 
     socket.on('disconnect', () => {

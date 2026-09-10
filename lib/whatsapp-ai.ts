@@ -57,6 +57,7 @@ export interface AIResponse {
     vehicleTypeId?: number;
     passengerCount?: string;
     hasLuggage?: string;
+    luggageCount?: string;
     paymentPreference?: string;
   };
   missingFields: string[];
@@ -102,18 +103,19 @@ function buildSystemPrompt(
   return `944 Trafik taxi (DK). Stage=${currentStage}. ${userExists ? 'Registered' : 'NEW'}. Data: ${collectedStr || 'none'}
 ${regFlow}
 ${userExists ? `Vehicles — passenger capacities EXCLUDE the driver:
-- "Standard Car (4 pax)" — 4 passengers, limited luggage → SEDAN5
+- "Standard Car (4 pax)" — 4 passengers, trunk fits 2-3 bags → SEDAN5
 - "Large Car (7 seats)" — 6 passengers NO luggage, or 4 passengers WITH luggage → SEVEN_NO_BAG
 - "Van (8 seats)" — 7 passengers (or fewer with lots of luggage) → VAN
 - "Luxury Car (4 pax)" — 3 passengers, premium → LIMO
 
 DECISION RULES (apply AUTOMATICALLY whenever the user states a passenger count and/or luggage):
 - 7+ passengers → VAN
-- 5-6 passengers: lots of luggage → VAN, otherwise → SEVEN_NO_BAG
-- 1-4 passengers: lots of luggage → SEVEN_NO_BAG, otherwise → SEDAN5
+- 5-6 passengers: any luggage → VAN, otherwise → SEVEN_NO_BAG
+- 4 passengers: luggage → SEVEN_NO_BAG, otherwise → SEDAN5
+- 1-3 passengers: 3 or more bags → SEVEN_NO_BAG, otherwise → SEDAN5 (a sedan trunk fits 2 bags — 2 people with 2 bags is SEDAN5, NOT a large car)
 - "luxury"/"limo"/"لكزس" request → LIMO
 Set vehicleTypePreference to the EXACT key string: "SEDAN5", "SEVEN_NO_BAG", "VAN", or "LIMO" — never "van", "فان", "8 seats", "large", or any description.
-Examples: 5 people + no luggage → vehicleTypePreference="SEVEN_NO_BAG". 6 people + no luggage → "SEVEN_NO_BAG". 5-6 people + luggage → "VAN". 2 people + no luggage → "SEDAN5". 7+ people → "VAN".
+Examples: 5 people + no luggage → "SEVEN_NO_BAG". 5-6 people + luggage → "VAN". 2 people + 2 bags → "SEDAN5". 2 people + no luggage → "SEDAN5". 4 people + luggage → "SEVEN_NO_BAG". 7+ people → "VAN". 1 person + 3 bags → "SEVEN_NO_BAG".
 When the passenger count is known, ALWAYS apply these rules to set vehicleTypePreference yourself. Do NOT re-ask "which car type" if the count already determines the vehicle. If the count is 5-6 and luggage is still unknown (the only ambiguous case), you may ask ONLY about luggage — reference what the user already told you (e.g. "you're 5 people, do you have luggage?") — never re-present the full vehicle list.
 
 Payment: "meter" = cash/taxameter. "fixed" = card/Stripe prepayment.
@@ -190,8 +192,9 @@ ARABIC:
 ═══ PASSENGERS & LUGGAGE ═══
 Extract these fields when the user mentions them:
 • passengerCount: the number of people riding. Patterns: "6 people"/"6 personer"/"6 ركاب"/"6 أشخاص"/"we are 6"/"vi er 6"/"إحنا 6"/"نحن 6". For a range like "5-6" use the higher number.
+• luggageCount: the NUMBER of bags/suitcases when a specific number is given (e.g. "2 bags"/"2 kufferter"/"حقيبتين" → "2", "3 حقائب"/"3 bags" → "3"). If luggage is mentioned but no number is given, leave this unset.
 • hasLuggage: "yes" if the user mentions luggage/bags ("baggage"/"luggage"/"kuffert"/"taske"/"حقائب"/"شنط"/"أغراض"/"امتعة"), otherwise leave unset.
-Use the DECISION RULES above to set vehicleTypePreference from passengerCount + hasLuggage — do this automatically, never leave it empty when the count is known.
+Use the DECISION RULES above to set vehicleTypePreference from passengerCount + luggageCount/hasLuggage — do this automatically, never leave it empty when the count is known. Remember: a small number of bags (1-2) with 1-3 passengers is still a SEDAN5, NOT a large car.
 When the destination is an airport/station ("lufthavn"/"airport"/"مطار"/"المحطة") and luggage is unknown, ask about luggage instead of re-asking the vehicle type (e.g. "since you're going to the airport, do you have luggage?").
 
 ⚠️ AMBIGUOUS "big/large/stor/كبيرة" WITHOUT a passenger count: do NOT set vehicleTypePreference yet. Set action="ask_question" and ask the user: "How many passengers are you, and do you have luggage?" so you can choose between the Large Car (6 passengers, no luggage) and the Van (7 passengers / luggage).
@@ -246,7 +249,7 @@ RULES:
 - If user asks about non-taxi topics: politely decline, action="show_menu".
 - Be concise. 1-2 sentences max.
 
- JSON: {"action":"ask_question"|"ask_payment"|"show_summary"|"confirm_booking"|"confirm_registration"|"show_menu"|"show_help","reply":"...","language":"ar"|"dk"|"en","collected":{"fullName":null,"firstName":null,"lastName":null,"email":null,"address":null,"pickupAddress":null,"dropoffAddress":null,"stopAddress":null,"pickupTime":null,"pickupTimeISO":null,"vehicleTypePreference":null,"vehicleTypeId":null,"passengerCount":null,"hasLuggage":null,"paymentPreference":null},"missingFields":[],"contextNote":null}`;
+ JSON: {"action":"ask_question"|"ask_payment"|"show_summary"|"confirm_booking"|"confirm_registration"|"show_menu"|"show_help","reply":"...","language":"ar"|"dk"|"en","collected":{"fullName":null,"firstName":null,"lastName":null,"email":null,"address":null,"pickupAddress":null,"dropoffAddress":null,"stopAddress":null,"pickupTime":null,"pickupTimeISO":null,"vehicleTypePreference":null,"vehicleTypeId":null,"passengerCount":null,"hasLuggage":null,"luggageCount":null,"paymentPreference":null},"missingFields":[],"contextNote":null}`;
 }
 
 // ========================
@@ -353,6 +356,7 @@ function normalizeResponse(raw: any): AIResponse {
       vehicleTypeId: typeof raw.collected?.vehicleTypeId === 'number' ? raw.collected.vehicleTypeId : undefined,
       passengerCount: cleanStr(raw.collected?.passengerCount),
       hasLuggage: cleanStr(raw.collected?.hasLuggage),
+      luggageCount: cleanStr(raw.collected?.luggageCount),
       paymentPreference: cleanStr(raw.collected?.paymentPreference),
     },
     missingFields: Array.isArray(raw.missingFields) ? raw.missingFields : [],

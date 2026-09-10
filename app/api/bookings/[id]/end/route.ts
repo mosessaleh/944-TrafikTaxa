@@ -122,13 +122,31 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
       console.log(`No payment method configured for ride ${rideId}, paymentMethod: ${ride.paymentMethod}, savedPaymentMethodId: ${ride.savedPaymentMethodId}`);
     }
 
-    // Create invoice
+    // Create or update invoice (avoids duplicate invoices for invoice-payment rides
+    // that already have a pending TUR-xxxxxx invoice).
     try {
-      const invoiceNumber = `INV-${rideId}-${Date.now()}`;
-      const dueDate = new Date();
-      dueDate.setDate(dueDate.getDate() + 14); // 14 days payment term
+      const existingInvoice = await prisma.invoice.findFirst({
+        where: { rideId: ride.id, status: 1 },
+      });
 
-        const invoice = await prisma.invoice.create({
+      let invoice;
+      if (existingInvoice) {
+        invoice = await prisma.invoice.update({
+          where: { id: existingInvoice.id },
+          data: {
+            paymentStatus: paymentResult?.success ? 'PAID' : existingInvoice.paymentStatus,
+            paymentMethod: ride.paymentMethod || existingInvoice.paymentMethod,
+            paymentRef: paymentResult?.transactionId || existingInvoice.paymentRef,
+            paymentDate: paymentResult?.success ? new Date() : existingInvoice.paymentDate,
+            paymentAmount: ride.price,
+          },
+        });
+      } else {
+        const invoiceNumber = `INV-${rideId}-${Date.now()}`;
+        const dueDate = new Date();
+        dueDate.setDate(dueDate.getDate() + 14); // 14 days payment term
+
+        invoice = await prisma.invoice.create({
           data: {
             invoiceNumber,
             userId: ride.userId,
@@ -139,8 +157,9 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
             paymentRef: paymentResult?.transactionId,
             paymentDate: paymentResult?.success ? new Date() : null,
             paymentAmount: ride.price,
-          }
+          },
         });
+      }
 
       // Notify user that invoice is ready
       if (ride.user.email) {
@@ -165,13 +184,13 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
           bookingId: rideId,
         });
       } else {
-        await sendPushToUser(ride.userId, 'Ride Completed', `Your ride #${rideId} has been completed. Invoice #${invoiceNumber} is ready for payment.`, {
+        await sendPushToUser(ride.userId, 'Ride Completed', `Your ride #${rideId} has been completed. Invoice #${invoice.invoiceNumber} is ready for payment.`, {
           bookingId: rideId,
           invoiceId: invoice.id,
         });
       }
 
-      console.log(`✅ Invoice created for ride ${rideId}: ${invoiceNumber}`);
+      console.log(`✅ Invoice created/updated for ride ${rideId}: ${invoice.invoiceNumber}`);
     } catch (invoiceError: any) {
       console.error(`❌ Failed to create invoice for ride ${rideId}:`, invoiceError);
     }

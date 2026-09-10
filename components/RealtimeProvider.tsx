@@ -1,16 +1,14 @@
 'use client';
 
 import { createContext, useContext, useEffect, useRef, useState, ReactNode } from 'react';
-import { RealtimeMessage, BookingUpdatePayload, NotificationPayload, ChatMessagePayload } from '../lib/realtime';
+import { RealtimeMessage, BookingUpdatePayload, NotificationPayload } from '../lib/realtime';
 
 interface RealtimeContextType {
   isConnected: boolean;
   subscribeToBooking: (bookingId: number) => void;
   unsubscribeFromBooking: (bookingId: number) => void;
-  sendChatMessage: (bookingId: number, message: string, toUserId: string) => void;
   bookingUpdates: BookingUpdatePayload[];
   notifications: NotificationPayload[];
-  chatMessages: ChatMessagePayload[];
   clearNotifications: () => void;
 }
 
@@ -33,7 +31,6 @@ export function RealtimeProvider({ children }: RealtimeProviderProps) {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
   const [bookingUpdates, setBookingUpdates] = useState<BookingUpdatePayload[]>([]);
   const [notifications, setNotifications] = useState<NotificationPayload[]>([]);
-  const [chatMessages, setChatMessages] = useState<ChatMessagePayload[]>([]);
   const esRef = useRef<EventSource | null>(null);
   const connectionIdRef = useRef<string | null>(null);
 
@@ -51,10 +48,6 @@ export function RealtimeProvider({ children }: RealtimeProviderProps) {
             icon: '/logo.svg',
           });
         }
-        break;
-
-      case 'chat_message':
-        setChatMessages(prev => [...prev, message.payload as ChatMessagePayload]);
         break;
 
       case 'pong':
@@ -162,7 +155,6 @@ export function RealtimeProvider({ children }: RealtimeProviderProps) {
 
   const unsubscribeFromBooking = async (bookingId: number) => {
     setBookingUpdates(prev => prev.filter(update => update.bookingId !== bookingId));
-    setChatMessages(prev => prev.filter(msg => msg.bookingId !== bookingId));
 
     if (!connectionIdRef.current) {
       return;
@@ -187,15 +179,6 @@ export function RealtimeProvider({ children }: RealtimeProviderProps) {
     } catch (error) {
       console.error('[Realtime] Error unsubscribing from booking:', error);
     }
-  };
-
-  const sendChatMessage = (bookingId: number, message: string, toUserId: string) => {
-    console.warn('[Realtime] sendChatMessage over SSE is not implemented yet', {
-      bookingId,
-      toUserId,
-      message,
-    });
-    // TODO: Implement chat message sending via HTTP API
   };
 
   const clearNotifications = () => {
@@ -234,10 +217,8 @@ export function RealtimeProvider({ children }: RealtimeProviderProps) {
     isConnected,
     subscribeToBooking,
     unsubscribeFromBooking,
-    sendChatMessage,
     bookingUpdates,
     notifications,
-    chatMessages,
     clearNotifications,
   };
 

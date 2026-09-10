@@ -88,9 +88,11 @@ export async function POST(request: NextRequest) {
       const userPhone = session.metadata?.userPhone;
       if (userPhone) {
         try {
-          const { sendWAText } = await import('@/lib/wa-client');
-          const { MSG } = await import('@/lib/wa-messages');
-          sendWAText(userPhone, MSG.paymentConfirmed.en(booking.id)).catch(() => {});
+          const { sendWAButtons } = await import('@/lib/wa-client');
+          const { MSG, CANCEL_BUTTON_LABEL } = await import('@/lib/wa-messages');
+          sendWAButtons(userPhone, MSG.paymentConfirmed.en(booking.id), [
+            { id: `cancel_ride_${booking.id}`, title: CANCEL_BUTTON_LABEL.en }
+          ]).catch(() => {});
         } catch {}
       }
 

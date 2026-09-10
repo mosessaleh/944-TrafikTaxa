@@ -255,7 +255,6 @@ model Ride {
 
   complaints Complaint[]
   invoices   Invoice[]
-  chatMessages ChatMessage[]
   whatsappMessages WhatsAppMessage[]
   savedPaymentMethod UserPaymentMethod? @relation(fields: [savedPaymentMethodId], references: [id])
 
@@ -417,6 +416,31 @@ model Complaint {
   @@index([category, priority])            // For categorization and priority filtering
   @@index([status, escalated])             // For escalation tracking
   @@index([slaDeadline, status])           // For SLA monitoring
+}
+
+// === Cancellation Disputes (driver price-dispute cases) ===
+model CancellationDispute {
+  id                Int       @id @default(autoincrement())
+  rideId            Int
+  driverId          Int
+  driverName        String?
+  ridePrice         Int?
+  driverDistanceMin Int?      // How many minutes the driver is away from the ride
+  rideDurationMin   Int?      // Estimated ride duration in minutes
+  reason            String    @default("price_not_suitable")
+  status            String    @default("OPEN") // OPEN, APPROVED, REJECTED
+  adminDecision     String?
+  adminNotes        String?
+  resolvedById      Int?
+  resolvedAt        DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([status])
+  @@index([rideId])
+  @@index([driverId])
+  @@index([createdAt])
+  @@index([status, createdAt])
 }
 
 // === Invoice Model ===
@@ -666,19 +690,6 @@ model driversvagt {
 
   @@index([drId])
   @@index([date])
-}
-
-model ChatMessage {
-  id        Int      @id @default(autoincrement())
-  rideId    Int
-  sender    String
-  message   String
-  timestamp DateTime @default(now())
-  source    String   @default("socket")
-
-  ride      Ride     @relation(fields: [rideId], references: [id], onDelete: Cascade)
-
-  @@index([rideId, timestamp])
 }
 
 model WhatsAppMessage {

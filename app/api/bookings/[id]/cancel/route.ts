@@ -5,17 +5,25 @@ import { validateCSRFMiddleware } from '@/lib/csrf';
 import { clientIpKey, limitCSRFValidationFailures } from '@/lib/rate-limit';
 import { sendEmail } from '@/lib/email';
 import { getSocketServer } from '@/lib/socket-server';
-import { chargeCancellationFee } from '@/lib/payment-processor';
+import { applyCancellationPayment } from '@/lib/payment-processor';
+
+const IMMEDIATE_CANCEL_WINDOW_SEC = 180; // 3 minutes
+const SCHEDULED_LATE_CANCEL_WINDOW_MIN = 30;
+const SCHEDULED_LATE_CANCEL_FEE_DKK = 50;
 
 /**
  * POST /api/bookings/[id]/cancel - Cancel a booking
+ *
+ * New rules:
+ * - Immediate rides: cancel only within the first 3 minutes of booking.
+ * - Scheduled rides: cancel anytime before pickup; within the last 30 minutes a
+ *   flat 50 DKK cancellation fee is applied and the remainder is refunded.
  */
 export async function POST(
   request: NextRequest,
   { params }: { params: { id: string } }
 ) {
   try {
-    // Authentication
     const user = await getUserFromCookie();
     if (!user) {
       return NextResponse.json(
@@ -31,7 +39,6 @@ export async function POST(
       );
     }
 
-    // CSRF protection
     const isValidCSRF = await validateCSRFMiddleware(request, user.id);
     if (!isValidCSRF) {
       const clientKey = clientIpKey(request);
@@ -54,16 +61,13 @@ export async function POST(
       );
     }
 
-    // Find the booking and verify ownership
     const booking = await prisma.ride.findUnique({
       where: { id: bookingId },
       include: {
         vehicleType: {
-          select: {
-            title: true,
-            capacity: true
-          }
-        }
+          select: { title: true, capacity: true }
+        },
+        savedPaymentMethod: true
       }
     });
 
@@ -81,7 +85,6 @@ export async function POST(
       );
     }
 
-    // Check if booking can be cancelled
     if (booking.status === 'CANCELED') {
       return NextResponse.json(
         { ok: false, error: 'Booking is already cancelled' },
@@ -96,7 +99,6 @@ export async function POST(
       );
     }
 
-    // Parse optional body for reason
     let cancelReason: string | undefined;
     try {
       const body = await request.json().catch(() => null);
@@ -107,100 +109,70 @@ export async function POST(
       // ignore body parse errors (backward compatible)
     }
 
-    // Fetch cancellation fees from settings
-    const settings = await prisma.settings.findFirst();
-    if (!settings) {
-      return NextResponse.json(
-        { ok: false, error: 'System settings not found' },
-        { status: 500 }
-      );
-    }
-
-    // Calculate cancellation fee based on booking type and time remaining
-    const pickupTime = new Date(booking.pickupTime);
     const now = new Date();
-    const timeDiffMs = pickupTime.getTime() - now.getTime();
-    const timeDiffHours = timeDiffMs / (1000 * 60 * 60);
-    const timeDiffMinutes = timeDiffMs / (1000 * 60);
-
     let cancellationFee = 0;
-    let refundAmount = booking.price;
 
     if (booking.scheduled) {
-      // Scheduled bookings: time-based cancellation fees with 15-minute grace period
-      if (timeDiffMinutes < 0) {
-        // Past pickup time: cannot cancel
+      // Scheduled rides: cancel anytime before pickup; 50 DKK within last 30 minutes.
+      const pickupTime = new Date(booking.pickupTime);
+      const minutesUntilPickup = (pickupTime.getTime() - now.getTime()) / 60000;
+
+      if (minutesUntilPickup < 0) {
         return NextResponse.json(
           { ok: false, error: 'Cannot cancel booking after pickup time' },
           { status: 400 }
         );
-      } else if (timeDiffMinutes <= 15) {
-        // Within 15 minutes: can cancel for free
-        cancellationFee = 0;
-      } else if (timeDiffHours >= 2) {
-        // More than 2 hours: use database fee (usually 0%)
-        cancellationFee = Math.round((booking.price * settings.scheduledCancellationFee1) / 100);
-      } else if (timeDiffHours >= 1) {
-        // 1-2 hours: use database fee (usually 25%)
-        cancellationFee = Math.round((booking.price * settings.scheduledCancellationFee2) / 100);
-      } else if (timeDiffHours > 0) {
-        // Less than 1 hour: use database fee (usually 50%)
-        cancellationFee = Math.round((booking.price * settings.scheduledCancellationFee3) / 100);
-      } else {
-        // Past pickup time: cannot cancel
-        return NextResponse.json(
-          { ok: false, error: 'Cannot cancel booking after pickup time' },
-          { status: 400 }
-        );
+      }
+
+      if (minutesUntilPickup <= SCHEDULED_LATE_CANCEL_WINDOW_MIN) {
+        cancellationFee = SCHEDULED_LATE_CANCEL_FEE_DKK;
       }
     } else {
-      // Immediate bookings: use database fee (usually 50 DKK)
-      if (booking.status === 'DISPATCHED' || booking.status === 'ONGOING' || booking.status === 'IN_PROGRESS' || booking.status === 'PICKED_UP') {
-        // Car has been dispatched: use database fee
-        cancellationFee = Math.min(settings.immediateCancellationFee, booking.price);
-      } else {
-        // Before dispatch: no fee
-        cancellationFee = 0;
+      // Immediate rides: only within the first 3 minutes of booking.
+      const elapsedSec = (now.getTime() - new Date(booking.createdAt).getTime()) / 1000;
+      if (elapsedSec > IMMEDIATE_CANCEL_WINDOW_SEC) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: 'Cannot cancel after 3 minutes. Please contact support to cancel this ride.'
+          },
+          { status: 400 }
+        );
       }
+      cancellationFee = 0;
     }
 
-    refundAmount = booking.price - cancellationFee;
+    const refundAmount = Math.max(0, booking.price - cancellationFee);
 
-    // Default payment status/result before payment ops
     let paymentStatus: string | null = booking.paymentStatus;
     let paymentRef: string | null | undefined = booking.paymentRef;
     let paymentExplanation: string | null = booking.explanation;
     let refundId: string | undefined;
 
-    // Process payment adjustments (refund or cancel auth or charge fee if needed)
-    if (booking.paymentMethod === 'card' && booking.savedPaymentMethodId && booking.paymentStatus) {
-      const paymentResult = await chargeCancellationFee(
-        {
-          ...booking,
-          savedPaymentMethod: await prisma.userPaymentMethod.findUnique({
-            where: { id: booking.savedPaymentMethodId }
-          })
-        }
-      );
+    // Apply cancellation payment based on the payment method.
+    // Card -> Stripe refund/charge. Invoice -> cancel invoice. Meter/cash -> nothing.
+    const paymentResult = await applyCancellationPayment(
+      { ...booking, savedPaymentMethod: booking.savedPaymentMethod },
+      cancellationFee
+    );
 
-      if (paymentResult.success) {
-        paymentStatus = cancellationFee > 0 ? 'PAID' : 'REFUNDED';
-        paymentRef = paymentResult.transactionId || paymentRef;
-        refundId = paymentResult.refundId;
-        paymentExplanation = paymentResult.refundId
-          ? `Cancellation refund ${paymentResult.refundedAmountDkk} DKK, refundId=${paymentResult.refundId}`
-          : paymentResult.canceledAuthorization
-            ? 'Authorization canceled - no cancellation fee'
-            : paymentResult.transactionId
-              ? `Cancellation fee charged - tx=${paymentResult.transactionId}`
-              : booking.explanation;
-      } else {
-        paymentStatus = cancellationFee > 0 ? 'UNPAID' : booking.paymentStatus;
-        paymentExplanation = `Cancellation payment handling failed: ${paymentResult.error || 'unknown error'}`;
-      }
+    if (!paymentResult.success) {
+      paymentStatus = cancellationFee > 0 ? 'UNPAID' : booking.paymentStatus;
+      paymentExplanation = `Cancellation payment handling failed: ${paymentResult.error || 'unknown error'}`;
+    } else if (paymentResult.refunded) {
+      paymentStatus = 'REFUNDED';
+      paymentExplanation = paymentResult.chargedFeeDkk > 0
+        ? `Cancellation fee ${paymentResult.chargedFeeDkk} DKK retained`
+        : 'Refunded - no cancellation fee';
+    } else if (paymentResult.chargedFeeDkk > 0) {
+      paymentStatus = 'PAID';
+      paymentExplanation = `Cancellation fee ${paymentResult.chargedFeeDkk} DKK charged`;
+    } else {
+      paymentStatus = booking.paymentStatus;
+      paymentExplanation = booking.explanation;
     }
 
-    // Update booking status to cancelled and persist payment updates
+    // Update booking status to cancelled and persist payment updates.
     const updatedBooking = await prisma.ride.update({
       where: { id: bookingId },
       data: {
@@ -215,6 +187,7 @@ export async function POST(
 
     const io = getSocketServer();
 
+    // Clean up any pending scheduled offer for this ride.
     const scheduledOffers = (global as any).scheduledOffers as Map<number, any> | undefined;
     if (scheduledOffers?.has(bookingId)) {
       const offerState = scheduledOffers.get(bookingId);
@@ -253,17 +226,11 @@ export async function POST(
       }
     }
 
-    // Notify driver if ride was offered to them
     if (io && (global as any).activeOffers?.has(bookingId)) {
       const driverId = (global as any).activeOffers.get(bookingId);
-      console.log(`Notifying driver ${driverId} that ride ${bookingId} was cancelled`);
-
-      // Send cancellation event to clear the offer on driver's screen
       io.to(`driver_${driverId}`).emit('rideCancelled', {
         rideId: bookingId
       });
-
-      // Remove from active offers
       (global as any).activeOffers.delete(bookingId);
     }
 
@@ -273,7 +240,7 @@ export async function POST(
       });
     }
 
-    // Send email to admin
+    // Notify admin by email.
     const adminEmail = process.env.ADMIN_EMAIL || process.env.CONTACT_EMAIL;
     if (adminEmail) {
       try {
@@ -288,20 +255,18 @@ export async function POST(
             <li><strong>Vehicle:</strong> ${booking.vehicleType.title}</li>
             <li><strong>Pickup:</strong> ${booking.pickupAddress}</li>
             <li><strong>Dropoff:</strong> ${booking.dropoffAddress}</li>
-            <li><strong>Time:</strong> ${booking.pickupTime.toISOString()}</li>
+            <li><strong>Time:</strong> ${new Date(booking.pickupTime).toISOString()}</li>
             <li><strong>Original Price:</strong> ${booking.price} DKK</li>
             <li><strong>Cancellation Fee:</strong> ${cancellationFee} DKK</li>
             <li><strong>Refund Amount:</strong> ${refundAmount} DKK</li>
-            <li><strong>Payment Status:</strong> ${booking.paymentStatus === 'PAID' ? 'Paid' : 'Unpaid'}</li>
-          </ul>
-          <p>Please process the refund if payment was made.</p>`
+          </ul>`
         );
       } catch (emailError) {
         console.error('[API] Failed to send cancellation email to admin:', emailError);
       }
     }
 
-    // Send confirmation email to user
+    // Send confirmation email to user.
     try {
       await sendEmail(
         (user as any).email,
@@ -320,10 +285,6 @@ export async function POST(
             ${refundAmount > 0 ? `<li><strong>Refund Amount:</strong> ${refundAmount} DKK</li>` : ''}
           </ul>
         </div>
-        ${booking.paymentStatus === 'PAID' ?
-           `<p><strong>Refund Information:</strong> ${refundAmount > 0 ? `Your refund of ${refundAmount} DKK will be processed within 3-5 business days. The refund will be processed to the original payment method.` : 'No refund is applicable for this cancellation.'}</p>` :
-           '<p>No payment was made for this booking.</p>'
-         }
         <p>If you have any questions about this cancellation, please contact our support team.</p>
         <p>Best regards,<br>944 Trafik Team</p>`
       );

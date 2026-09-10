@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requirePermission } from '@/lib/auth';
+import { applyCancellationPayment } from '@/lib/payment-processor';
 
 export async function POST(
   request: NextRequest,
@@ -82,6 +83,35 @@ export async function POST(
       where: { id: Number(bookingId) },
       data: updateData,
     });
+
+    // When rejecting a booking, refund any card/invoice payment.
+    if (action === 'reject' && (booking.paymentMethod === 'card' || booking.paymentMethod === 'invoice')) {
+      try {
+        const rideWithPayment = await (prisma as any).ride.findUnique({
+          where: { id: Number(bookingId) },
+          include: { savedPaymentMethod: true }
+        });
+        if (rideWithPayment) {
+          const paymentResult = await applyCancellationPayment(
+            { ...rideWithPayment, savedPaymentMethod: rideWithPayment.savedPaymentMethod },
+            0
+          );
+          if (paymentResult.success && (paymentResult.refunded || paymentResult.chargedFeeDkk > 0)) {
+            await (prisma as any).ride.update({
+              where: { id: Number(bookingId) },
+              data: {
+                paymentStatus: paymentResult.refunded ? 'REFUNDED' : 'PAID',
+                explanation: paymentResult.refunded
+                  ? 'Refunded after risk rejection'
+                  : 'Cancellation fee applied after risk rejection'
+              }
+            });
+          }
+        }
+      } catch (e) {
+        console.warn('[risk] failed to refund on reject', e);
+      }
+    }
 
     // Log the action for audit purposes
     await prisma.auditLog.create({

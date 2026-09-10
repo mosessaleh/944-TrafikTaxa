@@ -99,18 +99,6 @@ export async function PUT(req: NextRequest, { params }: { params: { id: string }
         );
       }, 1000);
 
-      // Notify the chat room that the ride has started
-      try {
-        const io = (global as any).io;
-        if (io) {
-          io.to(`chat_${rideId}`).emit('newMessage', {
-            bookingId: rideId,
-            message: 'Ride has started. Chat closed.',
-            sender: 'system',
-            timestamp: new Date().toISOString()
-          });
-        }
-      } catch {}
       // Increment acceptance counters when driver picks up
       try {
         const driverRecord = await (prisma as any).comDriver.findUnique({

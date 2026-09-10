@@ -24,8 +24,8 @@ import {
   FileText,
   MapPin,
   ScrollText,
-  MessageSquare,
-  MessageCircle
+  MessageCircle,
+  Gavel
 } from 'lucide-react';
 
 export default function AdminSidebar({ role }: { role: AppRole }) {
@@ -78,6 +78,7 @@ export default function AdminSidebar({ role }: { role: AppRole }) {
           <PermissionLink role={role} permission="invoices.read" href={getAdminPath('/invoices')} icon={<FileText size={18} />} label="Invoices" />
           <PermissionLink role={role} permission="crypto.read" href={getAdminPath('/crypto')} icon={<Bitcoin size={18} />} label="Crypto" />
           <PermissionLink role={role} permission="complaints.read" href={getAdminPath('/complaints')} icon={<AlertTriangle size={18} />} label="Complaints" />
+          <PermissionLink role={role} permission="cancellations.read" href={getAdminPath('/cancellations')} icon={<Gavel size={18} />} label="Cancellation Disputes" />
           <PermissionLink role={role} permission="risk.read" href={getAdminPath('/risk')} icon={<Shield size={18} />} label="Risk Management" />
         </div>
 
@@ -112,7 +113,6 @@ export default function AdminSidebar({ role }: { role: AppRole }) {
 
         <div className={`overflow-hidden transition-all duration-300 ease-in-out ${systemExpanded ? 'max-h-[40vh] opacity-100 overflow-y-auto pr-1' : 'max-h-0 opacity-0'}`}>
           <PermissionLink role={role} permission="settings.read" href={getAdminPath('/settings')} icon={<Settings size={18} />} label="Settings" />
-          <PermissionLink role={role} permission="messages.read" href={getAdminPath('/messages')} icon={<MessageSquare size={18} />} label="Chat Messages" />
           <PermissionLink role={role} permission="messages.read" href={getAdminPath('/whatsapp')} icon={<MessageCircle size={18} />} label="WhatsApp" />
           <PermissionLink role={role} permission="audit.read" href={getAdminPath('/audit')} icon={<ScrollText size={18} />} label="Audit Log" />
           <PermissionLink role={role} permission="danger.manage" href={getAdminPath('/clear-data')} icon={<Trash2 size={18} />} label="Clear Data" variant="danger" />

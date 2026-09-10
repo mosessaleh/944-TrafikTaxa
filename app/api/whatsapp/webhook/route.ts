@@ -4,13 +4,13 @@ import { prisma } from '@/lib/db';
 import { hashPassword, signToken } from '@/lib/auth';
 import { processMessage } from '@/lib/whatsapp-ai';
 import { createWhatsAppPaymentSession } from '@/lib/stripe';
-import { sendWAText, sendWAButtons, sendWATemplate } from '@/lib/wa-client';
+import { sendWAText, sendWAButtons, sendWATemplate, sendWAList } from '@/lib/wa-client';
 
 const sendWA = (to: string, text: string) => sendWAText(to, text);
 import type { AIResponse } from '@/lib/whatsapp-ai';
 import type { BotSession } from '@/lib/wa-sessions';
 import { getUserSession, touchSession, resetSession, createSession } from '@/lib/wa-sessions';
-import { detectLanguage, MSG, RESET_MSG, HELP_MSG, isGreeting, FAV_MSG, HIST_MSG } from '@/lib/wa-messages';
+import { detectLanguage, MSG, RESET_MSG, HELP_MSG, isGreeting, FAV_MSG, HIST_MSG, COMMAND_MENU, REBOOK_PROMPT, CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT } from '@/lib/wa-messages';
 import { logWAError, logWAWarning } from '@/lib/wa-logger';
 import { sendEmail } from '@/lib/email';
 import { safeEstimateDistance } from '@/lib/geocode-safe';
@@ -19,6 +19,7 @@ import { computePrice, computePriceWithDetails } from '@/lib/price';
 import { trackRegistrationCompleted, trackBookingCreated, trackBookingFailed } from '@/lib/wa-analytics';
 import { limitOrThrow } from '@/lib/rate-limit';
 import { getInternalApiKey } from '@/lib/internal-api';
+import { applyCancellationPayment } from '@/lib/payment-processor';
 
 // Idempotency guard: Meta may redeliver the same message. Track recently
 // processed message ids to avoid double-processing (double booking/charge).
@@ -214,6 +215,74 @@ function validateName(value: string): string | null {
 async function findUserByPhone(phone: string) {
   try { return await prisma.user.findFirst({ where: { phone: phone.trim() } }); }
   catch { return null; }
+}
+
+type WaLang = 'ar' | 'dk' | 'en';
+
+async function getSupportPhone(): Promise<string> {
+  try {
+    const s = await prisma.settings.findFirst({ select: { contactPhone: true } });
+    if (s?.contactPhone) return String(s.contactPhone);
+  } catch {}
+  return process.env.CONTACT_PHONE || '26444944';
+}
+
+function sendCommandList(phone: string, lang: WaLang) {
+  const body = COMMAND_MENU.body[lang] || COMMAND_MENU.body.en;
+  const rows = COMMAND_MENU.rows[lang] || COMMAND_MENU.rows.en;
+  const sectionTitle = COMMAND_MENU.sectionTitle[lang] || COMMAND_MENU.sectionTitle.en;
+  const btn = lang === 'ar' ? '📋 الأوامر' : lang === 'dk' ? '📋 Kommandoer' : '📋 Commands';
+  sendWAList(phone, body, [{ title: sectionTitle, rows }], btn).catch(() => {});
+}
+
+async function handleCommandClick(phone: string, cmdId: string) {
+  const existing = await getUserSession(phone);
+  const lang = (existing?.collected?.['_language'] as WaLang) || 'en';
+
+  if (cmdId === 'cmd_reset') {
+    await resetSession(phone);
+    const u = await findUserByPhone(phone);
+    const l = (existing?.collected?.['_language'] as WaLang) || 'en';
+    if (u) {
+      const sess = createSession(phone, { stage: 'booking', userId: u.id, userExists: true, firstName: u.firstName, collected: { _language: l } });
+      touchSession(sess);
+      await sendWA(phone, RESET_MSG[l].replace('{name}', u.firstName));
+    } else {
+      touchSession(createSession(phone, { collected: { _language: l } }));
+      await sendWA(phone, NEW_USER_PROMPT[l]);
+    }
+    return;
+  }
+
+  if (cmdId === 'cmd_rebook') {
+    const s = existing || createSession(phone, { stage: 'menu', collected: { _language: lang } });
+    s.collected['_awaitingRebookNumber'] = 'true';
+    touchSession(s);
+    await sendWA(phone, REBOOK_PROMPT[lang]);
+    return;
+  }
+
+  if (cmdId === 'cmd_edit') {
+    await handleEditActiveRide(phone);
+    return;
+  }
+
+  if (cmdId === 'cmd_cancel') {
+    await runCancelFlow(phone, lang, existing);
+    return;
+  }
+
+  if (cmdId === 'cmd_history') {
+    await handleRideHistory(phone, '/history');
+    return;
+  }
+
+  if (cmdId === 'cmd_favorites') {
+    await handleFavoritesList(phone, '/favorites');
+    return;
+  }
+
+  await sendCommandList(phone, lang);
 }
 
 async function doRegister(
@@ -470,6 +539,7 @@ async function handleMeterConfirmation(phone: string, rideId: number, isYes: boo
 
     await sendWA(phone, lang === 'ar' ? `✅ تم تأكيد السعر: ${driverPrice} DKK. شكراً لأمانتك!` : lang === 'dk' ? `✅ Pris bekræftet: ${driverPrice} DKK. Tak for din ærlighed!` : `✅ Price confirmed: ${driverPrice} DKK. Thank you for your honesty!`);
     sendRatingButtons(phone, rideId).catch(() => {});
+    sendCommandList(phone, lang);
   } else {
     const sess = s || createSession(phone, { stage: 'booking', userId: user.id, userExists: true, firstName: user.firstName || '' });
     sess.collected['_meterDisputeRideId'] = String(rideId);
@@ -528,6 +598,7 @@ async function handleMeterDisputeInput(phone: string, msg: string) {
 
   await sendWA(phone, lang === 'ar' ? `تم تسجيل السعر ${entered} DKK. سيقوم فريقنا بالتحقيق والتواصل معك عند الحاجة. شكراً لك.` : lang === 'dk' ? `Noteret. Prisen er registreret som ${entered} DKK. Vores team vil undersøge sagen og kontakte dig om nødvendigt. Tak.` : `Noted. The price has been recorded as ${entered} DKK. Our team will investigate and contact you if needed. Thank you.`);
   sendRatingButtons(phone, rideId).catch(() => {});
+  sendCommandList(phone, lang);
   return true;
 }
 
@@ -587,6 +658,74 @@ async function handleEditRideAddress(phone: string, rideId: number) {
     : lang === 'dk'
       ? `🔄 Rediger booking #${rideId}\n\n📍 Fra: ${ride.pickupAddress}\n📍 Til: ${ride.dropoffAddress}${ride.stopAddress ? `\n🛑 Stop: ${ride.stopAddress}` : ''}\n\nHvilken adresse vil du ændre?`
       : `🔄 Edit ride #${rideId}\n\n📍 From: ${ride.pickupAddress}\n📍 To: ${ride.dropoffAddress}${ride.stopAddress ? `\n🛑 Stop: ${ride.stopAddress}` : ''}\n\nWhich address would you like to change?`;
+
+  await sendWAButtons(phone, choiceMsg, buttons);
+}
+
+async function handleEditActiveRide(phone: string) {
+  const user = await findUserByPhone(phone);
+  let s = await getUserSession(phone);
+  const lang = (s?.collected?.['_language'] as 'ar' | 'dk' | 'en') || 'en';
+  if (!user) {
+    await sendWA(phone, lang === 'ar' ? '❌ غير مسجل.' : lang === 'dk' ? '❌ Ikke registreret.' : '❌ Not registered.');
+    return;
+  }
+  if (!s) {
+    s = createSession(phone, { stage: 'booking', userId: user.id, userExists: true, firstName: user.firstName, collected: { _language: lang } });
+    touchSession(s);
+  }
+
+  // Active ride = booked but passenger not picked up yet.
+  const ride = await (prisma as any).ride.findFirst({
+    where: {
+      userId: user.id,
+      status: { in: ['PENDING', 'CONFIRMED', 'DISPATCHED', 'ONGOING', 'ACCEPTED'] }
+    },
+    orderBy: { createdAt: 'desc' },
+    select: {
+      id: true,
+      driverId: true,
+      status: true,
+      pickupTime: true,
+      pickupAddress: true,
+      dropoffAddress: true,
+      stopAddress: true,
+      scheduled: true,
+      price: true,
+      vehicleTypeId: true
+    }
+  });
+
+  if (!ride) {
+    await sendWA(phone, MSG.noActiveRideToEdit[lang]);
+    return;
+  }
+
+  if (ride.driverId) {
+    await sendWA(phone, MSG.editDriverAssigned[lang]);
+    return;
+  }
+
+  // Ask which address to change
+  s.collected['_editRideId'] = String(ride.id);
+  s.collected['_editOriginalPickup'] = ride.pickupAddress;
+  s.collected['_editOriginalDropoff'] = ride.dropoffAddress;
+  s.collected['_editOriginalStop'] = ride.stopAddress || '';
+  s.stage = 'booking';
+  s.collected['_awaitingEditChoice'] = 'true';
+  touchSession(s);
+
+  const buttons: { id: string; title: string }[] = lang === 'ar'
+    ? [{ id: 'edit_pickup', title: '📍 الانطلاق' }, { id: 'edit_dropoff', title: '🏁 الوصول' }, { id: 'edit_stop', title: '🛑 المحطة' }]
+    : lang === 'dk'
+      ? [{ id: 'edit_pickup', title: '📍 Afhentning' }, { id: 'edit_dropoff', title: '🏁 Destination' }, { id: 'edit_stop', title: '🛑 Stop' }]
+      : [{ id: 'edit_pickup', title: '📍 Pickup' }, { id: 'edit_dropoff', title: '🏁 Dropoff' }, { id: 'edit_stop', title: '🛑 Stop' }];
+
+  const choiceMsg = lang === 'ar'
+    ? `🔄 تعديل الرحلة #${ride.id}\n\n📍 من: ${ride.pickupAddress}\n📍 إلى: ${ride.dropoffAddress}${ride.stopAddress ? `\n🛑 محطة: ${ride.stopAddress}` : ''}\n\nأي عنوان تريد تعديله؟`
+    : lang === 'dk'
+      ? `🔄 Rediger booking #${ride.id}\n\n📍 Fra: ${ride.pickupAddress}\n📍 Til: ${ride.dropoffAddress}${ride.stopAddress ? `\n🛑 Stop: ${ride.stopAddress}` : ''}\n\nHvilken adresse vil du ændre?`
+      : `🔄 Edit ride #${ride.id}\n\n📍 From: ${ride.pickupAddress}\n📍 To: ${ride.dropoffAddress}${ride.stopAddress ? `\n🛑 Stop: ${ride.stopAddress}` : ''}\n\nWhich address would you like to change?`;
 
   await sendWAButtons(phone, choiceMsg, buttons);
 }
@@ -947,7 +1086,7 @@ async function sendPickupEtaMessage(s: BotSession, phone: string, lang: 'ar' | '
 
   let vid: number | undefined;
   if (s.collected.vehicleTypePreference || s.collected.passengerCount) {
-    const result = await resolveVehicleType(s.collected.vehicleTypePreference || '', { passengerCount: s.collected.passengerCount, hasLuggage: s.collected.hasLuggage });
+    const result = await resolveVehicleType(s.collected.vehicleTypePreference || '', { passengerCount: s.collected.passengerCount, hasLuggage: s.collected.hasLuggage, luggageCount: s.collected.luggageCount });
     if (result.vt) vid = result.vt.id;
   }
   if (!vid && s.collected.vehicleTypeId) vid = Number(s.collected.vehicleTypeId);
@@ -1048,7 +1187,7 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
   let vtName = 'Standard';
   let vid: number | undefined;
   if (s.collected.vehicleTypePreference || s.collected.passengerCount) {
-    const result = await resolveVehicleType(s.collected.vehicleTypePreference || '', { passengerCount: s.collected.passengerCount, hasLuggage: s.collected.hasLuggage });
+    const result = await resolveVehicleType(s.collected.vehicleTypePreference || '', { passengerCount: s.collected.passengerCount, hasLuggage: s.collected.hasLuggage, luggageCount: s.collected.luggageCount });
     if (result.vt) {
       vid = result.vt.id;
       vtName = result.vt.title;
@@ -1160,7 +1299,12 @@ async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | '
   touchSession(s);
   trackBookingCreated(lastBookingId, phone, book.price!, 'meter', lang);
 
-  await sendWA(phone, MSG.bookingCash(book.id!, book.vtName!, resolvedFrom, resolvedTo, timeDisplay, book.price!, lang, resolvedStop));
+  await sendWAButtons(
+    phone,
+    MSG.bookingCash(book.id!, book.vtName!, resolvedFrom, resolvedTo, timeDisplay, book.price!, lang, resolvedStop),
+    [{ id: `cancel_ride_${book.id}`, title: CANCEL_BUTTON_LABEL[lang] }]
+  );
+  sendCommandList(phone, lang);
 }
 
 // ========================
@@ -1190,7 +1334,7 @@ const LIST_NUMBER_TO_KEY: Record<string, string> = {
   '4': 'LIMO',
 };
 
-async function resolveVehicleType(input: string, opts?: { passengerCount?: string; hasLuggage?: string }): Promise<{ vt: VehicleTypeInfo | null; note: string }> {
+async function resolveVehicleType(input: string, opts?: { passengerCount?: string; hasLuggage?: string; luggageCount?: string }): Promise<{ vt: VehicleTypeInfo | null; note: string }> {
   const text = input.toLowerCase().trim();
 
   const allTypes = await (prisma as any).vehicleType.findMany({
@@ -1205,6 +1349,18 @@ async function resolveVehicleType(input: string, opts?: { passengerCount?: strin
   const mentionsLuggage =
     /bag|baggage|luggage|suitcase|أغراض|شنط|شنطة|اغراض|حقيبة|حقائب|امتعة|أمتعة|taske|kuffert|bagage/i.test(input) ||
     (opts?.hasLuggage && /^(yes|true|نعم|ja|1)$/i.test(opts.hasLuggage));
+
+  // Luggage count (number of bags/suitcases) when a specific number is given
+  let luggageCount: number | null = null;
+  const lc = (opts?.luggageCount || '').trim();
+  if (/^\d{1,2}$/.test(lc)) luggageCount = parseInt(lc);
+  if (luggageCount === null) {
+    const lm = input.match(/(\d{1,2})\s*(?:bag|bags|baggage|luggage|suitcase|suitcases|kuffert|kufferter|taske|tasker|شنط|شنطة|حقيبة|حقائب|أغراض|اغراض|امتعة|أمتعة)/i);
+    if (lm) {
+      const n = parseInt(lm[1]);
+      if (n >= 1 && n <= 30) luggageCount = n;
+    }
+  }
 
   // Passenger count EXCLUDING driver (DB capacity = passengers + driver)
   let pax: number | null = null;
@@ -1249,10 +1405,15 @@ async function resolveVehicleType(input: string, opts?: { passengerCount?: strin
       const seven = byKey('SEVEN_NO_BAG');
       if (seven) return { vt: seven, note: '' };
     }
-    // 1-4 passengers
+    // 1-4 passengers: a sedan fits up to 4 people and 2-3 bags in the trunk.
+    // Only upgrade when there is genuinely more luggage than a sedan holds
+    // (3+ bags) or when 4 people are travelling with luggage.
     if (mentionsLuggage) {
-      const seven = byKey('SEVEN_NO_BAG');
-      if (seven) return { vt: seven, note: 'upgraded_for_luggage' };
+      const bags = luggageCount ?? 2;
+      if (pax >= 4 || bags >= 3) {
+        const seven = byKey('SEVEN_NO_BAG');
+        if (seven) return { vt: seven, note: 'upgraded_for_luggage' };
+      }
     }
     const sedan = byKey('SEDAN5');
     if (sedan) return { vt: sedan, note: '' };
@@ -1279,8 +1440,8 @@ async function resolveVehicleType(input: string, opts?: { passengerCount?: strin
   if (matchedKey) {
     const vt = byKey(matchedKey);
     if (vt) {
-      // If user chose sedan but has luggage → SEVEN_NO_BAG
-      if (matchedKey === 'SEDAN5' && mentionsLuggage) {
+      // If user chose sedan but has lots of luggage (3+ bags) → SEVEN_NO_BAG
+      if (matchedKey === 'SEDAN5' && mentionsLuggage && (luggageCount ?? 2) >= 3) {
         const seven = byKey('SEVEN_NO_BAG');
         if (seven) return { vt: seven, note: 'upgraded_for_luggage' };
       }
@@ -1450,7 +1611,7 @@ async function doCreateBooking(
   let vid = 1;
   if (c.vehicleTypeId) vid = Number(c.vehicleTypeId);
   else if (c.vehicleTypePreference || c.passengerCount) {
-    const result = await resolveVehicleType(c.vehicleTypePreference || '', { passengerCount: c.passengerCount, hasLuggage: c.hasLuggage });
+    const result = await resolveVehicleType(c.vehicleTypePreference || '', { passengerCount: c.passengerCount, hasLuggage: c.hasLuggage, luggageCount: c.luggageCount });
     if (result.vt) {
       vid = result.vt.id;
       c.vehicleTypeName = result.vt.title;
@@ -1530,6 +1691,27 @@ async function doCreateBooking(
     include: { vehicleType: { select: { title: true } } },
   });
 
+  // Clean up any older orphaned pending bookings for this user (created without a
+  // payment method and never completed), so they don't linger as "pending".
+  try {
+    await (prisma as any).ride.updateMany({
+      where: {
+        userId: uid,
+        id: { not: booking.id },
+        status: 'PENDING',
+        paymentMethod: null,
+        driverId: null,
+      },
+      data: {
+        status: 'CANCELED',
+        canceledBy: 'user',
+        cancellationReason: 'superseded_by_new_booking',
+      },
+    });
+  } catch (e) {
+    console.warn('[wa] failed to clean up orphaned pending bookings', e);
+  }
+
   return {
     ok: true, id: booking.id, price: booking.price,
     vtName: (booking as any).vehicleType?.title || c.vehicleTypeName || 'Standard',
@@ -1556,6 +1738,24 @@ async function processInBackground(phone: string, text: string, contactName: str
       await sendWA(phone, '⚠️ An unexpected error occurred. Please send /reset to start over.');
     } catch {}
   }
+}
+
+// Serialize message processing per phone so that "Confirm" then "Cancel" (or any
+// rapid sequence) are handled strictly in order and never race each other.
+const phoneProcessingQueues = new Map<string, Promise<void>>();
+
+function enqueuePhoneMessage(phone: string, text: string, contactName: string): Promise<void> {
+  const prev = phoneProcessingQueues.get(phone) || Promise.resolve();
+  const next = prev
+    .then(() => processInBackground(phone, text, contactName))
+    .catch(() => {})
+    .finally(() => {
+      if (phoneProcessingQueues.get(phone) === next) {
+        phoneProcessingQueues.delete(phone);
+      }
+    });
+  phoneProcessingQueues.set(phone, next);
+  return next;
 }
 
 // ========================
@@ -1596,6 +1796,134 @@ function cleanupScheduledOffer(rideId: number) {
   console.log(`[cleanupScheduledOffer] cleaned up scheduled offer for ride ${rideId}`);
 }
 
+async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
+  // If awaiting confirm but not yet booked, just discard
+  if (existing?.collected?.['_awaitingConfirm'] === 'true') {
+    existing.collected = { _language: lang };
+    existing.chatHistory = [];
+    existing.stage = 'booking';
+    delete existing.collected['_awaitingConfirm'];
+    touchSession(existing);
+    await sendWA(phone, MSG.cancelSuccess[lang]);
+    await sendWA(phone, RESET_MSG[lang]);
+    return;
+  }
+
+  const dbUser = await findUserByPhone(phone);
+  if (!dbUser) {
+    await sendWA(phone, MSG.noBookingToCancel[lang]);
+    return;
+  }
+
+  const activeRides = await (prisma as any).ride.findMany({
+    where: {
+      userId: dbUser.id,
+      status: { in: ['PENDING', 'CONFIRMED', 'DISPATCHED', 'ONGOING', 'ACCEPTED'] },
+    },
+    orderBy: { createdAt: 'desc' },
+    include: { savedPaymentMethod: true },
+  });
+
+  if (!activeRides.length) {
+    await sendWA(phone, MSG.noBookingToCancel[lang]);
+    return;
+  }
+
+  // The most recent ride determines the 3-minute cancellation window.
+  const latestRide = activeRides[0];
+  const elapsedSec = (Date.now() - new Date(latestRide.createdAt).getTime()) / 1000;
+
+  // More than 3 minutes since booking -> reject and ask to contact support.
+  if (elapsedSec > 180) {
+    const supportPhone = await getSupportPhone();
+    await sendWA(phone, MSG.cancelTooLate[lang] + '\n\n' + SUPPORT_CANCEL_HINT[lang](supportPhone));
+    return;
+  }
+
+  try {
+    // Cancel every active ride (also clears orphaned pending drafts).
+    for (const cancellationRide of activeRides) {
+      const rideId = cancellationRide.id;
+      const hasDriver = Boolean(cancellationRide.driverId);
+
+      // Refund card/invoice payment if present (no fee within 3 minutes).
+      let waPaymentStatus = cancellationRide.paymentStatus;
+      if (cancellationRide.paymentMethod === 'card' || cancellationRide.paymentMethod === 'invoice') {
+        const paymentResult = await applyCancellationPayment(
+          {
+            ...cancellationRide,
+            savedPaymentMethod: cancellationRide.savedPaymentMethod,
+          },
+          0
+        ).catch((e: any) => {
+          console.error('[wa] cancel refund failed', e);
+          return null;
+        });
+        if (paymentResult?.success && paymentResult.refunded) {
+          waPaymentStatus = 'REFUNDED';
+        }
+      }
+
+      await (prisma as any).ride.update({
+        where: { id: rideId },
+        data: {
+          status: 'CANCELED',
+          canceledBy: 'user',
+          cancellationReason: 'whatsapp',
+          paymentStatus: waPaymentStatus,
+        },
+      });
+
+      cleanupScheduledOffer(rideId);
+
+      if (hasDriver) {
+        const io = (global as any).io;
+        if (io) {
+          io.to(`driver_${cancellationRide.driverId}`).emit('rideCancelled', {
+            rideId,
+            reason: 'cancelled_by_rider',
+          });
+        }
+        if ((global as any).activeOffers?.has?.(rideId)) {
+          (global as any).activeOffers.delete(rideId);
+        }
+        try {
+          await prisma.comDriver.updateMany({
+            where: { id: cancellationRide.driverId, currentRideId: rideId },
+            data: { currentRideId: null, isBusy: false, rideAccepted: 0 },
+          });
+        } catch {}
+        try {
+          const driver = await prisma.comDriver.findUnique({ where: { id: cancellationRide.driverId }, select: { drPhone: true } });
+          if (driver?.drPhone) {
+            await sendWA(
+              `+${driver.drPhone}`,
+              lang === 'ar'
+                ? `تم إلغاء الرحلة #${rideId} من قبل العميل.`
+                : lang === 'dk'
+                  ? `Tur #${rideId} er blevet annulleret af kunden.`
+                  : `Ride #${rideId} has been cancelled by the customer.`
+            );
+          }
+        } catch {}
+      }
+    }
+
+    if (existing) {
+      existing.collected = { _language: lang };
+      existing.chatHistory = [];
+      existing.stage = 'booking';
+      touchSession(existing);
+    }
+    await sendWA(phone, MSG.cancelSuccess[lang]);
+    await sendWA(phone, RESET_MSG[lang]);
+    await sendCommandList(phone, lang);
+  } catch (e) {
+    logWAError('cancel_booking_failed', e);
+    await sendWA(phone, MSG.cancelFailed[lang]);
+  }
+}
+
 async function handleMessage(phone: string, text: string, contactName: string) {
   const msgOriginal = text.trim();
 
@@ -1618,6 +1946,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
   if (cancelLower === 'help' || cancelLower === 'hjælp' || cancelLower === 'hjaelp' || cancelLower === 'مساعدة' || cancelLower === 'مساعده' || cancelLower === 'اوامر' || cancelLower === 'أوامر' || cancelLower === 'commands' || cancelLower === 'kommandoer') {
     const lang = detectLanguage(msg);
     await sendWA(phone, HELP_MSG[lang]);
+    await sendCommandList(phone, lang);
     return;
   }
 
@@ -1644,30 +1973,17 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     return;
   }
 
+  // ---- Edit ride (no number): find the user's active ride and ask what to change ----
+  if (/^(edit|تعديل|rediger|ændre|ændr|تغيير)$/i.test(msg)) {
+    await handleEditActiveRide(phone);
+    return;
+  }
+
   // ---- Edit ride address (for scheduled rides) ----
   // Commands: "edit 150", "تعديل 150", "rediger 150", "تغيير عنوان 150", "ændre 150"
   const editRideMatch = msg.match(/(?:edit|تعديل|rediger|تغيير عنوان|تغيير|ændr[e]?)\s*#?\s*(\d+)/i);
   if (editRideMatch) {
     await handleEditRideAddress(phone, parseInt(editRideMatch[1]));
-    return;
-  }
-
-  // ---- Chat forwarding & endchat (checks DB, not session) ----
-
-  // End chat command — stops forwarding to driver
-  if (cancelLower === 'endchat' || cancelLower === 'إنهاء' || cancelLower === 'انهاء' || cancelLower === 'slut') {
-    const existing = await getUserSession(phone);
-    const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
-    if (!existing) {
-      const sess = createSession(phone, { collected: { _language: lang, _chatDisabled: 'true' } });
-      touchSession(sess);
-    } else {
-      existing.collected['_chatDisabled'] = 'true';
-      delete existing.collected['_chatRideId'];
-      touchSession(existing);
-    }
-    const endMsg = lang === 'ar' ? '✅ تم إنهاء الدردشة مع السائق. يمكنك الآن حجز رحلة جديدة.' : lang === 'dk' ? '✅ Chat med chauffør afsluttet. Du kan nu bestille en ny tur.' : '✅ Chat with driver ended. You can now book a new ride.';
-    await sendWA(phone, endMsg);
     return;
   }
 
@@ -1721,6 +2037,43 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     }
   }
 
+  // ---- Command menu list clicks ----
+  {
+    const cmdMatch = msg.match(/^(cmd_\w+)$/);
+    if (cmdMatch) {
+      await handleCommandClick(phone, cmdMatch[1]);
+      return;
+    }
+  }
+
+  // ---- Cancel ride button (from booking confirmation / driver assigned) ----
+  {
+    const cancelBtnMatch = msg.match(/^cancel_ride_(\d+)$/);
+    if (cancelBtnMatch) {
+      const existing = await getUserSession(phone);
+      const lang = (existing?.collected?.['_language'] as WaLang) || detectLanguage(msg);
+      await runCancelFlow(phone, lang, existing);
+      return;
+    }
+  }
+
+  // ---- Rebook: awaiting ride number after clicking the Rebook command ----
+  {
+    const existing = await getUserSession(phone);
+    if (existing?.collected?.['_awaitingRebookNumber'] === 'true') {
+      const num = parseInt(msg, 10);
+      delete existing.collected['_awaitingRebookNumber'];
+      touchSession(existing);
+      const l = (existing.collected['_language'] as WaLang) || detectLanguage(msg);
+      if (Number.isFinite(num) && num > 0) {
+        await handleRebook(phone, num);
+      } else {
+        await sendWA(phone, l === 'ar' ? '❌ رقم غير صحيح. أرسل رقم الرحلة.' : l === 'dk' ? '❌ Ugyldigt nummer. Send tur nummeret.' : '❌ Invalid number. Send the ride number.');
+      }
+      return;
+    }
+  }
+
   // ---- Favorites: list ----
   if (msg === '/favorites' || cancelLower === 'مفضلة' || cancelLower === 'مفضله' || cancelLower === 'favoritter' || cancelLower === 'favorites') {
     await handleFavoritesList(phone, msg);
@@ -1749,51 +2102,6 @@ async function handleMessage(phone: string, text: string, contactName: string) {
   if (msg === '/history' || cancelLower === 'تاريخي' || cancelLower === 'تاريخ' || cancelLower === 'historik' || cancelLower === 'history') {
     await handleRideHistory(phone, msg);
     return;
-  }
-
-  // ---- Active ride chat forwarding (must check BEFORE greeting/session) ----
-  {
-    const riderUser = await findUserByPhone(phone);
-    if (riderUser) {
-      const existing = await getUserSession(phone);
-      if (existing?.collected?.['_chatDisabled'] === 'true') {
-        // Chat was explicitly ended by user - do not forward
-      } else {
-      const activeRide = await (prisma as any).ride.findFirst({
-        where: {
-          userId: riderUser.id,
-          status: { in: ['DISPATCHED', 'ONGOING', 'ACCEPTED'] },
-          driverId: { not: null },
-        },
-        orderBy: { createdAt: 'desc' },
-        select: { id: true, status: true, driverId: true },
-      });
-      if (activeRide) {
-        const isSpecialCmd =
-          msg === '/reset' || msg === '/start' ||
-          cancelLower === 'cancel' || cancelLower === 'إلغاء' || cancelLower === 'الغاء' || cancelLower === 'annuller' ||
-          cancelLower === 'endchat' || cancelLower === 'إنهاء' || cancelLower === 'انهاء' || cancelLower === 'slut' ||
-          cancelLower === 'confirm' || cancelLower === 'تأكيد' || cancelLower === 'تاكيد' || cancelLower === 'bekræft';
-        if (!isSpecialCmd) {
-          const io = (global as any).io;
-          if (io) {
-            io.to(`chat_${activeRide.id}`).emit('newMessage', {
-              bookingId: activeRide.id,
-              message: msg,
-              sender: 'rider',
-              timestamp: new Date().toISOString(),
-            });
-          }
-          try {
-            await (prisma as any).chatMessage.create({
-              data: { rideId: activeRide.id, sender: 'rider', message: msg, source: 'whatsapp' }
-            });
-          } catch {}
-          return;
-        }
-      }
-      }
-    }
   }
 
   // ---- Fast keyword check (greetings) ----
@@ -1830,6 +2138,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
         });
         touchSession(sess);
         await sendWA(phone, RESET_MSG[lang]);
+        await sendCommandList(phone, lang);
       }
     } else {
       // New user — start registration
@@ -1840,169 +2149,11 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     return;
   }
 
-  // ---- Cancel booking (immediate: 3min window, scheduled: 20min+checks) ----
+  // ---- Cancel booking: uniform 3-minute rule ----
   if (cancelLower === 'cancel' || cancelLower === 'إلغاء' || cancelLower === 'الغاء' || cancelLower === 'annuller') {
     const existing = await getUserSession(phone);
-    const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
-
-    // If awaiting confirm but not yet booked, just discard
-    if (existing?.collected?.['_awaitingConfirm'] === 'true') {
-      existing.collected = { _language: lang };
-      existing.chatHistory = [];
-      existing.stage = 'booking';
-      delete existing.collected['_awaitingConfirm'];
-      touchSession(existing);
-      await sendWA(phone, MSG.cancelSuccess[lang]);
-      await sendWA(phone, RESET_MSG[lang]);
-      return;
-    }
-
-    // Always query the DB for the user's actual rides
-    const dbUser = await findUserByPhone(phone);
-    if (!dbUser) {
-      await sendWA(phone, MSG.noBookingToCancel[lang]);
-      return;
-    }
-
-    const cancellationRide = await (prisma as any).ride.findFirst({
-      where: {
-        userId: dbUser.id,
-        status: { in: ['CONFIRMED', 'DISPATCHED', 'ACCEPTED', 'PENDING'] },
-      },
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        status: true,
-        scheduled: true,
-        pickupTime: true,
-        driverId: true,
-        car: true,
-        createdAt: true,
-      },
-    });
-
-    if (!cancellationRide) {
-      await sendWA(phone, MSG.noBookingToCancel[lang]);
-      return;
-    }
-
-    const rideId = cancellationRide.id;
-    const isScheduled = Boolean(cancellationRide.scheduled);
-    const hasDriver = Boolean(cancellationRide.driverId);
-
-    if (!isScheduled) {
-      // Immediate ride: 3-minute rule
-      const elapsedSec = (Date.now() - new Date(cancellationRide.createdAt).getTime()) / 1000;
-
-      if (hasDriver && elapsedSec > 180) {
-        await sendWA(phone, MSG.cancelBlockedDriver[lang]);
-        return;
-      }
-
-      // Cancel the ride
-      try {
-        await (prisma as any).ride.update({
-          where: { id: rideId },
-          data: { status: 'CANCELED' },
-        });
-
-        // Clean up active offer if driver was assigned
-        if (hasDriver) {
-          const io = (global as any).io;
-          if (io) {
-            io.to(`driver_${cancellationRide.driverId}`).emit('rideCancelled', {
-              rideId,
-              reason: 'cancelled_by_rider',
-            });
-          }
-          // Remove from global active offers
-          if ((global as any).activeOffers?.has?.(rideId)) {
-            (global as any).activeOffers.delete(rideId);
-          }
-          // Notify driver via WhatsApp
-          try {
-            const driver = await prisma.comDriver.findUnique({ where: { id: cancellationRide.driverId }, select: { drPhone: true } });
-            if (driver?.drPhone) {
-              await sendWA(
-                `+${driver.drPhone}`,
-                lang === 'ar'
-                  ? `تم إلغاء الرحلة #${rideId} من قبل العميل.`
-                  : lang === 'dk'
-                    ? `Tur #${rideId} er blevet annulleret af kunden.`
-                    : `Ride #${rideId} has been cancelled by the customer.`
-              );
-            }
-          } catch {}
-        }
-
-        if (existing) {
-          existing.collected = { _language: lang };
-          existing.chatHistory = [];
-          existing.stage = 'booking';
-          touchSession(existing);
-        }
-        await sendWA(phone, MSG.cancelSuccess[lang]);
-        await sendWA(phone, RESET_MSG[lang]);
-      } catch (e) {
-        logWAError('cancel_booking_failed', e);
-        await sendWA(phone, MSG.cancelFailed[lang]);
-      }
-      return;
-    }
-
-    // Scheduled ride
-    const pickupTime = cancellationRide.pickupTime ? new Date(cancellationRide.pickupTime) : null;
-    if (!pickupTime) {
-      // No pickup time — allow cancellation
-      try {
-        await (prisma as any).ride.update({ where: { id: rideId }, data: { status: 'CANCELED' } });
-        cleanupScheduledOffer(rideId);
-        if (existing) { existing.collected = { _language: lang }; existing.chatHistory = []; existing.stage = 'booking'; touchSession(existing); }
-        await sendWA(phone, MSG.cancelScheduledDriverOk[lang]);
-        await sendWA(phone, RESET_MSG[lang]);
-      } catch (e) {
-        logWAError('cancel_booking_failed', e);
-        await sendWA(phone, MSG.cancelFailed[lang]);
-      }
-      return;
-    }
-
-    const minutesUntilPickup = (pickupTime.getTime() - Date.now()) / 60000;
-
-    if (minutesUntilPickup > 20) {
-      // More than 20 min until pickup — always allow
-      try {
-        await (prisma as any).ride.update({ where: { id: rideId }, data: { status: 'CANCELED' } });
-        // Clean up scheduled offer if active
-        cleanupScheduledOffer(rideId);
-        if (existing) { existing.collected = { _language: lang }; existing.chatHistory = []; existing.stage = 'booking'; touchSession(existing); }
-        await sendWA(phone, MSG.cancelSuccess[lang]);
-        await sendWA(phone, RESET_MSG[lang]);
-      } catch (e) {
-        logWAError('cancel_booking_failed', e);
-        await sendWA(phone, MSG.cancelFailed[lang]);
-      }
-      return;
-    }
-
-    // 20 min or less until pickup
-    if (!hasDriver) {
-      // No driver assigned — allow
-      try {
-        await (prisma as any).ride.update({ where: { id: rideId }, data: { status: 'CANCELED' } });
-        cleanupScheduledOffer(rideId);
-        if (existing) { existing.collected = { _language: lang }; existing.chatHistory = []; existing.stage = 'booking'; touchSession(existing); }
-        await sendWA(phone, MSG.cancelScheduledDriverOk[lang]);
-        await sendWA(phone, RESET_MSG[lang]);
-      } catch (e) {
-        logWAError('cancel_booking_failed', e);
-        await sendWA(phone, MSG.cancelFailed[lang]);
-      }
-      return;
-    }
-
-    // Driver assigned + 20 min or less → REJECT
-    await sendWA(phone, MSG.cancelBlockedScheduled[lang]);
+    const lang = (existing?.collected?.['_language'] as WaLang) || detectLanguage(msg);
+    await runCancelFlow(phone, lang, existing);
     return;
   }
 
@@ -2399,52 +2550,6 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     return;
   }
 
-  // ---- Chat forwarding: only forward to driver if user has active ride AND is NOT in booking flow ----
-  {
-    const inBookingFlow = s.collected['_awaitingConfirm'] === 'true'
-      || (s.collected.pickupAddress && s.collected.dropoffAddress)
-      || s.stage === 'payment'
-      || s.stage === 'booking';
-
-    if (!inBookingFlow && msg.length > 0 && !msg.startsWith('/')
-        && cancelLower !== 'cancel' && cancelLower !== 'confirm'
-        && cancelLower !== 'discard' && cancelLower !== 'resend'
-        && cancelLower !== 'endchat' && cancelLower !== 'إنهاء' && cancelLower !== 'انهاء' && cancelLower !== 'slut'
-        && cancelLower !== 'meter' && cancelLower !== 'fixed') {
-
-      const chatUser = s.userExists ? (await findUserByPhone(phone)) : null;
-      if (chatUser) {
-        const activeRide = await (prisma as any).ride.findFirst({
-          where: {
-            userId: chatUser.id,
-            status: { in: ['DISPATCHED', 'ONGOING'] },
-            driverId: { not: null },
-          },
-          orderBy: { createdAt: 'desc' },
-          select: { id: true, status: true },
-        });
-
-        if (activeRide) {
-          const io = (global as any).io;
-          if (io && chatUser.id) {
-            io.to(`chat_${activeRide.id}`).emit('newMessage', {
-              bookingId: activeRide.id,
-              message: msg,
-              sender: 'rider',
-              timestamp: new Date().toISOString(),
-            });
-            try {
-              await (prisma as any).chatMessage.create({
-                data: { rideId: activeRide.id, sender: 'rider', message: msg, source: 'whatsapp' }
-              });
-            } catch {}
-          }
-          return;
-        }
-      }
-    }
-  }
-
   // ---- AI Processing ----
   let ai: AIResponse;
   try {
@@ -2762,7 +2867,7 @@ export async function POST(request: NextRequest) {
             },
           }).catch(() => {});
 
-          tasks.push(processInBackground(phone, text, contact.profile?.name || ''));
+          tasks.push(enqueuePhoneMessage(phone, text, contact.profile?.name || ''));
         }
       }
     }

@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { retrieveCheckoutSession } from '@/lib/stripe';
 import { prisma } from '@/lib/db';
-import { sendWAText } from '@/lib/wa-client';
-import { MSG } from '@/lib/wa-messages';
+import { sendWAButtons } from '@/lib/wa-client';
+import { MSG, CANCEL_BUTTON_LABEL } from '@/lib/wa-messages';
 
 // Confirms a WhatsApp card payment from the browser success page.
 // This is a fallback for the Stripe webhook: if the webhook is delayed or
@@ -82,7 +82,9 @@ export async function POST(request: NextRequest) {
     // Notify the customer on WhatsApp.
     const userPhone = session?.metadata?.userPhone;
     if (userPhone) {
-      sendWAText(userPhone, MSG.paymentConfirmed.en(bookingId)).catch(() => {});
+      sendWAButtons(userPhone, MSG.paymentConfirmed.en(bookingId), [
+        { id: `cancel_ride_${bookingId}`, title: CANCEL_BUTTON_LABEL.en }
+      ]).catch(() => {});
     }
 
     // Trigger driver assignment.

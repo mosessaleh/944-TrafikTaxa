@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { sendEmail } from '@/lib/email';
 import { requirePermission, getUserFromCookie } from '@/lib/auth';
-import { chargeSavedPaymentMethod } from '@/lib/payment-processor';
+import { chargeSavedPaymentMethod, applyCancellationPayment } from '@/lib/payment-processor';
 import { getSocketServer } from '@/lib/socket-server';
 
 const Schema = z.object({ id: z.number().int(), action: z.enum(['CONFIRM','DISPATCH','START','COMPLETE','CANCEL','MARK_PAID','PROCESS','CONFIRM_BOOKING','REFUNDING','REFUNDED','DELIVERED','UNASSIGN']) });
@@ -324,6 +324,8 @@ export async function POST(req: NextRequest){
       }
       if (action==='CANCEL') {
         data.status='CANCELED';
+        data.canceledBy='admin';
+        data.cancellationReason='admin_canceled';
         explanation = 'Ride has been canceled';
       }
       if (action==='PROCESS') {
@@ -350,6 +352,52 @@ export async function POST(req: NextRequest){
       // state, otherwise they stay stuck "busy" and cannot receive new rides.
       if (['COMPLETE','CANCEL','REFUNDING','REFUNDED'].includes(action)) {
         await clearAssignedDriver(id, ride.driverId);
+      }
+
+      // For cancellations, refund any card/invoice payment and clear in-memory dispatch/offer state.
+      if (action === 'CANCEL') {
+        if (ride.paymentMethod === 'card' || ride.paymentMethod === 'invoice') {
+          try {
+            const paymentResult = await applyCancellationPayment({ ...ride }, 0);
+            if (paymentResult.success && (paymentResult.refunded || paymentResult.chargedFeeDkk > 0)) {
+              await prisma.ride.update({
+                where: { id },
+                data: {
+                  paymentStatus: paymentResult.refunded ? 'REFUNDED' : 'PAID',
+                  explanation: paymentResult.refunded
+                    ? 'Refunded by admin'
+                    : 'Cancellation fee applied by admin'
+                }
+              });
+            }
+          } catch (e) {
+            console.warn('[admin] failed to refund on cancel', e);
+          }
+        }
+
+        const activeOffers = (global as any).activeOffers;
+        if (activeOffers instanceof Map) activeOffers.delete(id);
+        const scheduledOffers = (global as any).scheduledOffers;
+        if (scheduledOffers instanceof Map) {
+          const offerState = scheduledOffers.get(id);
+          if (offerState) {
+            if (offerState.timerId) clearTimeout(offerState.timerId);
+            scheduledOffers.delete(id);
+          }
+        }
+        const rejectedRides = (global as any).rejectedRides;
+        if (rejectedRides instanceof Map) rejectedRides.delete(id);
+
+        // Notify the customer's waiting page in real time.
+        const io = getSocketServer();
+        if (io) {
+          io.to(`booking_${id}`).emit('bookingUpdate', {
+            bookingId: id,
+            status: 'CANCELED',
+            explanation: 'Ride canceled by dispatcher',
+            timestamp: new Date().toISOString()
+          });
+        }
       }
     }
 

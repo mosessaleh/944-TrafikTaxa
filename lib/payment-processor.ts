@@ -284,156 +284,107 @@ export async function chargeSavedPaymentMethod(trip: any): Promise<PaymentResult
 }
 
 /**
- * Charge cancellation fee with proper authorization cancel/refund handling
+ * Charge a fixed cancellation fee with proper authorization cancel/refund handling.
+ * `feeDkk` is the cancellation fee amount in DKK (0 = full refund, no fee).
  */
-export async function chargeCancellationFee(trip: any): Promise<PaymentResult> {
-  // Recalculate price to prevent tampering
-  const recalculatedOriginalPrice = await computePrice(
-    trip.distanceKm || 0,
-    trip.durationMin || 0,
-    new Date(),
-    trip.vehicleTypeId,
-  );
-  const originalAmountDkk = recalculatedOriginalPrice;
-
-  const now = new Date();
-  const pickupTime = new Date(trip.pickupTime);
-  const hoursUntilPickup = (pickupTime.getTime() - now.getTime()) / (1000 * 60 * 60);
-
-  let cancellationRate = 0;
-  if (hoursUntilPickup <= 1) cancellationRate = 0.50;
-  else if (hoursUntilPickup <= 4) cancellationRate = 0.25;
-
-  const cancellationAmountDkk = Math.round(originalAmountDkk * cancellationRate);
-
+export async function chargeCancellationFee(trip: any, feeDkk: number = 0): Promise<PaymentResult> {
   const stripeClient = stripe();
   const paymentRef = trip.paymentRef;
-  const safeCancellationAmountDkk = Math.max(0, Math.round(cancellationAmountDkk));
-  const safeOriginalAmountDkk = Math.max(0, Math.round(originalAmountDkk));
-  const deltaDkk = safeOriginalAmountDkk - safeCancellationAmountDkk;
-  let authorizationCanceled = false;
-
   const paymentMethod = trip.savedPaymentMethod;
+
+  const fee = Math.max(0, Math.round(feeDkk));
+  const paidAmountDkk = Math.max(0, Math.round(trip.price || 0));
+  const refundAmountDkk = Math.max(0, paidAmountDkk - fee);
 
   console.log(`💳 chargeCancellationFee called for trip ${trip.id}`, {
     paymentStatus: trip.paymentStatus,
-    paymentRef: trip.paymentRef,
-    cancellationAmountDkk: safeCancellationAmountDkk,
-    originalAmountDkk: safeOriginalAmountDkk,
-    deltaDkk
+    paymentRef,
+    fee,
+    paidAmountDkk,
+    refundAmountDkk
   });
 
-  // If payment is authorized but not captured, cancel the authorization first
+  // 1) Authorization was held but never captured -> cancel it, then charge the fee if any.
   if (paymentRef && (trip.paymentStatus === 'AUTHORIZED' || trip.paymentStatus === 'PENDING_PAYMENT')) {
     try {
       await stripeClient.paymentIntents.cancel(paymentRef);
       console.log(`✅ Authorization canceled for trip ${trip.id}: ${paymentRef}`);
-      authorizationCanceled = true;
 
-      if (safeCancellationAmountDkk <= 0) {
-        return {
-          success: true,
-          transactionId: paymentRef,
-          canceledAuthorization: true
-        };
+      if (fee > 0) {
+        return await chargeCancellationAmount(trip, paymentMethod, fee);
       }
+      return { success: true, transactionId: paymentRef, canceledAuthorization: true };
     } catch (error: any) {
       const message = error?.message || 'Unknown error';
       console.error(`❌ Failed to cancel authorization for trip ${trip.id}:`, message);
-      return {
-        success: false,
-        error: `Failed to cancel authorization: ${message}`
-      };
+      return { success: false, error: `Failed to cancel authorization: ${message}` };
     }
   }
 
-  // If payment was already captured, refund the difference (or charge extra if needed)
+  // 2) Payment already captured -> refund the difference (customer keeps the fee).
   if (paymentRef && trip.paymentStatus === 'PAID') {
-    if (deltaDkk > 0) {
+    if (refundAmountDkk > 0) {
       try {
         const refund = await stripeClient.refunds.create({
           payment_intent: paymentRef,
-          amount: Math.round(deltaDkk * 100)
+          amount: Math.round(refundAmountDkk * 100)
         });
 
-        console.log(`✅ Refunded ${deltaDkk} DKK for trip ${trip.id}: ${refund.id}`);
+        console.log(`✅ Refunded ${refundAmountDkk} DKK for trip ${trip.id}: ${refund.id}`);
         return {
           success: true,
           transactionId: paymentRef,
           refundId: refund.id,
-          refundedAmountDkk: deltaDkk
+          refundedAmountDkk: refundAmountDkk
         };
       } catch (error: any) {
         const message = error?.message || 'Unknown error';
         console.error(`❌ Refund failed for trip ${trip.id}:`, message);
-        return {
-          success: false,
-          error: `Refund failed: ${message}`
-        };
+        return { success: false, error: `Refund failed: ${message}` };
       }
     }
-
-    if (deltaDkk === 0) {
-      return {
-        success: true,
-        transactionId: paymentRef
-      };
-    }
+    return { success: true, transactionId: paymentRef };
   }
 
-  // If no charge is needed, return success
-  if (safeCancellationAmountDkk <= 0) {
-    return {
-      success: true,
-      transactionId: paymentRef
-    };
+  // 3) No captured/authorized payment -> charge the fee directly if any.
+  if (fee > 0) {
+    return await chargeCancellationAmount(trip, paymentMethod, fee);
   }
 
-  // Determine charge amount
-  const chargeAmountDkk = trip.paymentStatus === 'PAID'
-    ? Math.max(0, Math.abs(deltaDkk))
-    : safeCancellationAmountDkk;
+  return { success: true, transactionId: paymentRef };
+}
 
-  if (chargeAmountDkk <= 0) {
-    return {
-      success: true,
-      transactionId: paymentRef,
-      canceledAuthorization: authorizationCanceled || undefined
-    };
+/**
+ * Charge the cancellation fee amount to the customer's saved payment method.
+ */
+async function chargeCancellationAmount(trip: any, paymentMethod: any, amountDkk: number): Promise<PaymentResult> {
+  if (amountDkk <= 0) {
+    return { success: true, transactionId: trip.paymentRef };
   }
 
   if (!paymentMethod) {
-    return {
-      success: false,
-      error: 'No saved payment method found'
-    };
+    return { success: false, error: 'No saved payment method found' };
   }
 
   if (paymentMethod.provider !== 'stripe') {
-    return {
-      success: false,
-      error: `Unsupported payment provider: ${paymentMethod.provider}`
-    };
+    return { success: false, error: `Unsupported payment provider: ${paymentMethod.provider}` };
   }
 
+  const stripeClient = stripe();
   const paymentMethodToken = decryptPaymentToken(paymentMethod.token);
 
-  // Get the user's Stripe customer ID from database
   const user = await prisma.user.findUnique({
     where: { id: trip.userId },
     select: { stripeCustomerId: true }
   });
 
   if (!user?.stripeCustomerId) {
-    return {
-      success: false,
-      error: 'User does not have a Stripe customer account'
-    };
+    return { success: false, error: 'User does not have a Stripe customer account' };
   }
 
   try {
     const paymentIntent = await stripeClient.paymentIntents.create({
-      amount: Math.round(chargeAmountDkk * 100),
+      amount: Math.round(amountDkk * 100),
       currency: 'dkk',
       payment_method: paymentMethodToken,
       customer: user.stripeCustomerId,
@@ -447,9 +398,7 @@ export async function chargeCancellationFee(trip: any): Promise<PaymentResult> {
     if (paymentIntent.status === 'succeeded') {
       return {
         success: true,
-        transactionId: paymentIntent.id,
-        additionalChargeAmountDkk: trip.paymentStatus === 'PAID' && deltaDkk < 0 ? chargeAmountDkk : undefined,
-        canceledAuthorization: authorizationCanceled || undefined
+        transactionId: paymentIntent.id
       };
     }
 
@@ -479,6 +428,75 @@ export async function chargeCancellationFee(trip: any): Promise<PaymentResult> {
       error: `Stripe error: ${error.message}`
     };
   }
+}
+
+export type CancellationPaymentResult = {
+  success: boolean;
+  refunded: boolean;
+  chargedFeeDkk: number;
+  error?: string;
+};
+
+/**
+ * Apply cancellation money movement based on the ride's payment method.
+ * - 'card': refund (price - fee) via Stripe, or charge the fee after cancelling an authorization.
+ * - 'invoice': cancel/refund the active invoice(s); a fee becomes a new unpaid invoice.
+ * - 'meter' / 'cash' / other: no automatic refund or charge.
+ */
+export async function applyCancellationPayment(
+  ride: any,
+  feeDkk: number = 0
+): Promise<CancellationPaymentResult> {
+  const method = ride.paymentMethod;
+  const fee = Math.max(0, Math.round(feeDkk));
+
+  if (method === 'card') {
+    if (!ride.paymentRef) {
+      return { success: true, refunded: false, chargedFeeDkk: 0 };
+    }
+    const result = await chargeCancellationFee({ ...ride }, fee);
+    if (!result.success) {
+      return { success: false, refunded: false, chargedFeeDkk: 0, error: result.error };
+    }
+    const refunded = Boolean(result.refundId || result.canceledAuthorization);
+    return { success: true, refunded, chargedFeeDkk: fee };
+  }
+
+  if (method === 'invoice') {
+    const activeInvoices = await prisma.invoice.findMany({
+      where: { rideId: ride.id, status: 1 }
+    });
+
+    for (const inv of activeInvoices) {
+      await prisma.invoice.update({
+        where: { id: inv.id },
+        data: {
+          status: 0,
+          paymentStatus: inv.paymentStatus === 'PAID' ? 'REFUNDED' : 'CANCELED',
+          paymentNotes: fee > 0 ? `Cancellation fee ${fee} DKK applied` : 'Cancelled - no charge'
+        }
+      });
+    }
+
+    if (fee > 0) {
+      await prisma.invoice.create({
+        data: {
+          invoiceNumber: `CANCEL-${ride.id}-${Date.now()}`,
+          userId: ride.userId,
+          rideId: ride.id,
+          dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+          paymentStatus: 'UNPAID',
+          status: 1,
+          paymentMethod: 'invoice',
+          paymentAmount: fee
+        }
+      });
+    }
+
+    return { success: true, refunded: activeInvoices.length > 0, chargedFeeDkk: fee };
+  }
+
+  return { success: true, refunded: false, chargedFeeDkk: 0 };
 }
 
 /**

@@ -3,13 +3,17 @@ import { prisma } from '@/lib/db';
 import { requireDriverByJWT } from '@/lib/auth';
 import { validateDriverApiOrigin } from '@/lib/security-headers';
 import { getSocketServer } from '@/lib/socket-server';
-import { chargeCancellationFee } from '@/lib/payment-processor';
+import { applyCancellationPayment } from '@/lib/payment-processor';
 import { calculateDistance } from '@/lib/distance';
 
-const PICKUP_COUNTDOWN_DURATION_SEC = 300;
+const CAR_PROBLEM_PENALTY_MINUTES = 60;
+const FORCED_TO_GO_RATING_PENALTY = 0.2;
+const AVG_SPEED_KMH = 30;
+const DRIVER_LATE_CANCEL_FEE_DKK = 50;
+
+type CancelType = 'early' | 'late';
 
 export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
-  // Validate request origin for driver API
   const originCheck = validateDriverApiOrigin(req);
   if (!originCheck.ok) {
     return NextResponse.json({ ok: false, error: 'Invalid request origin' }, { status: 403 });
@@ -30,13 +34,12 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
     }
 
     const body = await req.json();
-    const { reason, canceledBy } = body;
+    const { reason, canceledBy, cancelType } = body as { reason?: string; canceledBy?: string; cancelType?: CancelType };
 
     if (!reason || !canceledBy) {
       return NextResponse.json({ ok: false, error: 'Reason and canceledBy are required' }, { status: 400 });
     }
 
-    // Get the ride
     const ride = await prisma.ride.findUnique({
       where: { id: rideId },
       include: {
@@ -50,7 +53,6 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       return NextResponse.json({ ok: false, error: 'Ride not found' }, { status: 404 });
     }
 
-    // Check if driver has access
     if (ride.driverId !== driver.id) {
       return NextResponse.json({ ok: false, error: 'Access denied' }, { status: 403 });
     }
@@ -68,9 +70,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
         });
         await tx.comDriver.update({
           where: { id: driver.id },
-          data: {
-            currentRideId: null
-          }
+          data: { currentRideId: null }
         });
       });
 
@@ -85,10 +85,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
 
       return NextResponse.json({
         ok: true,
-        data: {
-          message: 'Scheduled ride released successfully',
-          cost: 0
-        }
+        data: { message: 'Scheduled ride released successfully', cost: 0 }
       });
     }
 
@@ -97,223 +94,286 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       return NextResponse.json({ ok: false, error: 'Ride cannot be canceled' }, { status: 400 });
     }
 
-    // Calculate distance and time from acceptedAt to now
-    const acceptedAt = ride.acceptedAt;
-    if (!acceptedAt) {
-      return NextResponse.json({ ok: false, error: 'Ride acceptance time not found' }, { status: 400 });
+    // Early cancellation: before the 5-minute pickup countdown ends (no fee, re-dispatch)
+    if (cancelType === 'early') {
+      return await handleEarlyCancel(ride, driver, reason);
     }
 
-    const now = new Date();
-    const timeDiffMs = now.getTime() - acceptedAt.getTime();
-    const timeDiffMin = Math.floor(timeDiffMs / (1000 * 60));
-
-    // Enforce 5-minute pickup countdown based on proximity trigger
-    const proximityMap = (global as any).pickupProximitySent as Map<string, any> | undefined;
-    const proximityKey = `${rideId}_${driver.id}`;
-    const proximityData = proximityMap?.get?.(proximityKey);
-    if (!proximityData || !proximityData.countdownStart) {
-      return NextResponse.json({ ok: false, error: 'Pickup countdown has not started yet' }, { status: 400 });
-    }
-
-    // لا نسمح بحساب أو اعتبار العد التنازلي قبل وقت الرحلة المجدول
-    if (ride.scheduled && ride.pickupTime) {
-      const scheduledTs = new Date(ride.pickupTime).getTime();
-      if (proximityData.countdownStart < scheduledTs) {
-        const adjustedElapsed = Math.floor((Date.now() - scheduledTs) / 1000);
-        const countdownDuration = proximityData.countdownDuration || PICKUP_COUNTDOWN_DURATION_SEC;
-        if (adjustedElapsed < countdownDuration) {
-          return NextResponse.json({
-            ok: false,
-            error: 'Pickup countdown has not expired yet',
-            data: {
-              remainingSec: Math.max(0, countdownDuration - adjustedElapsed)
-            }
-          }, { status: 400 });
-        }
-      }
-    }
-
-    const countdownDuration = proximityData.countdownDuration || PICKUP_COUNTDOWN_DURATION_SEC;
-    const elapsedFromCountdown = proximityData.expiredAt
-      ? countdownDuration
-      : Math.floor((Date.now() - proximityData.countdownStart) / 1000);
-
-    if (elapsedFromCountdown < countdownDuration) {
-      return NextResponse.json({
-        ok: false,
-        error: 'Pickup countdown has not expired yet',
-        data: {
-          remainingSec: Math.max(0, countdownDuration - elapsedFromCountdown)
-        }
-      }, { status: 400 });
-    }
-
-    // Estimate distance traveled using location at proximity start vs latest known driver location
-    let distanceKm = 0;
-    const startLocation = proximityData.startLocation;
-    if (startLocation && typeof startLocation.lat === 'number' && typeof startLocation.lng === 'number') {
-      let currentLocation: { lat: number; lng: number } | null = null;
-      if (Array.isArray(driver.lastLocation) && driver.lastLocation.length >= 2) {
-        const lastLat = Number(driver.lastLocation[0]);
-        const lastLng = Number(driver.lastLocation[1]);
-        if (!Number.isNaN(lastLat) && !Number.isNaN(lastLng)) {
-          currentLocation = { lat: lastLat, lng: lastLng };
-        }
-      }
-      if (currentLocation) {
-        distanceKm = calculateDistance(startLocation.lat, startLocation.lng, currentLocation.lat, currentLocation.lng);
-      }
-    }
-
-    // Calculate cost based on settings
-    const settings = await prisma.settings.findFirst();
-    if (!settings) {
-      return NextResponse.json({ ok: false, error: 'Settings not found' }, { status: 500 });
-    }
-
-    // Determine if day or night
-    const pickupTime = new Date(ride.pickupTime);
-    const hour = pickupTime.getHours();
-    const workStartHour = parseInt(settings.workStart.split(':')[0]);
-    const workEndHour = parseInt(settings.workEnd.split(':')[0]);
-    const isDay = hour >= workStartHour && hour < workEndHour;
-
-    const basePrice = isDay ? settings.dayBase : settings.nightBase;
-    const perKmPrice = isDay ? settings.dayPerKm : settings.nightPerKm;
-    const perMinPrice = isDay ? settings.dayPerMin : settings.nightPerMin;
-
-    const cost = basePrice + (distanceKm * perKmPrice) + (timeDiffMin * perMinPrice);
-
-    // Process payment deduction
-    // This would integrate with payment processor to deduct from driver's account
-    // For now, we'll just record it
-
-    const roundedCost = Math.max(0, Math.round(cost));
-    const originalPriceDkk = Math.max(0, Math.round(ride.price || 0));
-    const shouldProcessPayment = Boolean(
-      ride.paymentRef || (ride.savedPaymentMethodId && roundedCost > 0)
-    );
-    const paymentResult = shouldProcessPayment
-      ? await chargeCancellationFee(
-          {
-            ...ride,
-            savedPaymentMethod: ride.savedPaymentMethod
-          }
-        )
-      : null;
-
-    const paymentStatus = paymentResult?.success
-      ? 'PAID'
-      : roundedCost > 0
-        ? 'UNPAID'
-        : 'PAID';
-
-    const explanation = paymentResult?.success
-      ? paymentResult.refundId
-        ? `Cancellation fee adjusted - Refund ${paymentResult.refundedAmountDkk} DKK, Refund: ${paymentResult.refundId}`
-        : paymentResult.canceledAuthorization && roundedCost <= 0
-          ? 'Authorization canceled - No cancellation fee'
-          : `Cancellation fee paid - Transaction: ${paymentResult.transactionId}`
-      : ride.explanation;
-
-    await prisma.$transaction(async (tx) => {
-      // Update ride
-      await tx.ride.update({
-        where: { id: rideId },
-        data: {
-          status: 'CANCELED',
-          cancellationReason: reason,
-          canceledBy: canceledBy,
-          distanceKm: distanceKm,
-          durationMin: timeDiffMin,
-          price: roundedCost,
-          paymentStatus: paymentStatus,
-          paymentRef: paymentResult?.transactionId || ride.paymentRef,
-          explanation: explanation
-        } as any
-      });
-
-      // Update driver status to online and available
-      await tx.comDriver.update({
-        where: { id: driver.id },
-        data: {
-          isOnline: true,
-          isBusy: false,
-          currentRideId: null
-        }
-      });
-
-      // Create invoice for the cancellation fee
-      const invoiceNumber = `CANCEL-${rideId}-${Date.now()}`;
-      await tx.invoice.create({
-        data: {
-          invoiceNumber: invoiceNumber,
-          userId: ride.userId,
-          rideId: rideId,
-          dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-          paymentStatus: paymentStatus,
-          status: 1,
-          paymentMethod: ride.paymentMethod,
-          paymentRef: paymentResult?.transactionId || `cancel-${rideId}`,
-          paymentDate: paymentResult?.success ? new Date() : null,
-          paymentAmount: roundedCost,
-          confirmedBy: null,
-          confirmedAt: paymentResult?.success ? new Date() : null,
-          receiptNumber: invoiceNumber
-        }
-      });
-    });
-
-    // Clean up pickup proximity state
-    if (proximityMap?.delete) {
-      proximityMap.delete(proximityKey);
-    }
-
-    // Get socket server
-    const io = getSocketServer();
-    if (io) {
-      // Send status update to driver via socket
-      io.to(`driver_${driver.id}`).emit('driverStatusUpdate', {
-        currentRideId: null,
-        isBusy: false,
-        isOnline: true
-      });
-
-      // Send cancellation notification to passenger via socket
-      io.to(`user_${ride.userId}`).emit('rideCancelled', {
-        rideId: rideId,
-        reason: reason,
-        canceledBy: canceledBy,
-        cost: Math.round(cost),
-        message: 'The driver has cancelled the ride'
-      });
-      
-      // Also notify admins if needed
-      io.to('admins').emit('rideCancelledByDriver', {
-        rideId: rideId,
-        driverId: driver.id,
-        driverName: `${driver.drFname || ''} ${driver.drLname || ''}`.trim() || driver.drUsername,
-        passengerId: ride.userId,
-        reason: reason,
-        cost: Math.round(cost)
-      });
-    }
-
-    return NextResponse.json({
-      ok: true,
-      data: {
-        message: 'Ride canceled successfully',
-        cost: roundedCost,
-        distanceKm: distanceKm,
-        timeMin: timeDiffMin,
-        paymentStatus: paymentStatus,
-        paymentRef: paymentResult?.transactionId || ride.paymentRef
-      }
-    });
-
+    // Late cancellation: after the 5-minute countdown ends (no fee applies)
+    return await handleLateCancel(ride, driver, reason, canceledBy);
   } catch (e: any) {
     console.error('Cancel ride error:', e);
     const errorResponse = { ok: false, error: e?.message || 'Invalid request' };
     return NextResponse.json(errorResponse, { status: 400 });
+  }
+}
+
+/**
+ * Early cancellation: no fee. Applies a reason-specific consequence to the driver,
+ * then releases the ride back for re-dispatch to a new driver.
+ */
+async function handleEarlyCancel(
+  ride: any,
+  driver: any,
+  reason: string
+) {
+  const rideId = ride.id;
+  const now = new Date();
+
+  // Compute how many minutes the driver is away from the ride (ETA), for dispute reporting
+  let driverDistanceMin = 0;
+  const startLatLon = ride.startLatLon as { lat?: number; lng?: number; lon?: number } | null;
+  const pickupLat = startLatLon && typeof startLatLon.lat === 'number' ? startLatLon.lat : null;
+  const pickupLng = startLatLon
+    ? typeof startLatLon.lng === 'number'
+      ? startLatLon.lng
+      : typeof (startLatLon as any).lon === 'number'
+        ? (startLatLon as any).lon
+        : null
+    : null;
+
+  if (pickupLat !== null && pickupLng !== null && Array.isArray(driver.lastLocation) && driver.lastLocation.length >= 2) {
+    const lastLat = Number(driver.lastLocation[0]);
+    const lastLng = Number(driver.lastLocation[1]);
+    if (!Number.isNaN(lastLat) && !Number.isNaN(lastLng)) {
+      const distanceKm = calculateDistance(lastLat, lastLng, pickupLat, pickupLng);
+      driverDistanceMin = Math.round((distanceKm / AVG_SPEED_KMH) * 60);
+    }
+  }
+
+  await prisma.$transaction(async (tx) => {
+    // Reason-specific driver consequences
+    if (reason === 'car_problem') {
+      const penaltyUntil = new Date(now.getTime() + CAR_PROBLEM_PENALTY_MINUTES * 60000);
+      await tx.comDriver.update({
+        where: { id: driver.id },
+        data: {
+          currentRideId: null,
+          isBusy: false,
+          bannedUntil: penaltyUntil
+        }
+      });
+    } else if (reason === 'price_not_suitable') {
+      await tx.cancellationDispute.create({
+        data: {
+          rideId,
+          driverId: driver.id,
+          driverName: `${driver.drFname || ''} ${driver.drLname || ''}`.trim() || driver.drUsername,
+          ridePrice: ride.price || 0,
+          driverDistanceMin,
+          rideDurationMin: ride.durationMin ?? null,
+          reason: 'price_not_suitable',
+          status: 'OPEN'
+        }
+      });
+      await tx.comDriver.update({
+        where: { id: driver.id },
+        data: { currentRideId: null, isBusy: false }
+      });
+    } else if (reason === 'forced_to_go') {
+      // Decrement rating by 0.2, flooring at 0
+      const current = await tx.comDriver.findUnique({
+        where: { id: driver.id },
+        select: { rating: true }
+      });
+      const currentRating = Number(current?.rating || 0);
+      const newRating = Math.max(0, Math.round((currentRating - FORCED_TO_GO_RATING_PENALTY) * 100) / 100);
+      await tx.comDriver.update({
+        where: { id: driver.id },
+        data: {
+          currentRideId: null,
+          isBusy: false,
+          rating: newRating
+        }
+      });
+    } else {
+      await tx.comDriver.update({
+        where: { id: driver.id },
+        data: { currentRideId: null, isBusy: false }
+      });
+    }
+
+    // Release the ride for re-dispatch
+    await tx.ride.update({
+      where: { id: rideId },
+      data: {
+        driverId: null,
+        car: null,
+        driverQueue: [],
+        status: 'CONFIRMED',
+        cancellationReason: reason,
+        canceledBy: 'driver',
+        explanation: 'Driver released the ride before pickup'
+      }
+    });
+  });
+
+  // Clean up in-memory dispatch state
+  cleanupDispatchState(rideId);
+
+  const io = getSocketServer();
+  if (io) {
+    io.to(`driver_${driver.id}`).emit('driverStatusUpdate', {
+      currentRideId: null,
+      isBusy: false,
+      isOnline: true
+    });
+    // The ride is not cancelled — it is being re-dispatched, so we do not emit
+    // `rideCancelled` to the passenger; the dispatcher will notify them of the new driver.
+    io.to('admins').emit('rideCancelledByDriver', {
+      rideId,
+      driverId: driver.id,
+      driverName: `${driver.drFname || ''} ${driver.drLname || ''}`.trim() || driver.drUsername,
+      passengerId: ride.userId,
+      reason,
+      cost: 0
+    });
+  }
+
+  // Trigger re-dispatch to a new driver
+  triggerRedispatch();
+
+  return NextResponse.json({
+    ok: true,
+    data: {
+      message: 'Ride released and a new driver is being assigned',
+      cost: 0,
+      reason
+    }
+  });
+}
+
+/**
+ * Late cancellation: after the 5-minute countdown ends.
+ * A 50 DKK cancellation fee applies (the driver already spent time waiting).
+ */
+async function handleLateCancel(
+  ride: any,
+  driver: any,
+  reason: string,
+  canceledBy: string
+) {
+  const rideId = ride.id;
+
+  // The driver has already spent time waiting: apply a 50 DKK cancellation fee.
+  // Only card and invoice payments are affected; meter/cash are left untouched.
+  let paymentStatus = ride.paymentStatus;
+  let paymentRef = ride.paymentRef;
+  let explanation = 'Ride cancelled by driver after the pickup countdown';
+
+  if (ride.paymentMethod === 'card' || ride.paymentMethod === 'invoice') {
+    try {
+      const paymentResult = await applyCancellationPayment(
+        { ...ride, savedPaymentMethod: ride.savedPaymentMethod },
+        DRIVER_LATE_CANCEL_FEE_DKK
+      );
+      if (paymentResult.success) {
+        if (paymentResult.refunded) {
+          paymentStatus = 'REFUNDED';
+        } else if (paymentResult.chargedFeeDkk > 0) {
+          paymentStatus = 'PAID';
+        }
+        explanation = paymentResult.chargedFeeDkk > 0
+          ? `Cancellation fee ${paymentResult.chargedFeeDkk} DKK applied`
+          : 'Refunded - no cancellation fee';
+      } else {
+        explanation = `Cancellation payment handling failed: ${paymentResult.error || 'unknown error'}`;
+      }
+    } catch (e) {
+      console.error('[driver cancel] payment handling failed', e);
+    }
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.ride.update({
+      where: { id: rideId },
+      data: {
+        status: 'CANCELED',
+        cancellationReason: reason,
+        canceledBy,
+        paymentStatus,
+        paymentRef,
+        explanation
+      }
+    });
+
+    await tx.comDriver.update({
+      where: { id: driver.id },
+      data: {
+        isOnline: true,
+        isBusy: false,
+        currentRideId: null
+      }
+    });
+  });
+
+  cleanupDispatchState(rideId);
+
+  const appliedFee =
+    ride.paymentMethod === 'card' || ride.paymentMethod === 'invoice'
+      ? DRIVER_LATE_CANCEL_FEE_DKK
+      : 0;
+
+  const io = getSocketServer();
+  if (io) {
+    io.to(`driver_${driver.id}`).emit('driverStatusUpdate', {
+      currentRideId: null,
+      isBusy: false,
+      isOnline: true
+    });
+
+    io.to(`user_${ride.userId}`).emit('rideCancelled', {
+      rideId,
+      reason,
+      canceledBy,
+      cost: appliedFee,
+      message: 'The driver has cancelled the ride'
+    });
+
+    io.to('admins').emit('rideCancelledByDriver', {
+      rideId,
+      driverId: driver.id,
+      driverName: `${driver.drFname || ''} ${driver.drLname || ''}`.trim() || driver.drUsername,
+      passengerId: ride.userId,
+      reason,
+      cost: appliedFee
+    });
+  }
+
+  return NextResponse.json({
+    ok: true,
+    data: {
+      message: 'Ride canceled successfully',
+      cost: appliedFee,
+      reason
+    }
+  });
+}
+
+/** Remove in-memory dispatch state so the ride can be freshly re-dispatched. */
+function cleanupDispatchState(rideId: number) {
+  const proximityMap = (global as any).pickupProximitySent as Map<string, any> | undefined;
+  if (proximityMap?.size) {
+    for (const key of Array.from(proximityMap.keys())) {
+      if (String(key).startsWith(`${rideId}_`)) proximityMap.delete(key);
+    }
+  }
+  if ((global as any).activeOffers instanceof Map) (global as any).activeOffers.delete(rideId);
+  if ((global as any).scheduledOffers instanceof Map) {
+    const offerState = (global as any).scheduledOffers.get(rideId);
+    if (offerState) {
+      if (offerState.timerId) clearTimeout(offerState.timerId);
+      (global as any).scheduledOffers.delete(rideId);
+    }
+  }
+  if ((global as any).rejectedRides instanceof Map) (global as any).rejectedRides.delete(rideId);
+}
+
+/** Ask the dispatcher loop to pick a new driver for the released ride. */
+function triggerRedispatch() {
+  if (typeof (global as any).checkForNewRides === 'function') {
+    (global as any).checkForNewRides().catch((e: any) => {
+      console.error('[API] Failed to re-dispatch ride after driver cancellation:', e);
+    });
   }
 }

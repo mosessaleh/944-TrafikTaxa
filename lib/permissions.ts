@@ -29,6 +29,8 @@ export type Permission =
   | 'invoices.manage'
   | 'complaints.read'
   | 'complaints.manage'
+  | 'cancellations.read'
+  | 'cancellations.manage'
   | 'risk.read'
   | 'risk.manage'
   | 'settings.read'
@@ -49,7 +51,9 @@ const ROLE_PERMISSIONS: Record<StaffRole, Permission[]> = {
     'bookings.manage',
     'dispatch.manage',
     'drivers.read',
-    'drivers.manage'
+    'drivers.manage',
+    'cancellations.read',
+    'cancellations.manage'
   ],
   FINANCE: [
     'admin.access',
@@ -67,6 +71,8 @@ const ROLE_PERMISSIONS: Record<StaffRole, Permission[]> = {
     'bookings.read',
     'complaints.read',
     'complaints.manage',
+    'cancellations.read',
+    'cancellations.manage',
     'risk.read'
   ],
   PARTNER_MANAGER: [

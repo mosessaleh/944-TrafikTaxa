@@ -481,6 +481,17 @@ export async function POST(request: NextRequest) {
     // Check payment method requirements - validation moved to client side
     const paymentMethod = rawData.paymentMethod; // No default, allow null
 
+    // Scheduled rides require upfront card payment (cash/meter is not allowed).
+    if (validatedData.scheduled && paymentMethod !== 'card') {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: 'Scheduled bookings require card payment'
+        },
+        { status: 400 }
+      );
+    }
+
     // Calculate distance and duration
     console.log('[DEBUG] Calculating distance for booking:', {
       pickup: {

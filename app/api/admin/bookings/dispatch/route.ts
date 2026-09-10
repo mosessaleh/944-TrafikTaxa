@@ -397,12 +397,13 @@ async function notifyRiderWhatsApp(rideId: number, driverId: number) {
 
     const driver = await prisma.comDriver.findUnique({
       where: { id: driverId },
-      select: { drFname: true, drLname: true, car: true },
+      select: { drFname: true, drLname: true, car: true, drPhone: true },
     });
     const driverName = driver ? `${driver.drFname} ${driver.drLname}`.trim() : 'Driver';
     const carInfo = driver?.car || 'N/A';
+    const driverPhone = driver?.drPhone ? `\n📞 ${driver.drPhone}` : '';
 
-    const msg = `🚕 *Driver assigned!*\n\nDriver: ${driverName}\nCar: ${carInfo}\n📋 Ride #${ride.id}\n📍 ${ride.pickupAddress} → ${ride.dropoffAddress}\n\nThe driver is on the way.\n\n💬 *Chat with your driver / الدردشة مع السائق / Chat med chauffør:*\nYou can now send messages here — they will be forwarded to your driver. Simply reply to this chat.\nيمكنك الآن إرسال رسائل هنا وسيتم توجيهها إلى السائق. ما عليك سوى الرد على هذه المحادثة.\nDu kan nu sende beskeder her — de vil blive videresendt til din chauffør. Svar blot på denne chat.`;
+    const msg = `🚕 *Driver assigned!*\n\nDriver: ${driverName}\nCar: ${carInfo}${driverPhone}\n📋 Ride #${ride.id}\n📍 ${ride.pickupAddress} → ${ride.dropoffAddress}\n\nThe driver is on the way.`;
 
     sendWAText(user.phone, msg).catch(() => {});
   } catch (e) {

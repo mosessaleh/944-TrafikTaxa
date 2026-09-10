@@ -1,5 +1,5 @@
 export interface RealtimeMessage {
-  type: 'booking_update' | 'notification' | 'chat_message' | 'pong';
+  type: 'booking_update' | 'notification' | 'pong';
   payload: any;
 }
 
@@ -27,12 +27,3 @@ export interface NotificationPayload {
   type?: string;
 }
 
-export interface ChatMessagePayload {
-  bookingId: number;
-  message: string;
-  sender?: string;
-  id?: string | number;
-  messageId?: string | number;
-  fromUserId?: string | number;
-  timestamp?: string | number;
-}

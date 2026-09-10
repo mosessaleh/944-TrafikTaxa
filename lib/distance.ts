@@ -114,13 +114,19 @@ async function getDistanceAndDurationSingle(origins: any, destination: any) {
   return results[0];
 }
 
-// Estimate arrival time in minutes based on distance
-// Assuming average speed of 30 km/h in city traffic
+// Estimate arrival time in minutes based on distance.
+// Uses a distance-aware average speed: short city trips are slow, longer trips
+// include highways and are significantly faster. A flat 30 km/h grossly
+// overestimated long runs (e.g. a 43 km airport trip → 86 min instead of ~55).
 function estimateArrivalTime(distanceKm: any) {
-  const averageSpeedKmh = 30; // km/h
-  const timeHours = distanceKm / averageSpeedKmh;
-  const timeMinutes = timeHours * 60;
-  return Math.ceil(timeMinutes); // Round up to next minute
+  const d = Number(distanceKm);
+  if (!Number.isFinite(d) || d <= 0) return 1;
+  let averageSpeedKmh = 30; // dense city
+  if (d >= 5) averageSpeedKmh = 40; // mixed city
+  if (d >= 15) averageSpeedKmh = 50; // suburban / partial highway
+  if (d >= 40) averageSpeedKmh = 58; // mostly highway
+  const timeMinutes = (d / averageSpeedKmh) * 60;
+  return Math.max(1, Math.ceil(timeMinutes)); // Round up to next minute
 }
 
 // Format time for display
