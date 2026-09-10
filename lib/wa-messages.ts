@@ -149,68 +149,21 @@ export const MSG = {
 };
 
 export const RESET_MSG: Record<string, string> = {
-  ar: `🔄 تم إعادة الضبط!
+  ar: `🔄 تمت إعادة الضبط!
 
-📋 طريقة حجز التكسي:
-سأطرح عليك الأسئلة خطوة بخطوة. يمكنك أيضاً كتابة كل شيء في رسالة واحدة.
+للحجز اضغط زر «🚕 حجز تكسي» أو اكتب «بدي تكسي» لفتح نموذج الحجز.
 
-الخطوات:
-1️⃣ من أين ننطلق؟
-2️⃣ إلى أين نذهب؟
-3️⃣ محطة في الطريق؟ (اختياري - اكتب "لا" للتخطي)
-4️⃣ متى تريد الرحلة؟
-5️⃣ نوع السيارة:
-   • عادية — 4 ركاب، أمتعة محدودة
-   • كبيرة — 6 ركاب بدون أمتعة (أو 4 مع أمتعة)
-   • فان — 7 ركاب أو أمتعة كثيرة
-   • لكزس — فاخرة
-6️⃣ طريقة الدفع: كاش أو بطاقة
-
-مثال للرسالة الواحدة:
-"من المحطة المركزية إلى المطار، فان، الآن، كاش"
-
-أوامر سريعة:
-/reset • cancel • rebook 123 • edit 123
-
-جاهز؟ من أين ننطلق؟`,
+للأوامر الكاملة أرسل "help".`,
   dk: `🔄 Nulstillet!
 
-📋 Booking trin (eller skriv alt på én gang):
-1️⃣ Hvor skal du afhentes?
-2️⃣ Hvor skal du hen?
-3️⃣ Stop undervejs? (valgfrit)
-4️⃣ Hvornår?
-5️⃣ Bil:
-   • Standard — 4 passagerer, begrænset bagage
-   • Stor — 6 passagerer uden bagage (eller 4 med bagage)
-   • Van — 7 passagerer eller meget bagage
-   • Luksus — premium
-6️⃣ Betaling: Kontant/Kort
+Tryk på «🚕 Bestil taxa» eller skriv «taxi» for at åbne bookingformularen.
 
-Eksempel: "Fra Hovedbanegården til lufthavnen, varevogn, nu, kontant"
-
-Kommandoer: /reset • cancel • rebook 123 • edit 123
-
-Klar? Hvor skal du afhentes?`,
+Send "help" for alle kommandoer.`,
   en: `🔄 Reset!
 
-📋 Booking steps (or send everything in one message):
-1️⃣ Pickup location?
-2️⃣ Dropoff location?
-3️⃣ Any stop along the way? (optional - type "no")
-4️⃣ When do you need the ride?
-5️⃣ Vehicle:
-   • Standard — 4 passengers, limited luggage
-   • Large — 6 passengers without luggage (or 4 with luggage)
-   • Van — 7 passengers or lots of luggage
-   • Luxury — premium
-6️⃣ Payment: Cash or Card
+Tap «🚕 Book a Taxi» or type «taxi» to open the booking form.
 
-Example: "Central Station to Airport, van, now, cash"
-
-Commands: /reset • cancel • rebook 123 • edit 123
-
-Ready? Where should we pick you up?`,
+Send "help" for all commands.`,
 };
 
 export const COMMAND_MENU = {
@@ -226,6 +179,8 @@ export const COMMAND_MENU = {
   },
   rows: {
     ar: [
+      { id: 'cmd_book', title: '🚕 حجز تكسي', description: 'افتح نموذج الحجز' },
+      { id: 'cmd_online', title: '🌐 الحجز أونلاين', description: 'احجز من الموقع' },
       { id: 'cmd_reset', title: '🔄 البدء من جديد', description: 'ابدأ حجزاً جديداً' },
       { id: 'cmd_rebook', title: '🔁 إعادة حجز رحلة', description: 'أعد طلب رحلة سابقة' },
       { id: 'cmd_edit', title: '✏️ تعديل رحلة', description: 'عدّل عنوان رحلة نشطة' },
@@ -234,6 +189,8 @@ export const COMMAND_MENU = {
       { id: 'cmd_favorites', title: '⭐ المفضلة', description: 'عناوينك المحفوظة' },
     ],
     dk: [
+      { id: 'cmd_book', title: '🚕 Bestil taxa', description: 'Åbn bookingformularen' },
+      { id: 'cmd_online', title: '🌐 Book online', description: 'Book på hjemmesiden' },
       { id: 'cmd_reset', title: '🔄 Start forfra', description: 'Start en ny booking' },
       { id: 'cmd_rebook', title: '🔁 Genbestil tur', description: 'Bestil en tidligere tur igen' },
       { id: 'cmd_edit', title: '✏️ Rediger tur', description: 'Rediger adresse på aktiv tur' },
@@ -242,6 +199,8 @@ export const COMMAND_MENU = {
       { id: 'cmd_favorites', title: '⭐ Favoritter', description: 'Dine gemte adresser' },
     ],
     en: [
+      { id: 'cmd_book', title: '🚕 Book a Taxi', description: 'Open the booking form' },
+      { id: 'cmd_online', title: '🌐 Book Online', description: 'Book on the website' },
       { id: 'cmd_reset', title: '🔄 Start Over', description: 'Start a new booking' },
       { id: 'cmd_rebook', title: '🔁 Rebook a Ride', description: 'Reorder a previous ride' },
       { id: 'cmd_edit', title: '✏️ Edit Ride', description: 'Edit address of an active ride' },

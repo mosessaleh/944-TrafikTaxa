@@ -1,0 +1,61 @@
+{
+  "version": "6.1",
+  "routing_model": {
+    "REGISTRATION": []
+  },
+  "screens": [
+    {
+      "id": "REGISTRATION",
+      "title": "Registration",
+      "terminal": true,
+      "data": {},
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextInput",
+            "name": "first_name",
+            "label": "First name",
+            "input-type": "text",
+            "required": true
+          },
+          {
+            "type": "TextInput",
+            "name": "last_name",
+            "label": "Last name",
+            "input-type": "text",
+            "required": true
+          },
+          {
+            "type": "TextInput",
+            "name": "email",
+            "label": "Email",
+            "input-type": "email",
+            "required": true
+          },
+          {
+            "type": "TextInput",
+            "name": "address",
+            "label": "Address",
+            "input-type": "text",
+            "required": true,
+            "helper-text": "Street, number, postal code and city"
+          },
+          {
+            "type": "Footer",
+            "label": "Submit",
+            "on-click-action": {
+              "name": "complete",
+              "payload": {
+                "first_name": "${form.first_name}",
+                "last_name": "${form.last_name}",
+                "email": "${form.email}",
+                "address": "${form.address}"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

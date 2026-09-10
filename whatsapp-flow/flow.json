@@ -1,0 +1,114 @@
+{
+  "version": "6.1",
+  "routing_model": {
+    "BOOKING": []
+  },
+  "screens": [
+    {
+      "id": "BOOKING",
+      "title": "Taxi Booking",
+      "terminal": true,
+      "data": {},
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextInput",
+            "name": "pickup",
+            "label": "Pickup address",
+            "input-type": "text",
+            "required": true,
+            "helper-text": "Street, number, postal code and city"
+          },
+          {
+            "type": "TextInput",
+            "name": "dropoff",
+            "label": "Dropoff address",
+            "input-type": "text",
+            "required": true,
+            "helper-text": "Your destination"
+          },
+          {
+            "type": "TextInput",
+            "name": "stop",
+            "label": "Stop (optional)",
+            "input-type": "text",
+            "required": false
+          },
+          {
+            "type": "Dropdown",
+            "name": "when",
+            "label": "When do you need it?",
+            "required": true,
+            "data-source": [
+              { "id": "now", "title": "Now" },
+              { "id": "schedule", "title": "Schedule for later" }
+            ]
+          },
+          {
+            "type": "TextInput",
+            "name": "scheduled_time",
+            "label": "Pickup date & time",
+            "input-type": "text",
+            "required": false,
+            "helper-text": "Only if scheduled. e.g. tomorrow 08:00"
+          },
+          {
+            "type": "Dropdown",
+            "name": "passengers",
+            "label": "Passengers",
+            "required": true,
+            "data-source": [
+              { "id": "1", "title": "1" },
+              { "id": "2", "title": "2" },
+              { "id": "3", "title": "3" },
+              { "id": "4", "title": "4" },
+              { "id": "5", "title": "5" },
+              { "id": "6", "title": "6" },
+              { "id": "7", "title": "7" },
+              { "id": "8", "title": "8" }
+            ]
+          },
+          {
+            "type": "Dropdown",
+            "name": "luggage",
+            "label": "Luggage",
+            "required": true,
+            "data-source": [
+              { "id": "none", "title": "No luggage" },
+              { "id": "1-2", "title": "1-2 bags" },
+              { "id": "3+", "title": "3+ bags" }
+            ]
+          },
+          {
+            "type": "Dropdown",
+            "name": "payment",
+            "label": "Payment method",
+            "required": true,
+            "data-source": [
+              { "id": "meter", "title": "Meter (cash)" },
+              { "id": "card", "title": "Card (online)" }
+            ]
+          },
+          {
+            "type": "Footer",
+            "label": "Submit booking",
+            "on-click-action": {
+              "name": "complete",
+              "payload": {
+                "pickup": "${form.pickup}",
+                "dropoff": "${form.dropoff}",
+                "stop": "${form.stop}",
+                "when": "${form.when}",
+                "scheduled_time": "${form.scheduled_time}",
+                "passengers": "${form.passengers}",
+                "luggage": "${form.luggage}",
+                "payment": "${form.payment}"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

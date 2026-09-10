@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { hashPassword, signToken } from '@/lib/auth';
 import { processMessage } from '@/lib/whatsapp-ai';
 import { createWhatsAppPaymentSession } from '@/lib/stripe';
-import { sendWAText, sendWAButtons, sendWATemplate, sendWAList } from '@/lib/wa-client';
+import { sendWAText, sendWAButtons, sendWATemplate, sendWAList, sendWAFlow, sendWAUrlButton } from '@/lib/wa-client';
 
 const sendWA = (to: string, text: string) => sendWAText(to, text);
 import type { AIResponse } from '@/lib/whatsapp-ai';
@@ -48,6 +48,51 @@ const NEW_USER_PROMPT: Record<'ar' | 'dk' | 'en', string> = {
   dk: '🚕 Velkommen til 944 Trafik!\n\nRegistrering er påkrævet før booking.\nHvad er dit fulde navn? (fornavn og efternavn)',
   en: '🚕 Welcome to 944 Trafik!\n\nRegistration is required before booking.\nWhat is your full name? (first and last name)',
 };
+
+// ========================
+// WhatsApp Flow (booking form)
+// ========================
+
+const FLOW_NAME = process.env.WHATSAPP_FLOW_NAME || 'taxi_booking_form';
+const FLOW_ID = process.env.WHATSAPP_FLOW_ID || '';
+const REG_FLOW_NAME = process.env.WHATSAPP_REG_FLOW_NAME || 'taxi_registration_form';
+const REG_FLOW_ID = process.env.WHATSAPP_REG_FLOW_ID || '';
+
+const BOOKING_INTENT_REGEX = /(^|[^\p{L}\p{N}])(taxa|taxi|تكسي|تاكسي|book|booking|bestil|bestille|kør|køre|حجز|احجز|أحجز|احجزي|رحلة|ريد|ride)([^\p{L}\p{N}]|$)/iu;
+
+async function sendBookingFlow(phone: string, lang: WaLang) {
+  const bodyText = lang === 'ar'
+    ? '🚕 املأ نموذج الحجز: عنوان الالتقاط، الوجهة، وأي محطة على الطريق.'
+    : lang === 'dk'
+      ? '🚕 Udfyld bookingformularen: afhentning, destination og eventuelt stop.'
+      : '🚕 Fill in the booking form: pickup, dropoff, and any stop on the way.';
+  const headerText = lang === 'ar' ? 'حجز تكسي' : lang === 'dk' ? 'Taxa booking' : 'Taxi Booking';
+  const ctaText = lang === 'ar' ? 'احجز الآن' : lang === 'dk' ? 'Bestil nu' : 'Book now';
+  await sendWAFlow(phone, FLOW_NAME, bodyText, {
+    flowId: FLOW_ID || undefined,
+    headerText,
+    ctaText,
+    screenId: 'BOOKING',
+  });
+}
+
+async function sendWARegistrationFlow(phone: string, lang: WaLang) {
+  const bodyText = lang === 'ar'
+    ? '📝 يرجى تعبئة نموذج التسجيل لإنشاء حسابك قبل الحجز.'
+    : lang === 'dk'
+      ? '📝 Udfyld venligst registreringsformularen for at oprette din konto.'
+      : '📝 Please fill in the registration form to create your account.';
+  const headerText = lang === 'ar' ? 'التسجيل' : lang === 'dk' ? 'Registrering' : 'Registration';
+  const ctaText = lang === 'ar' ? 'سجّل الآن' : lang === 'dk' ? 'Registrer' : 'Register';
+  await sendWAFlow(phone, REG_FLOW_NAME, bodyText, {
+    flowId: REG_FLOW_ID || undefined,
+    headerText,
+    ctaText,
+    screenId: 'REGISTRATION',
+  });
+}
+
+// ========================
 
 function verifyWhatsAppSignature(body: string, signatureHeader: string): boolean {
   const secret = process.env.WHATSAPP_WEBHOOK_SECRET;
@@ -239,6 +284,27 @@ async function handleCommandClick(phone: string, cmdId: string) {
   const existing = await getUserSession(phone);
   const lang = (existing?.collected?.['_language'] as WaLang) || 'en';
 
+  if (cmdId === 'cmd_book') {
+    await sendBookingFlow(phone, lang);
+    return;
+  }
+
+  if (cmdId === 'cmd_online') {
+    const baseUrl = process.env.PUBLIC_BASE_URL || 'http://localhost:3000';
+    const url = `${baseUrl}/book`;
+    await sendWAUrlButton(
+      phone,
+      lang === 'ar'
+        ? '🌐 للحجز أونلاين عبر موقعنا اضغط الزر أدناه:'
+        : lang === 'dk'
+          ? '🌐 For at booke online på vores hjemmeside, tryk på knappen nedenfor:'
+          : '🌐 To book online on our website, tap the button below:',
+      url,
+      lang === 'ar' ? 'افتح صفحة الحجز' : lang === 'dk' ? 'Åbn booking' : 'Open booking page',
+    );
+    return;
+  }
+
   if (cmdId === 'cmd_reset') {
     await resetSession(phone);
     const u = await findUserByPhone(phone);
@@ -246,10 +312,11 @@ async function handleCommandClick(phone: string, cmdId: string) {
     if (u) {
       const sess = createSession(phone, { stage: 'booking', userId: u.id, userExists: true, firstName: u.firstName, collected: { _language: l } });
       touchSession(sess);
-      await sendWA(phone, RESET_MSG[l].replace('{name}', u.firstName));
+      await sendWA(phone, HELP_MSG[l]);
+      await sendCommandList(phone, l);
     } else {
       touchSession(createSession(phone, { collected: { _language: l } }));
-      await sendWA(phone, NEW_USER_PROMPT[l]);
+      await sendWARegistrationFlow(phone, l);
     }
     return;
   }
@@ -1924,8 +1991,218 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
   }
 }
 
+async function handleBookingFlowSubmission(phone: string, flowData: Record<string, string>, contactName: string) {
+  const user = await findUserByPhone(phone);
+  const existing = await getUserSession(phone);
+  const lang = (existing?.collected?.['_language'] as WaLang) || detectLanguage(Object.values(flowData).filter(Boolean).join(' '));
+
+  if (!user) {
+    const s = createSession(phone, { collected: { _language: lang } });
+    touchSession(s);
+    await sendWARegistrationFlow(phone, lang);
+    return;
+  }
+
+  if (!user.emailVerified) {
+    const s = createSession(phone, { stage: 'verify_email', userId: user.id, userExists: true, firstName: user.firstName || '', collected: { _language: lang } });
+    touchSession(s);
+    await sendWA(phone, MSG.verifyPrompt[lang](user.firstName || 'there', user.email || 'your email'));
+    return;
+  }
+
+  const s = existing || createSession(phone, { stage: 'booking', userId: user.id, userExists: true, firstName: user.firstName || '', collected: { _language: lang } });
+  s.userId = user.id;
+  s.userExists = true;
+  s.firstName = user.firstName || s.firstName || '';
+
+  const pickup = (flowData['pickup'] || '').trim();
+  const dropoff = (flowData['dropoff'] || '').trim();
+  const stop = (flowData['stop'] || '').trim();
+  const when = (flowData['when'] || 'now').trim().toLowerCase();
+  const scheduledTime = (flowData['scheduled_time'] || '').trim();
+  const passengers = (flowData['passengers'] || '').trim();
+  const luggage = (flowData['luggage'] || '').trim();
+  const payment = (flowData['payment'] || '').trim().toLowerCase();
+
+  if (!pickup || !dropoff) {
+    await sendWA(phone, lang === 'ar'
+      ? '❌ يرجى تعبئة عنوان الالتقاط وعنوان الوجهة.'
+      : lang === 'dk'
+        ? '❌ Udfyld venligst afhentnings- og destinationsadressen.'
+        : '❌ Please fill in both pickup and dropoff.');
+    await sendBookingFlow(phone, lang);
+    return;
+  }
+
+  s.collected['_language'] = lang;
+  s.collected.pickupAddress = pickup;
+  s.collected.dropoffAddress = dropoff;
+  s.collected.stopAddress = stop || 'none';
+
+  const pax = parseInt(passengers, 10);
+  s.collected.passengerCount = Number.isFinite(pax) && pax >= 1 && pax <= 16 ? String(pax) : '1';
+
+  const lug = luggage.toLowerCase();
+  if (lug === '1-2' || lug === 'yes' || /(bags?|luggage|bagage|حقائب|شنط|أمتعة|امتعة|أغراض|اغراض)/i.test(lug)) {
+    s.collected.hasLuggage = 'yes';
+    s.collected.luggageCount = '2';
+  } else if (lug === '3+' || lug === '3plus' || /(lots|كثير|كثيرة|much)/i.test(lug)) {
+    s.collected.hasLuggage = 'yes';
+    s.collected.luggageCount = '3';
+  } else {
+    s.collected.hasLuggage = 'no';
+    delete s.collected.luggageCount;
+  }
+
+  if (when === 'schedule' || when === 'later' || when === 'جدولة' || when === 'لاحقاً' || when === 'لاحقا' || when === 'senere') {
+    if (scheduledTime && !/^(now|nu|الآن|الان)$/i.test(scheduledTime)) {
+      s.collected.pickupTime = scheduledTime;
+      const parsed = parseRelativeDate(scheduledTime);
+      if (parsed) s.collected.pickupTimeISO = formatDateISO(parsed);
+      else delete s.collected.pickupTimeISO;
+    } else {
+      s.collected.pickupTime = 'now';
+      delete s.collected.pickupTimeISO;
+    }
+  } else {
+    s.collected.pickupTime = 'now';
+    delete s.collected.pickupTimeISO;
+  }
+
+  if (/^(card|fixed|online|kort|dankort|بطاقة|فيزا|visa)$/i.test(payment)) {
+    s.collected.paymentPreference = 'fixed';
+  } else {
+    s.collected.paymentPreference = 'meter';
+  }
+
+  s.stage = 'payment';
+  s.collected['_awaitingConfirm'] = 'true';
+  s.chatHistory = [];
+  touchSession(s);
+
+  const estimate = await computePriceEstimate(s);
+  if (!estimate) {
+    await sendWA(phone, lang === 'ar'
+      ? '❌ لم نتمكن من تحديد العناوين. يرجى كتابة العنوان كاملاً مع الرمز البريدي والمدينة وإعادة التعبئة.'
+      : lang === 'dk'
+        ? '❌ Vi kunne ikke finde adresserne. Skriv venligst den fulde adresse med postnummer og by.'
+        : '❌ We could not resolve the addresses. Please write the full address with postal code and city.');
+    delete s.collected['_awaitingConfirm'];
+    touchSession(s);
+    await sendBookingFlow(phone, lang);
+    return;
+  }
+
+  const timeDisplay = s.collected.pickupTime === 'now'
+    ? (lang === 'dk' ? 'NU' : lang === 'en' ? 'Now' : 'فوري')
+    : (s.collected.pickupTime || '---');
+
+  const stopLine = s.collected.stopAddress && s.collected.stopAddress !== 'none'
+    ? (lang === 'ar' ? `\n🛑 محطة: ${s.collected.stopAddress}` : lang === 'dk' ? `\n🛑 Stop: ${s.collected.stopAddress}` : `\n🛑 Stop: ${s.collected.stopAddress}`)
+    : '';
+
+  const paymentLabel = s.collected.paymentPreference === 'fixed'
+    ? (lang === 'ar' ? 'بطاقة (أونلاين)' : lang === 'dk' ? 'Kort (online)' : 'Card (online)')
+    : (lang === 'ar' ? 'عداد (كاش)' : lang === 'dk' ? 'Taxameter (kontant)' : 'Meter (cash)');
+
+  let summary = lang === 'ar'
+    ? `📋 ملخص الحجز:\n\n📍 من: ${pickup}\n📍 إلى: ${dropoff}${stopLine}\n🕐 ${timeDisplay}\n👥 الركاب: ${s.collected.passengerCount}\n💵 الدفع: ${paymentLabel}`
+    : lang === 'dk'
+      ? `📋 Bookingoversigt:\n\n📍 Fra: ${pickup}\n📍 Til: ${dropoff}${stopLine}\n🕐 ${timeDisplay}\n👥 Passagerer: ${s.collected.passengerCount}\n💵 Betaling: ${paymentLabel}`
+      : `📋 Booking summary:\n\n📍 From: ${pickup}\n📍 To: ${dropoff}${stopLine}\n🕐 ${timeDisplay}\n👥 Passengers: ${s.collected.passengerCount}\n💵 Payment: ${paymentLabel}`;
+
+  summary += lang === 'ar'
+    ? `\n\n🚕 ${estimate.vtName}\n💰 السعر التقديري: ${estimate.price} DKK (المسافة: ~${Math.round(estimate.distance * 10) / 10} كم)`
+    : lang === 'dk'
+      ? `\n\n🚕 ${estimate.vtName}\n💰 Estimeret pris: ${estimate.price} DKK (afstand: ~${Math.round(estimate.distance * 10) / 10} km)`
+      : `\n\n🚕 ${estimate.vtName}\n💰 Estimated price: ${estimate.price} DKK (distance: ~${Math.round(estimate.distance * 10) / 10} km)`;
+
+  if (estimate.minimumApplied) summary += '\n' + MSG.minimumFareNote[lang](estimate.price);
+
+  s.collected['_estimatedPrice'] = String(estimate.price);
+  touchSession(s);
+
+  const buttons: { id: string; title: string }[] = lang === 'ar'
+    ? [{ id: 'confirm', title: '✅ تأكيد الحجز' }, { id: 'discard', title: '❌ إلغاء' }]
+    : lang === 'dk'
+      ? [{ id: 'confirm', title: '✅ Bekræft' }, { id: 'discard', title: '❌ Annuller' }]
+      : [{ id: 'confirm', title: '✅ Confirm' }, { id: 'discard', title: '❌ Discard' }];
+
+  await sendWAButtons(phone, summary, buttons);
+}
+
+async function handleRegistrationFlowSubmission(phone: string, flowData: Record<string, string>, contactName: string) {
+  const existingUser = await findUserByPhone(phone);
+  const existing = await getUserSession(phone);
+  const lang = (existing?.collected?.['_language'] as WaLang) || detectLanguage(Object.values(flowData).filter(Boolean).join(' '));
+
+  if (existingUser) {
+    const sess = createSession(phone, { stage: 'booking', userId: existingUser.id, userExists: true, firstName: existingUser.firstName || '', collected: { _language: lang } });
+    touchSession(sess);
+    await sendWA(phone, HELP_MSG[lang]);
+    await sendCommandList(phone, lang);
+    return;
+  }
+
+  const firstName = (flowData['first_name'] || '').trim();
+  const lastName = (flowData['last_name'] || '').trim();
+  const email = (flowData['email'] || '').trim();
+  const address = (flowData['address'] || '').trim();
+
+  const missing: string[] = [];
+  if (!firstName) missing.push(lang === 'ar' ? 'الاسم الأول' : lang === 'dk' ? 'fornavn' : 'first name');
+  else if (validateName(firstName)) missing.push(lang === 'ar' ? 'الاسم بأحرف غير صالحة' : lang === 'dk' ? 'ugyldigt fornavn' : 'invalid first name');
+  if (!lastName) missing.push(lang === 'ar' ? 'اسم العائلة' : lang === 'dk' ? 'efternavn' : 'last name');
+  else if (validateName(lastName)) missing.push(lang === 'ar' ? 'اسم العائلة بأحرف غير صالحة' : lang === 'dk' ? 'ugyldigt efternavn' : 'invalid last name');
+  if (!email) missing.push(lang === 'ar' ? 'البريد الإلكتروني' : lang === 'dk' ? 'email' : 'email');
+  else if (!EMAIL_REGEX.test(email)) missing.push(lang === 'ar' ? 'صيغة البريد غير صحيحة' : lang === 'dk' ? 'ugyldig email' : 'invalid email');
+  if (!address) missing.push(lang === 'ar' ? 'العنوان' : lang === 'dk' ? 'adresse' : 'address');
+
+  if (missing.length) {
+    await sendWA(phone, lang === 'ar' ? `ينقصني:\n- ${missing.join('\n- ')}` : `Missing:\n- ${missing.join('\n- ')}`);
+    await sendWARegistrationFlow(phone, lang);
+    return;
+  }
+
+  const dup = await prisma.user.findUnique({ where: { email } });
+  if (dup) {
+    await sendWA(phone, lang === 'ar' ? 'هذا البريد مسجل مسبقاً. استخدم بريداً آخر.' : lang === 'dk' ? 'Denne email er allerede registreret. Brug en anden.' : 'This email is already registered. Please use a different email.');
+    await sendWARegistrationFlow(phone, lang);
+    return;
+  }
+
+  const reg = await doRegister(email, firstName, lastName, phone, address, lang);
+  if (!reg.ok) {
+    await sendWA(phone, reg.error || 'Registration failed.');
+    await sendWARegistrationFlow(phone, lang);
+    return;
+  }
+
+  const sess = createSession(phone, { stage: 'verify_email', userId: reg.uid!, userExists: true, firstName, collected: { _language: lang } });
+  touchSession(sess);
+  trackRegistrationCompleted(reg.uid!, phone);
+  await sendWA(phone, MSG.regSuccess[lang](email));
+}
+
 async function handleMessage(phone: string, text: string, contactName: string) {
   const msgOriginal = text.trim();
+
+  // ---- WhatsApp Flow form submission ----
+  if (msgOriginal.startsWith('[FLOW:')) {
+    try {
+      const flowData = JSON.parse(msgOriginal.slice(6, -1));
+      const isReg = flowData && typeof flowData === 'object'
+        && (flowData['email'] !== undefined || flowData['first_name'] !== undefined || flowData['last_name'] !== undefined);
+      if (isReg) {
+        await handleRegistrationFlowSubmission(phone, flowData, contactName);
+      } else {
+        await handleBookingFlowSubmission(phone, flowData, contactName);
+      }
+    } catch (e) {
+      logWAError('flow_parse_failed', e);
+    }
+    return;
+  }
 
   // Parse location share prefix [LOC:lat,lon]
   let msg = msgOriginal;
@@ -1964,11 +2241,12 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       const lang = detectLanguage(msg);
       const sess = createSession(phone, { stage: 'booking', userId: u.id, userExists: true, firstName: u.firstName, collected: { _language: lang } });
       touchSession(sess);
-      await sendWA(phone, RESET_MSG[lang].replace('{name}', u.firstName));
+      await sendWA(phone, HELP_MSG[lang]);
+      await sendCommandList(phone, lang);
     } else {
       touchSession(createSession(phone));
       const lang = detectLanguage(msg);
-      await sendWA(phone, NEW_USER_PROMPT[lang]);
+      await sendWARegistrationFlow(phone, lang);
     }
     return;
   }
@@ -2137,14 +2415,14 @@ async function handleMessage(phone: string, text: string, contactName: string) {
           collected: { _language: lang },
         });
         touchSession(sess);
-        await sendWA(phone, RESET_MSG[lang]);
+        await sendWA(phone, HELP_MSG[lang]);
         await sendCommandList(phone, lang);
       }
     } else {
-      // New user — start registration
+      // New user — start registration form
       const s2 = createSession(phone, { collected: { _language: lang } });
       touchSession(s2);
-      await sendWA(phone, NEW_USER_PROMPT[lang]);
+      await sendWARegistrationFlow(phone, lang);
     }
     return;
   }
@@ -2260,7 +2538,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       s = createSession(phone, { stage: 'registration' });
       touchSession(s);
       const lang = detectLanguage(msg);
-      await sendWA(phone, NEW_USER_PROMPT[lang]);
+      await sendWARegistrationFlow(phone, lang);
       return;
     }
     touchSession(s);
@@ -2273,110 +2551,16 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     touchSession(s);
   }
 
-  // ---- Unregistered user guard: ONLY registration processing ----
+  // ---- Unregistered user guard: route to registration form ----
   if (!s.userExists && s.stage !== 'verify_email') {
-    if (msg === '/reset' || msg === '/start') {
-      resetSession(phone);
-      s = createSession(phone, { stage: 'registration' });
-      touchSession(s);
-      const lang = detectLanguage(msg);
-      await sendWA(phone, lang === 'ar' ? 'ما هو اسمك الكامل؟' : lang === 'dk' ? 'Hvad er dit fulde navn?' : 'What is your full name?');
-      return;
-    }
+    const lang = detectLanguage(msg);
+    await sendWARegistrationFlow(phone, lang);
+    return;
+  }
 
-    let ai: AIResponse;
-    try {
-      ai = await processMessage({
-        userMessage: msg, userExists: false, stage: 'registration',
-        collected: s.collected, chatHistory: s.chatHistory,
-      });
-    } catch {
-      await sendWA(phone, 'Sorry, an error occurred. Send /reset to start over.');
-      return;
-    }
-
-    if (ai.collected) {
-      for (const [k, v] of Object.entries(ai.collected)) {
-        if (v) s.collected[k] = String(v);
-      }
-    }
-
-    s.chatHistory.push({ role: 'user', content: msg }, { role: 'assistant', content: ai.reply });
-    if (s.chatHistory.length > 20) s.chatHistory = s.chatHistory.slice(-20);
-    const dl = ai.language || 'en';
-    s.collected['_language'] = dl;
-
-    if (ai.action === 'show_summary' || ai.action === 'ask_payment' || ai.action === 'confirm_booking') {
-      const redirect = dl === 'ar'
-        ? '⚠️ يرجى إكمال التسجيل أولاً قبل الحجز.'
-        : dl === 'dk'
-          ? '⚠️ Udfyld venligst registrering før booking.'
-          : '⚠️ Please complete registration before booking.';
-      await sendWA(phone, redirect);
-      s.stage = 'registration';
-      delete s.collected.pickupAddress;
-      delete s.collected.dropoffAddress;
-      delete s.collected.stopAddress;
-      delete s.collected.pickupTime;
-      delete s.collected.pickupTimeISO;
-      delete s.collected.vehicleTypePreference;
-      delete s.collected.paymentPreference;
-      s.collected['_language'] = dl;
-      touchSession(s);
-      return;
-    }
-
-    if (ai.action === 'confirm_registration') {
-      let f = s.collected.firstName || '', l = s.collected.lastName || '';
-      const fullName = s.collected.fullName || '';
-      if (!f && !l && fullName) {
-        const parts = fullName.trim().split(/\s+/);
-        f = parts[0] || ''; l = parts.slice(1).join(' ') || '';
-        s.collected.firstName = f; s.collected.lastName = l;
-      }
-      const e = s.collected.email || '', a = s.collected.address || '';
-      const missing: string[] = [];
-      if (!f) missing.push('fullName');
-      else if (validateName(f)) missing.push('name_invalid');
-      if (!l) missing.push('lastName');
-      else if (validateName(l)) missing.push('name_invalid');
-      if (!e) missing.push('email');
-      else if (!EMAIL_REGEX.test(e.trim())) missing.push('email_invalid');
-      if (!a) missing.push('address');
-      if (missing.length) {
-        const msgs: Record<string, Record<string, string>> = {
-          ar: { fullName: 'الاسم الكامل', lastName: 'الاسم الأخير', email: 'البريد الإلكتروني', address: 'العنوان (مع الرمز البريدي والمدينة)', name_invalid: 'الاسم بأحرف غير صالحة (لاتيني فقط)', email_invalid: 'صيغة البريد غير صحيحة' },
-          dk: { fullName: 'Fulde navn', lastName: 'Efternavn', email: 'Email', address: 'Adresse (postnr + by)', name_invalid: 'Ugyldigt navn (kun latinske bogstaver)', email_invalid: 'Ugyldig email' },
-          en: { fullName: 'Full name', lastName: 'Last name', email: 'Email', address: 'Address (postcode + city)', name_invalid: 'Invalid name (Latin letters only)', email_invalid: 'Invalid email' },
-        };
-        const lang = dl === 'ar' ? 'ar' : dl === 'dk' ? 'dk' : 'en';
-        const names = missing.map(m => msgs[lang][m] || m);
-        await sendWA(phone, lang === 'ar' ? `ينقصني:\n- ${names.join('\n- ')}` : `Missing:\n- ${names.join('\n- ')}`);
-        touchSession(s); return;
-      }
-      const dup = await prisma.user.findUnique({ where: { email: e.trim() } });
-      if (dup) {
-        const lang = dl === 'ar' ? 'ar' : dl === 'dk' ? 'dk' : 'en';
-        await sendWA(phone, lang === 'ar' ? 'هذا البريد مسجل مسبقاً. استخدم بريداً آخر.' : lang === 'dk' ? 'Denne email er allerede registreret. Brug en anden.' : 'This email is already registered. Please use a different email.');
-        touchSession(s); return;
-      }
-      const reg = await doRegister(e, f, l, phone, a, dl);
-      if (!reg.ok) { await sendWA(phone, reg.error || 'Registration failed.'); touchSession(s); return; }
-      s.userId = reg.uid!; s.userExists = true; s.firstName = f;
-      s.stage = 'verify_email'; touchSession(s);
-      trackRegistrationCompleted(reg.uid!, phone);
-      await sendWA(phone, MSG.regSuccess[dl](e));
-      return;
-    }
-
-    if (ai.action === 'show_help') {
-      await sendWA(phone, HELP_MSG[dl]);
-      touchSession(s);
-      return;
-    }
-
-    await sendWA(phone, ai.reply);
-    touchSession(s);
+  // ---- Booking intent: open the booking form for registered users ----
+  if (s.userExists && s.stage !== 'verify_email' && BOOKING_INTENT_REGEX.test(msg)) {
+    await sendBookingFlow(phone, (s.collected['_language'] as WaLang) || detectLanguage(msg));
     return;
   }
 
@@ -2550,237 +2734,12 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     return;
   }
 
-  // ---- AI Processing ----
-  let ai: AIResponse;
-  try {
-    ai = await processMessage({
-      userMessage: msg, userExists: s.userExists, stage: s.stage,
-      collected: s.collected, chatHistory: s.chatHistory,
-    });
-  } catch {
-    await sendWA(phone, 'Sorry, an error occurred. Send /reset to start over.');
-    return;
-  }
-
-  // Merge collected data
-  if (ai.collected) {
-    for (const [k, v] of Object.entries(ai.collected)) {
-      if (v) s.collected[k] = String(v);
-    }
-  }
-
-  // Resolve landmark addresses immediately (stations, hospitals, etc.)
-  for (const key of ['pickupAddress', 'dropoffAddress', 'stopAddress']) {
-    const addr = s.collected[key];
-    if (addr && isLandmarkAddress(addr)) {
-      const resolved = await geocodeGooglePlaces(addr);
-      if (resolved) {
-        s.collected[key] = resolved.address;
-        if (process.env.NODE_ENV !== 'production') console.log(`[WA] Resolved landmark ${key}: "${addr}" → "${resolved.address}"`);
-      }
-    }
-  }
-
-  // Parse relative dates: if AI returned pickupTime but no valid ISO, compute it
-  if (s.collected.pickupTime && s.collected.pickupTime !== 'now' && s.collected.pickupTime !== 'الآن' && s.collected.pickupTime !== 'nu') {
-    if (!s.collected.pickupTimeISO || isNaN(new Date(s.collected.pickupTimeISO).getTime())) {
-      const parsed = parseRelativeDate(s.collected.pickupTime);
-      if (parsed) {
-        s.collected.pickupTimeISO = formatDateISO(parsed);
-      }
-    }
-  }
-
-  // Enforce stop address step: if dropoff is collected but stop not asked, remove next fields to force AI to ask
-  if (s.collected.dropoffAddress && !s.collected.stopAddress && s.collected.pickupTime && !s.collected.vehicleTypePreference && !s.collected.passengerCount && !s.collected.vehicleTypeId && !s.collected.paymentPreference) {
-    delete s.collected.pickupTime;
-    delete s.collected.pickupTimeISO;
-  }
-
-  // Update history
-  s.chatHistory.push({ role: 'user', content: msg }, { role: 'assistant', content: ai.reply });
-  if (s.chatHistory.length > 20) s.chatHistory = s.chatHistory.slice(-20);
-
-  // Language tracking - detect and store
-  const detectedLang = ai.language || 'en';
-  s.collected['_language'] = detectedLang;
-
-  // Once the pickup address is known, tell the customer the estimated arrival
-  // time of the nearest available car (respecting driver preferences) before
-  // they confirm the booking. Runs once per booking flow.
-  if (s.collected.pickupAddress && !s.collected['_pickupEtaSent']) {
-    const etaSent = await sendPickupEtaMessage(s, phone, detectedLang === 'ar' ? 'ar' : detectedLang === 'dk' ? 'dk' : 'en');
-    if (etaSent) {
-      s.collected['_pickupEtaSent'] = 'true';
-      touchSession(s);
-    }
-  }
-
-  // ---- Route by AI action ----
-  switch (ai.action) {
-    // ===== REGISTRATION CONFIRM =====
-    case 'confirm_registration': {
-      // Resolve full name: AI sends fullName OR firstName+lastName
-      let f = s.collected.firstName || '', l = s.collected.lastName || '';
-      const fullName = s.collected.fullName || '';
-      if (!f && !l && fullName) {
-        const parts = fullName.trim().split(/\s+/);
-        f = parts[0] || '';
-        l = parts.slice(1).join(' ') || '';
-        s.collected.firstName = f;
-        s.collected.lastName = l;
-      }
-
-      const e = s.collected.email || '';
-      const a = s.collected.address || '';
-
-      const missing: string[] = [];
-      if (!f) missing.push('fullName');
-      else if (validateName(f)) missing.push('name_invalid');
-      if (!l) missing.push('lastName');
-      else if (validateName(l)) missing.push('name_invalid');
-      if (!e) missing.push('email');
-      else if (!EMAIL_REGEX.test(e.trim())) missing.push('email_invalid');
-      if (!a) missing.push('address');
-
-      if (missing.length) {
-        const msgs: Record<string, Record<string, string>> = {
-          ar: { fullName: 'الاسم الكامل', lastName: 'الاسم الأخير', email: 'البريد الإلكتروني', address: 'العنوان (مع الرمز البريدي والمدينة)', name_invalid: 'الاسم بأحرف غير صالحة (لاتيني فقط)', email_invalid: 'صيغة البريد غير صحيحة' },
-          dk: { fullName: 'Fulde navn', lastName: 'Efternavn', email: 'Email', address: 'Adresse (postnr + by)', name_invalid: 'Ugyldigt navn (kun latinske bogstaver)', email_invalid: 'Ugyldig email' },
-          en: { fullName: 'Full name', lastName: 'Last name', email: 'Email', address: 'Address (postcode + city)', name_invalid: 'Invalid name (Latin letters only)', email_invalid: 'Invalid email' },
-        };
-        const lang = detectedLang === 'ar' ? 'ar' : detectedLang === 'dk' ? 'dk' : 'en';
-        const names = missing.map(m => msgs[lang][m] || m);
-        await sendWA(phone, lang === 'ar' ? `ينقصني:\n- ${names.join('\n- ')}` : `Missing:\n- ${names.join('\n- ')}`);
-        touchSession(s); return;
-      }
-
-      const dup = await prisma.user.findUnique({ where: { email: e.trim() } });
-      if (dup) {
-        const lang = detectedLang === 'ar' ? 'ar' : detectedLang === 'dk' ? 'dk' : 'en';
-        const dupMsg: Record<string, string> = {
-          ar: 'هذا البريد مسجل مسبقاً. استخدم بريداً آخر.',
-          dk: 'Denne email er allerede registreret. Brug en anden.',
-          en: 'This email is already registered. Please use a different email.',
-        };
-        await sendWA(phone, dupMsg[lang]);
-        touchSession(s); return;
-      }
-
-      const reg = await doRegister(e, f, l, phone, a, detectedLang);
-      if (!reg.ok) { await sendWA(phone, reg.error || 'Registration failed. Please try again.'); touchSession(s); return; }
-
-      s.userId = reg.uid!; s.userExists = true; s.firstName = f;
-      s.stage = 'verify_email'; touchSession(s);
-      trackRegistrationCompleted(reg.uid!, phone);
-
-      const lang = detectedLang;
-      await sendWA(phone, MSG.regSuccess[lang](e));
-      return;
-    }
-
-    // ===== BOOKING: Payment Choice =====
-    case 'ask_payment': {
-      s.stage = 'payment';
-      touchSession(s);
-
-      const payButtons: { id: string; title: string }[] = detectedLang === 'ar'
-        ? [{ id: 'meter', title: 'عداد (كاش)' }, { id: 'fixed', title: 'بطاقة (أونلاين)' }]
-        : detectedLang === 'dk'
-          ? [{ id: 'meter', title: 'Taxameter (Kontant)' }, { id: 'fixed', title: 'Kort (Online)' }]
-          : [{ id: 'meter', title: 'Meter (Cash)' }, { id: 'fixed', title: 'Card (Online)' }];
-
-      const ft = detectedLang === 'ar' ? 'اختر طريقة الدفع' : detectedLang === 'dk' ? 'Vælg betalingsmetode' : 'Choose payment method';
-      await sendWAButtons(phone, ai.reply, payButtons, ft);
-      return;
-    }
-
-    // ===== BOOKING: Show Summary =====
-    case 'show_summary': {
-      // Defensive: never show a summary without a payment method. If the AI
-      // skipped the payment question, ask for it here instead.
-      if (!s.collected.paymentPreference) {
-        s.stage = 'payment';
-        touchSession(s);
-        const payButtons: { id: string; title: string }[] = detectedLang === 'ar'
-          ? [{ id: 'meter', title: 'عداد (كاش)' }, { id: 'fixed', title: 'بطاقة (أونلاين)' }]
-          : detectedLang === 'dk'
-            ? [{ id: 'meter', title: 'Taxameter (Kontant)' }, { id: 'fixed', title: 'Kort (Online)' }]
-            : [{ id: 'meter', title: 'Meter (Cash)' }, { id: 'fixed', title: 'Card (Online)' }];
-        const ft = detectedLang === 'ar' ? 'اختر طريقة الدفع' : detectedLang === 'dk' ? 'Vælg betalingsmetode' : 'Choose payment method';
-        const askPay = detectedLang === 'ar'
-          ? 'قبل التأكيد، كيف تريد الدفع؟'
-          : detectedLang === 'dk'
-            ? 'Hvordan vil du betale?'
-            : 'How would you like to pay?';
-        await sendWAButtons(phone, askPay, payButtons, ft);
-        return;
-      }
-
-      s.stage = 'payment';
-      s.collected['_awaitingConfirm'] = 'true';
-      touchSession(s);
-
-
-
-      const estimate = await computePriceEstimate(s);
-      let replyText = ai.reply;
-      if (estimate) {
-        const priceLine = detectedLang === 'ar'
-          ? `\n\n🚕 ${estimate.vtName}\n💰 السعر التقديري: ${estimate.price} DKK (المسافة: ~${Math.round(estimate.distance * 10) / 10} كم)`
-          : detectedLang === 'dk'
-            ? `\n\n🚕 ${estimate.vtName}\n💰 Estimeret pris: ${estimate.price} DKK (afstand: ~${Math.round(estimate.distance * 10) / 10} km)`
-            : `\n\n🚕 ${estimate.vtName}\n💰 Estimated price: ${estimate.price} DKK (distance: ~${Math.round(estimate.distance * 10) / 10} km)`;
-        replyText += priceLine;
-        s.collected['_estimatedPrice'] = String(estimate.price);
-        if (estimate.minimumApplied) {
-          replyText += '\n' + MSG.minimumFareNote[detectedLang](estimate.price);
-        }
-      } else {
-        replyText += detectedLang === 'ar'
-          ? '\n\n⚠️ تعذر حساب السعر التقديري.'
-          : detectedLang === 'dk'
-            ? '\n\n⚠️ Kunne ikke beregne estimeret pris.'
-            : '\n\n⚠️ Could not calculate estimated price.';
-      }
-
-      const summaryButtons: { id: string; title: string }[] = detectedLang === 'ar'
-        ? [{ id: 'confirm', title: '✅ تأكيد الحجز' }, { id: 'discard', title: '❌ إلغاء' }]
-        : detectedLang === 'dk'
-          ? [{ id: 'confirm', title: '✅ Bekræft' }, { id: 'discard', title: '❌ Annuller' }]
-          : [{ id: 'confirm', title: '✅ Confirm' }, { id: 'discard', title: '❌ Discard' }];
-
-      await sendWAButtons(phone, replyText, summaryButtons);
-      return;
-    }
-
-    // ===== BOOKING CONFIRM =====
-    case 'confirm_booking': {
-      if (!s.collected.pickupAddress || !s.collected.dropoffAddress) {
-        s.stage = 'booking';
-        await sendWA(phone, ai.reply); touchSession(s); return;
-      }
-      await handleConfirmBooking(s, phone, detectedLang);
-      return;
-    }
-
-    // ===== MENU / HELP =====
-    case 'show_menu':
-      s.collected = { _language: detectedLang };
-      s.chatHistory = [];
-      s.stage = 'booking';
-      touchSession(s);
-      await sendWA(phone, RESET_MSG[detectedLang]);
-      return;
-
-    case 'show_help':
-      await sendWA(phone, RESET_MSG[detectedLang]); touchSession(s); return;
-
-    // ===== CONTINUE =====
-    default:
-      if (s.stage === 'menu' && s.collected.pickupAddress) s.stage = 'booking';
-      await sendWA(phone, ai.reply); touchSession(s);
-  }
+  // ---- No conversational booking: route everything to the form or help ----
+  const fallbackLang = (s.collected['_language'] as WaLang) || detectLanguage(msg);
+  await sendWA(phone, HELP_MSG[fallbackLang]);
+  await sendCommandList(phone, fallbackLang);
+  touchSession(s);
+  return;
 }
 
 export async function GET(request: NextRequest) {
@@ -2838,9 +2797,20 @@ export async function POST(request: NextRequest) {
           else if (msg.type === 'interactive') {
             msgType = 'interactive';
             const ix = msg.interactive || {};
-            const br = ix.button_reply || ix.list_reply || {};
-            text = br.id || '';
-            if (!text && br.title) text = br.title;
+            if (ix.type === 'nfm_reply') {
+              msgType = 'flow';
+              const nfm = ix.nfm_reply || {};
+              const raw = nfm.response_json;
+              let flowData: Record<string, unknown> = {};
+              try {
+                flowData = typeof raw === 'string' ? JSON.parse(raw) : (raw && typeof raw === 'object' ? raw : {});
+              } catch {}
+              text = `[FLOW:${JSON.stringify(flowData)}]`;
+            } else {
+              const br = ix.button_reply || ix.list_reply || {};
+              text = br.id || '';
+              if (!text && br.title) text = br.title;
+            }
           } else if (msg.type === 'location') {
             msgType = 'location';
             const loc = msg.location || {};

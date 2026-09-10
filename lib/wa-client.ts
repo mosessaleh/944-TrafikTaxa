@@ -246,6 +246,107 @@ export async function sendWAList(
   return enqueueWa(send);
 }
 
+export async function sendWAFlow(
+  to: string,
+  flowName: string,
+  bodyText: string,
+  options?: {
+    flowId?: string;
+    headerText?: string;
+    ctaText?: string;
+    screenId?: string;
+  },
+): Promise<boolean> {
+  const phone = validatePhone(to);
+  if (!phone) return false;
+  const { phoneId } = getWACreds();
+
+  if (!phoneId) {
+    return sendWAText(phone, bodyText);
+  }
+
+  const flowToken = `flow_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+  const parameters: Record<string, unknown> = {
+    flow_message_version: '3',
+    flow_token: flowToken,
+    flow_cta: (options?.ctaText || 'Continue').substring(0, 20),
+    flow_action: 'navigate',
+    flow_action_payload: {
+      screen: options?.screenId || 'BOOKING',
+    },
+  };
+
+  if (options?.flowId) {
+    parameters.flow_id = options.flowId;
+  } else {
+    parameters.flow_name = flowName;
+  }
+
+  const interactive: Record<string, unknown> = {
+    type: 'flow',
+    body: { text: bodyText },
+    action: {
+      name: 'flow',
+      parameters,
+    },
+  };
+  if (options?.headerText) interactive.header = { type: 'text', text: options.headerText.substring(0, 60) };
+
+  const send = async () => {
+    const ok = await waFetch('messages', {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: phone,
+      type: 'interactive',
+      interactive,
+    });
+    logMessage({ phone, direction: 'outbound', type: 'interactive', content: `[flow:${options?.flowId || flowName}] ${bodyText}`, status: ok ? 'sent' : 'failed', errorMessage: ok ? undefined : 'send failed' });
+    return ok;
+  };
+  return enqueueWa(send);
+}
+
+export async function sendWAUrlButton(
+  to: string,
+  bodyText: string,
+  url: string,
+  buttonTitle: string,
+): Promise<boolean> {
+  const phone = validatePhone(to);
+  if (!phone) return false;
+  const { phoneId } = getWACreds();
+
+  if (!phoneId) {
+    return sendWAText(phone, `${bodyText}\n\n${url}`);
+  }
+
+  const interactive: Record<string, unknown> = {
+    type: 'cta_url',
+    body: { text: bodyText },
+    action: {
+      name: 'cta_url',
+      parameters: {
+        display_text: buttonTitle.substring(0, 20),
+        url,
+      },
+    },
+  };
+
+  const send = async () => {
+    const ok = await waFetch('messages', {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: phone,
+      type: 'interactive',
+      interactive,
+    });
+    logMessage({ phone, direction: 'outbound', type: 'interactive', content: bodyText, status: ok ? 'sent' : 'failed', errorMessage: ok ? undefined : 'send failed' });
+    return ok;
+  };
+  return enqueueWa(send);
+}
+
 export async function sendWATemplate(
   to: string,
   templateName: string,
