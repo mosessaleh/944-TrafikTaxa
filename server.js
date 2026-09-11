@@ -11,7 +11,7 @@ const DriverStatusMonitor = require('./lib/driver-status-monitor');
 const { sendPushToDriver } = require('./lib/notification-service');
 const { sendEmail } = require('./lib/email');
 const { sendWAText, sendWAButtons } = require('./lib/wa-client');
-const { CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT } = require('./lib/wa-messages');
+const { CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT, MSG } = require('./lib/wa-messages');
 const { applyCancellationPayment } = require('./lib/payment-processor');
 const {
   ensureDriverScheduleTables,
@@ -126,6 +126,16 @@ const scheduledOffers = new Map(); // rideId -> offer state
 const scheduledOfferCooldowns = new Map(); // rideId -> next timestamp allowed for rebroadcast
 global.scheduledOffers = scheduledOffers;
 global.scheduledOfferCooldowns = scheduledOfferCooldowns;
+
+// In-memory storage for phase-2 "open proposal" offers (relaxed-preference modal).
+// rideId -> { driverId, startedAt, timeoutId }
+const proposalPending = new Map();
+global.proposalPending = proposalPending;
+
+// In-memory storage for "chain ride" offers (busy drivers finishing their current ride).
+// rideId -> { driverId, currentRideId, startedAt, timeoutId }
+const chainPending = new Map();
+global.chainPending = chainPending;
 const SCHEDULED_OFFER_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes
 const SCHEDULED_OFFER_WINDOW_MINUTES = 60;
 const SCHEDULED_STAGE2_MAX_WINDOW_MINUTES = 24 * 60;
@@ -133,6 +143,17 @@ const SCHEDULED_STAGE2_OFFER_TIMEOUT_MS = 3 * 60 * 1000;
 const SCHEDULED_STAGE2_MAX_ETA_MINUTES = 20;
 const SCHEDULED_STAGE3_OFFER_TIMEOUT_MS = 10 * 60 * 1000;
 const IMMEDIATE_MAX_PICKUP_ETA_MINUTES = 45;
+const IMMEDIATE_PHASE1_DURATION_MS = 3 * 60 * 1000; // أول 3 دقائق: بحث طبيعي
+const IMMEDIATE_PHASE2_DURATION_MS = 3 * 60 * 1000; // 3 دقائق إضافية: بحث متراخي برسالة خاصة
+const IMMEDIATE_OPEN_TO_ALL_AFTER_MS = IMMEDIATE_PHASE1_DURATION_MS + IMMEDIATE_PHASE2_DURATION_MS; // بعد 6 دقائق: عرض الرحلة للجميع
+const IMMEDIATE_PHASE2_PREF_RELAX_MINUTES = 5;
+const IMMEDIATE_PHASE2_PREF_RELAX_KM = 2;
+const IMMEDIATE_PHASE2_OFFER_TIMEOUT_MS = 15 * 1000; // 15 ثانية عد تنازلي للقبول/الرفض
+const IMMEDIATE_PHASE2_SERVER_TIMEOUT_MS = IMMEDIATE_PHASE2_OFFER_TIMEOUT_MS + 5000; // مهلة الخادم أطول قليلاً لتجنب سباق مع العداد في التطبيق
+const IMMEDIATE_NO_DRIVER_CANCEL_AFTER_MS = 15 * 60 * 1000; // بعد 15 دقيقة دون سائق: إلغاء + إرجاع المبلغ
+const CHAIN_MAX_REMAINING_MINUTES = 6; // أقصى زمن متبقٍ لإنهاء الرحلة الحالية لقبول سلسلة
+const CHAIN_OFFER_TIMEOUT_MS = 15 * 1000; // مهلة عد تنازلي لعرض السلسلة
+const CHAIN_SERVER_TIMEOUT_MS = CHAIN_OFFER_TIMEOUT_MS + 5000; // مهلة الخادم أطول قليلاً
 const SCHEDULED_STAGE3_POSTAL_PREFIX_LEN = 4;
 const SCHEDULED_STAGE3_FALLBACK_DISTANCE_PENALTY = 9999;
 const SCHEDULED_MAX_ETA_MINUTES = 30;
@@ -229,6 +250,42 @@ function isDriverInActiveOffer(driverId) {
     }
   }
   return false;
+}
+
+function isDriverInPendingProposal(driverId) {
+  if (!global.proposalPending?.size) return false;
+  for (const pending of global.proposalPending.values()) {
+    if (pending.driverId === driverId) return true;
+  }
+  return false;
+}
+
+function getPendingProposalDriverIds() {
+  const ids = new Set();
+  if (global.proposalPending?.size) {
+    for (const pending of global.proposalPending.values()) {
+      if (pending.driverId != null) ids.add(pending.driverId);
+    }
+  }
+  return ids;
+}
+
+function isDriverInPendingChain(driverId) {
+  if (!global.chainPending?.size) return false;
+  for (const pending of global.chainPending.values()) {
+    if (pending.driverId === driverId) return true;
+  }
+  return false;
+}
+
+function getPendingChainDriverIds() {
+  const ids = new Set();
+  if (global.chainPending?.size) {
+    for (const pending of global.chainPending.values()) {
+      if (pending.driverId != null) ids.add(pending.driverId);
+    }
+  }
+  return ids;
 }
 
 function getScheduledOfferExpiryMs(offerState) {
@@ -555,9 +612,11 @@ async function getAvailableVehiclesForRide(ride) {
       return [];
     }
 
-    // Get excluded driver IDs (rejected for this ride)
+    // Get excluded driver IDs (rejected for this ride + drivers busy with a pending proposal)
     const rejectedDrivers = global.rejectedRides?.get(ride.id) || new Set();
-    const excludedDriverIds = Array.from(rejectedDrivers);
+    const excludedDriverIds = Array.from(
+      new Set([...rejectedDrivers, ...getPendingProposalDriverIds()])
+    );
 
     const response = await fetch(`http://localhost:3000/api/vehicle-selection`, {
       method: 'POST',
@@ -2544,6 +2603,7 @@ async function dispatchScheduledRide(ride, minutesToPickup) {
       if (driver.bannedUntil && driver.bannedUntil > now) continue;
       if (!connectedDrivers.has(candidateId)) continue;
       if (isDriverInActiveOffer(candidateId)) continue;
+      if (isDriverInPendingProposal(candidateId)) continue;
 
       selectedDriver = candidateId;
       selectedDriverInfo = driver;
@@ -3045,6 +3105,37 @@ async function cancelRideWithRefund(ride, options = {}) {
     global.activeOffers.delete(ride.id);
   }
 
+  if (global.proposalPending?.has?.(ride.id)) {
+    const pendingProposal = global.proposalPending.get(ride.id);
+    if (pendingProposal?.timeoutId) clearTimeout(pendingProposal.timeoutId);
+    const proposalDriverId = pendingProposal?.driverId;
+    global.proposalPending.delete(ride.id);
+    if (io && proposalDriverId) {
+      io.to(`driver_${proposalDriverId}`).emit('rideProposalCancelled', { rideId: ride.id, reason });
+    }
+  }
+
+  if (global.chainPending?.has?.(ride.id)) {
+    const pendingChain = global.chainPending.get(ride.id);
+    if (pendingChain?.timeoutId) clearTimeout(pendingChain.timeoutId);
+    const chainDriverId = pendingChain?.driverId;
+    global.chainPending.delete(ride.id);
+    if (io && chainDriverId) {
+      io.to(`driver_${chainDriverId}`).emit('chainRideOfferCancelled', { rideId: ride.id, reason });
+    }
+  }
+
+  // If this ride was queued to a busy driver, release their queuedRideId.
+  if (ride.driverId && String(ride.status || '').toUpperCase() === 'QUEUED') {
+    await prisma.comDriver.updateMany({
+      where: { id: ride.driverId, queuedRideId: ride.id },
+      data: { queuedRideId: null }
+    }).catch(() => {});
+    if (io) {
+      io.to(`driver_${ride.driverId}`).emit('chainRideCancelled', { rideId: ride.id, reason });
+    }
+  }
+
   if (global.rejectedRides?.has?.(ride.id)) {
     global.rejectedRides.delete(ride.id);
   }
@@ -3120,6 +3211,24 @@ async function cancelRideWithRefund(ride, options = {}) {
       console.error(`[mail] Failed to send cancellation email for ride ${ride.id}:`, emailError);
     }
   }
+
+  // Send a WhatsApp apology/confirmation if the customer has a phone number.
+  try {
+    const userForWa = await prisma.user.findUnique({
+      where: { id: ride.userId },
+      select: { phone: true, language: true }
+    });
+    if (userForWa?.phone) {
+      const rawLang = String(userForWa.language || 'dk').toLowerCase();
+      const lang = rawLang === 'ar' ? 'ar' : rawLang === 'en' ? 'en' : 'dk';
+      const waMsg = MSG.noDriverCancellation[lang]
+        ? MSG.noDriverCancellation[lang](ride.id)
+        : MSG.noDriverCancellation.en(ride.id);
+      await sendWAText(userForWa.phone, waMsg);
+    }
+  } catch (waError) {
+    console.error(`[wa] Failed to send no-driver cancellation message for ride ${ride.id}:`, waError);
+  }
 }
 
 // Function to auto-assign ride to the closest available driver
@@ -3181,6 +3290,12 @@ async function autoAssignRide(ride, vehicleInfo) {
         if (isDriverInActiveOffer(driver.driverId)) {
           // (removed verbose log)
           // original: console.log(`Skipping driver ${driver.driverId} - already has active offer`);
+          continue;
+        }
+
+        if (isDriverInPendingProposal(driver.driverId)) {
+          // (removed verbose log)
+          // original: console.log(`Skipping driver ${driver.driverId} - has a pending open proposal`);
           continue;
         }
 
@@ -3350,6 +3465,400 @@ async function reassignRide(rideId) {
     }
   } catch (error) {
     console.error(`Error reassigning ride ${rideId}:`, error);
+  }
+}
+
+// === Phase 2 (relaxed-preference proposals) & Phase 3 (open-to-all rides) ===
+
+function buildOpenRidePayload(ride) {
+  return {
+    id: ride.id,
+    pickupAddress: ride.pickupAddress,
+    stopAddress: ride.stopAddress || null,
+    dropoffAddress: ride.dropoffAddress,
+    price: ride.price,
+    distanceKm: ride.distanceKm,
+    durationMin: ride.durationMin || null,
+    riderName: ride.riderName,
+    startLatLon: ride.startLatLon,
+    stopLatLon: ride.stopLatLon || null,
+    endLatLon: ride.endLatLon,
+    vehicleTypeId: ride.vehicleTypeId,
+    paymentMethod: ride.paymentMethod,
+    createdAt: ride.createdAt
+  };
+}
+
+async function loadRideForProposal(rideId) {
+  return prisma.ride.findUnique({
+    where: { id: Number(rideId) },
+    select: {
+      id: true, status: true, driverId: true, scheduled: true, createdAt: true, openToAll: true,
+      pickupAddress: true, stopAddress: true, dropoffAddress: true,
+      price: true, distanceKm: true, durationMin: true, riderName: true,
+      startLatLon: true, stopLatLon: true, endLatLon: true,
+      vehicleTypeId: true, paymentMethod: true
+    }
+  });
+}
+
+async function getRelaxedProposalCandidates(ride) {
+  if (!ride?.startLatLon) return [];
+  const rejectedDrivers = global.rejectedRides?.get(ride.id) || new Set();
+  const excludedDriverIds = Array.from(
+    new Set([...rejectedDrivers, ...getPendingProposalDriverIds()])
+  );
+
+  let response;
+  try {
+    response = await fetch('http://localhost:3000/api/vehicle-selection', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-internal-api-key': getInternalApiKey()
+      },
+      body: JSON.stringify({
+        pickupLat: ride.startLatLon.lat,
+        pickupLon: ride.startLatLon.lon,
+        vehicleTypeId: ride.vehicleTypeId,
+        maxVehicles: 10,
+        excludedDriverIds,
+        relaxedPreference: true,
+        relaxMinutes: IMMEDIATE_PHASE2_PREF_RELAX_MINUTES,
+        relaxKm: IMMEDIATE_PHASE2_PREF_RELAX_KM
+      })
+    });
+  } catch (error) {
+    console.error(`Error requesting relaxed candidates for ride ${ride.id}:`, error);
+    return [];
+  }
+
+  if (!response.ok) return [];
+  const data = await response.json();
+  const scores = Array.isArray(data?.scores) ? data.scores : [];
+  return scores
+    .map((s) => ({
+      driverId: Number(s.driverId),
+      distanceKm: Number(s.distanceKm),
+      etaMinutes: Number(s.etaMinutes)
+    }))
+    .filter((s) => Number.isFinite(s.driverId) && s.driverId > 0);
+}
+
+async function processRelaxedProposal(ride) {
+  if (!ride || ride.scheduled || ride.driverId || ride.status !== 'CONFIRMED') return;
+  if (global.proposalPending?.has(ride.id)) return;
+  if (global.activeOffers?.has(ride.id)) return; // a normal ride offer is still pending
+
+  const elapsedMs = Date.now() - new Date(ride.createdAt).getTime();
+  if (elapsedMs < IMMEDIATE_PHASE1_DURATION_MS || elapsedMs >= IMMEDIATE_OPEN_TO_ALL_AFTER_MS) return;
+
+  const candidates = await getRelaxedProposalCandidates(ride);
+  if (!candidates.length) return false;
+
+  for (const target of candidates) {
+    const driver = await prisma.comDriver.findUnique({
+      where: { id: target.driverId },
+      select: { id: true, currentRideId: true, isOnline: true, isBusy: true, bannedUntil: true }
+    });
+    if (!driver || driver.currentRideId !== null || !driver.isOnline || driver.isBusy) continue;
+    if (driver.bannedUntil && driver.bannedUntil > new Date()) continue;
+    if (isDriverInActiveOffer(target.driverId)) continue;
+    if (isDriverInPendingProposal(target.driverId)) continue;
+    if (!connectedDrivers.has(target.driverId)) continue;
+
+    global.proposalPending.set(ride.id, {
+      driverId: target.driverId,
+      startedAt: Date.now(),
+      timeoutId: null
+    });
+
+    const io = global.io;
+    if (io) {
+      io.to(`driver_${target.driverId}`).emit('rideProposal', {
+        type: 'openProposal',
+        rideId: ride.id,
+        rideData: {
+          id: ride.id,
+          pickupAddress: ride.pickupAddress,
+          dropoffAddress: ride.dropoffAddress,
+          price: ride.price,
+          distanceKm: ride.distanceKm,
+          riderName: ride.riderName,
+          startLatLon: ride.startLatLon,
+          endLatLon: ride.endLatLon,
+          vehicleTypeId: ride.vehicleTypeId,
+          paymentMethod: ride.paymentMethod
+        },
+        distanceKm: Number(target.distanceKm || 0),
+        etaMinutes: Number(target.etaMinutes || 0),
+        timestamp: Date.now(),
+        timeoutMs: IMMEDIATE_PHASE2_OFFER_TIMEOUT_MS
+      });
+
+      try {
+        await sendPushToDriver(target.driverId, 'Ride available nearby', `Pickup: ${ride.pickupAddress}`, {
+          type: 'openProposal',
+          rideId: ride.id
+        });
+      } catch (pushError) {
+        console.error(`Error sending proposal push to driver ${target.driverId}:`, pushError);
+      }
+    }
+
+    const timeoutId = setTimeout(async () => {
+      const pending = global.proposalPending?.get(ride.id);
+      if (!pending || pending.driverId !== target.driverId) return;
+      global.proposalPending.delete(ride.id);
+      const io2 = global.io;
+      io2?.to(`driver_${target.driverId}`).emit('rideProposalTimeout', { rideId: ride.id });
+      if (!global.rejectedRides.has(ride.id)) global.rejectedRides.set(ride.id, new Set());
+      global.rejectedRides.get(ride.id).add(target.driverId);
+      setTimeout(() => {
+        if (global.rejectedRides.has(ride.id)) {
+          global.rejectedRides.get(ride.id).delete(target.driverId);
+          if (global.rejectedRides.get(ride.id).size === 0) global.rejectedRides.delete(ride.id);
+        }
+      }, 30000);
+      const freshRide = await loadRideForProposal(ride.id);
+      if (freshRide) processRelaxedProposal(freshRide).catch(() => {});
+    }, IMMEDIATE_PHASE2_SERVER_TIMEOUT_MS);
+
+    const pending = global.proposalPending.get(ride.id);
+    if (pending) pending.timeoutId = timeoutId;
+    return true;
+  }
+  return false;
+}
+
+// === Chain rides: offer a new immediate ride to a busy driver finishing their current ride ===
+
+async function canDriverFitChainInShift(driverId, totalExtraMinutes, now = new Date()) {
+  try {
+    const shift = await prisma.driversvagt.findFirst({
+      where: { drId: driverId, endVagt: { gte: now } },
+      orderBy: { startVagt: 'desc' },
+      select: { startVagt: true, endVagt: true }
+    });
+    const finishTime = new Date(now.getTime() + totalExtraMinutes * 60000);
+    if (shift?.endVagt) {
+      return finishTime.getTime() <= new Date(shift.endVagt).getTime();
+    }
+    if (shift?.startVagt) {
+      return (finishTime.getTime() - new Date(shift.startVagt).getTime()) <= SHIFT_WARNING_THRESHOLD_HOURS * 3600000;
+    }
+    return true;
+  } catch (error) {
+    console.error(`Error checking shift window for chain driver ${driverId}:`, error);
+    return true;
+  }
+}
+
+async function findChainCandidates(ride) {
+  if (!ride?.startLatLon) return [];
+  const now = new Date();
+
+  const busyDrivers = await prisma.comDriver.findMany({
+    where: {
+      isBusy: true,
+      isOnline: true,
+      currentRideId: { not: null },
+      queuedRideId: null
+    },
+    select: { id: true, currentRideId: true }
+  });
+  if (!busyDrivers.length) return [];
+
+  const candidates = [];
+  const pendingChain = getPendingChainDriverIds();
+  const pendingProposal = getPendingProposalDriverIds();
+  const pickupLat = typeof ride.startLatLon === 'object' ? (ride.startLatLon.lat ?? ride.startLatLon[0]) : ride.startLatLon[0];
+  const pickupLon = typeof ride.startLatLon === 'object' ? (ride.startLatLon.lon ?? ride.startLatLon[1]) : ride.startLatLon[1];
+  if (pickupLat == null || pickupLon == null) return [];
+
+  for (const driver of busyDrivers) {
+    if (pendingChain.has(driver.id) || pendingProposal.has(driver.id)) continue;
+    if (isDriverInActiveOffer(driver.id)) continue;
+    if (!connectedDrivers.has(driver.id)) continue;
+
+    const driverLocation = connectedDrivers.get(driver.id)?.location;
+    if (!driverLocation?.lat || !driverLocation?.lng) continue;
+
+    const currentRide = await prisma.ride.findUnique({
+      where: { id: driver.currentRideId },
+      select: { id: true, status: true, endLatLon: true, scheduled: true }
+    });
+    if (!currentRide || !currentRide.endLatLon) continue;
+    if (!['DISPATCHED', 'ONGOING', 'IN_PROGRESS', 'PICKED_UP'].includes(String(currentRide.status || '').toUpperCase())) continue;
+
+    const endLatLon = currentRide.endLatLon;
+    const endLat = typeof endLatLon === 'object' ? (endLatLon.lat ?? endLatLon[0]) : endLatLon[0];
+    const endLon = typeof endLatLon === 'object' ? (endLatLon.lon ?? endLatLon[1]) : endLatLon[1];
+    if (endLat == null || endLon == null) continue;
+
+    // Step 1: remaining time to finish the current ride must be < CHAIN_MAX_REMAINING_MINUTES.
+    const remainingEta = await calculateETA(driverLocation, endLat, endLon);
+    const remainingMinutes = Number(remainingEta?.timeMinutes ?? NaN);
+    if (!Number.isFinite(remainingMinutes) || remainingMinutes < 0) continue;
+    if (remainingMinutes >= CHAIN_MAX_REMAINING_MINUTES) continue;
+
+    // Step 2: distance/time from current dropoff to new pickup vs driver preferences.
+    const chainDistanceKm = calculateDistanceKm(endLat, endLon, pickupLat, pickupLon);
+    const chainEtaMinutes = estimateEtaMinutesFromDistance(chainDistanceKm);
+
+    const prefs = await getDriverRidePreferences(driver.id);
+    if (prefs) {
+      if (prefs.minTimeMinutes > 0 && chainEtaMinutes > prefs.minTimeMinutes) continue;
+      if (prefs.minDistanceKm > 0 && chainDistanceKm > prefs.minDistanceKm) continue;
+    }
+
+    // Shift check: finish current + travel + deliver new must fit in the shift.
+    const newRideDuration = getRideDurationMinutes(ride);
+    const totalExtraMinutes = remainingMinutes + chainEtaMinutes + newRideDuration;
+    const shiftOk = await canDriverFitChainInShift(driver.id, totalExtraMinutes, now);
+    if (!shiftOk) continue;
+
+    candidates.push({
+      driverId: driver.id,
+      currentRideId: currentRide.id,
+      remainingMinutes,
+      chainDistanceKm,
+      chainEtaMinutes,
+      totalExtraMinutes
+    });
+  }
+
+  candidates.sort((a, b) => (a.remainingMinutes + a.chainEtaMinutes) - (b.remainingMinutes + b.chainEtaMinutes));
+  return candidates;
+}
+
+async function processChainOffer(ride) {
+  if (!ride || ride.scheduled || ride.driverId || ride.status !== 'CONFIRMED') return false;
+  if (global.chainPending?.has(ride.id)) return false;
+  if (global.proposalPending?.has(ride.id)) return false;
+  if (global.activeOffers?.has(ride.id)) return false;
+
+  const elapsedMs = Date.now() - new Date(ride.createdAt).getTime();
+  if (elapsedMs < 0 || elapsedMs >= IMMEDIATE_OPEN_TO_ALL_AFTER_MS) return false;
+
+  const candidates = await findChainCandidates(ride);
+  if (!candidates.length) return false;
+
+  for (const target of candidates) {
+    const driver = await prisma.comDriver.findUnique({
+      where: { id: target.driverId },
+      select: { id: true, currentRideId: true, isOnline: true, isBusy: true, queuedRideId: true, bannedUntil: true }
+    });
+    if (!driver || !driver.isBusy || !driver.isOnline || !driver.currentRideId || driver.queuedRideId !== null) continue;
+    if (driver.bannedUntil && driver.bannedUntil > new Date()) continue;
+    if (isDriverInPendingChain(target.driverId) || isDriverInPendingProposal(target.driverId) || isDriverInActiveOffer(target.driverId)) continue;
+    if (!connectedDrivers.has(target.driverId)) continue;
+
+    global.chainPending.set(ride.id, {
+      driverId: target.driverId,
+      currentRideId: target.currentRideId,
+      startedAt: Date.now(),
+      timeoutId: null
+    });
+
+    const io = global.io;
+    if (io) {
+      io.to(`driver_${target.driverId}`).emit('chainRideOffer', {
+        type: 'chain',
+        rideId: ride.id,
+        rideData: {
+          id: ride.id,
+          pickupAddress: ride.pickupAddress,
+          dropoffAddress: ride.dropoffAddress,
+          price: ride.price,
+          distanceKm: ride.distanceKm,
+          riderName: ride.riderName,
+          startLatLon: ride.startLatLon,
+          endLatLon: ride.endLatLon,
+          vehicleTypeId: ride.vehicleTypeId,
+          paymentMethod: ride.paymentMethod
+        },
+        currentRideId: target.currentRideId,
+        remainingMinutes: Number(target.remainingMinutes || 0),
+        pickupEtaMinutes: Number(target.chainEtaMinutes || 0),
+        pickupDistanceKm: Number(target.chainDistanceKm || 0),
+        timestamp: Date.now(),
+        timeoutMs: CHAIN_OFFER_TIMEOUT_MS
+      });
+
+      try {
+        await sendPushToDriver(target.driverId, 'Next ride available', `After your current ride: ${ride.pickupAddress}`, {
+          type: 'chainRideOffer',
+          rideId: ride.id
+        });
+      } catch (pushError) {
+        console.error(`Error sending chain push to driver ${target.driverId}:`, pushError);
+      }
+    }
+
+    const timeoutId = setTimeout(async () => {
+      const pending = global.chainPending?.get(ride.id);
+      if (!pending || pending.driverId !== target.driverId) return;
+      global.chainPending.delete(ride.id);
+      const io2 = global.io;
+      io2?.to(`driver_${target.driverId}`).emit('chainRideOfferTimeout', { rideId: ride.id });
+      if (!global.rejectedRides.has(ride.id)) global.rejectedRides.set(ride.id, new Set());
+      global.rejectedRides.get(ride.id).add(target.driverId);
+      setTimeout(() => {
+        if (global.rejectedRides.has(ride.id)) {
+          global.rejectedRides.get(ride.id).delete(target.driverId);
+          if (global.rejectedRides.get(ride.id).size === 0) global.rejectedRides.delete(ride.id);
+        }
+      }, 30000);
+      const freshRide = await loadRideForProposal(ride.id);
+      if (freshRide) processChainOffer(freshRide).catch(() => {});
+    }, CHAIN_SERVER_TIMEOUT_MS);
+
+    const pending = global.chainPending.get(ride.id);
+    if (pending) pending.timeoutId = timeoutId;
+    return true;
+  }
+  return false;
+}
+
+async function openRideToAllDrivers(ride) {
+  if (!ride || ride.scheduled || ride.driverId || ride.status !== 'CONFIRMED') return;
+  const updated = await prisma.ride.updateMany({
+    where: { id: ride.id, status: 'CONFIRMED', driverId: null, openToAll: false },
+    data: { openToAll: true }
+  });
+  if (updated.count > 0) {
+    await emitOpenRidesUpdate();
+  }
+}
+
+async function emitOpenRidesUpdate() {
+  const io = global.io;
+  if (!io) return;
+
+  const openRides = await prisma.ride.findMany({
+    where: {
+      openToAll: true,
+      driverId: null,
+      status: 'CONFIRMED',
+      scheduled: false
+    },
+    select: {
+      id: true, pickupAddress: true, stopAddress: true, dropoffAddress: true,
+      price: true, distanceKm: true, durationMin: true, riderName: true,
+      startLatLon: true, stopLatLon: true, endLatLon: true,
+      vehicleTypeId: true, paymentMethod: true, createdAt: true
+    },
+    orderBy: { createdAt: 'asc' }
+  });
+
+  const payload = {
+    openRidesCount: openRides.length,
+    openRides: openRides.map(buildOpenRidePayload)
+  };
+
+  for (const driverId of connectedDrivers.keys()) {
+    io.to(`driver_${driverId}`).emit('openRidesUpdate', payload);
   }
 }
 
@@ -3636,6 +4145,7 @@ async function checkForNewRides() {
         driverId: true,
         car: true,
         driverQueue: true,
+        openToAll: true,
         user: {
           select: {
             id: true,
@@ -3824,6 +4334,31 @@ async function checkForNewRides() {
         }
       }
 
+      // Immediate-ride phase progression: 0-3min normal search, 3-6min relaxed
+      // proposals, 6-15min open to all drivers, >15min cancel + refund.
+      // During the first 6 minutes a busy driver finishing their current ride
+      // soon can also be offered the ride as a "chain" (next ride).
+      if (!ride.scheduled) {
+        const elapsedMs = now.getTime() - new Date(ride.createdAt).getTime();
+        if (elapsedMs >= IMMEDIATE_NO_DRIVER_CANCEL_AFTER_MS) {
+          await cancelRideWithRefund(ride, { reason: 'No driver found within 15 minutes' });
+          continue;
+        }
+        if (ride.openToAll) {
+          // Already exposed to all drivers; wait for a driver to accept it.
+          continue;
+        }
+        if (elapsedMs >= IMMEDIATE_OPEN_TO_ALL_AFTER_MS) {
+          await openRideToAllDrivers(ride);
+          continue;
+        }
+        if (elapsedMs >= IMMEDIATE_PHASE1_DURATION_MS) {
+          const offered = await processRelaxedProposal(ride);
+          if (!offered) await processChainOffer(ride);
+          continue;
+        }
+      }
+
       // Check if this ride has an active offer or has been offered to any driver
       if (global.activeOffers.has(ride.id)) {
         // (removed verbose log)
@@ -3912,6 +4447,10 @@ async function checkForNewRides() {
             // (removed verbose log)
             // original: console.log(`No vehicles available for scheduled ride ${ride.id} (${minutesToPickup} min) - canceling`);
             await cancelRideWithRefund(ride, { reason: 'No vehicles available for scheduled ride' });
+          } else if (!ride.scheduled) {
+            // No idle car found during the first 6 minutes: try chaining to a
+            // busy driver who is about to finish their current ride.
+            await processChainOffer(ride);
           } else {
               // (removed verbose log)
               // original: console.log(`Ride ${ride.id} has not been offered to any driver yet (no vehicles available)`);
@@ -4342,6 +4881,79 @@ app.prepare().then(() => {
       }
     });
 
+    socket.on('acceptChainRide', async (data) => {
+      const driverId = Number(socket.data?.driverId);
+      if (!Number.isFinite(driverId) || driverId <= 0) {
+        socket.emit('chainAcceptFailed', { rideId: data?.rideId, reason: 'Unauthorized driver' });
+        return;
+      }
+
+      const pending = global.chainPending?.get(data?.rideId);
+      if (!pending || pending.driverId !== driverId) {
+        socket.emit('chainAcceptFailed', { rideId: data?.rideId, reason: 'Offer expired or not for this driver' });
+        return;
+      }
+
+      if (pending.timeoutId) clearTimeout(pending.timeoutId);
+      global.chainPending.delete(data.rideId);
+
+      try {
+        const driver = await prisma.comDriver.findUnique({
+          where: { id: driverId },
+          select: { id: true, currentRideId: true, isBusy: true, isOnline: true, queuedRideId: true, drFname: true, drLname: true, drPhone: true }
+        });
+        if (!driver || !driver.isBusy || !driver.isOnline || !driver.currentRideId || driver.queuedRideId !== null) {
+          socket.emit('chainAcceptFailed', { rideId: data.rideId, reason: 'Driver no longer available' });
+          return;
+        }
+
+        const now = new Date();
+        const claimed = await prisma.ride.updateMany({
+          where: { id: data.rideId, status: 'CONFIRMED', driverId: null },
+          data: {
+            status: 'QUEUED',
+            driverId,
+            chainFromRideId: driver.currentRideId,
+            queuedAt: now,
+            openToAll: false
+          }
+        });
+        if (claimed.count === 0) {
+          socket.emit('chainAcceptFailed', { rideId: data.rideId, reason: 'Ride no longer available' });
+          return;
+        }
+
+        await prisma.comDriver.update({
+          where: { id: driverId },
+          data: { queuedRideId: data.rideId }
+        });
+
+        socket.emit('chainAccepted', { rideId: data.rideId });
+
+        // Notify the customer that a driver is assigned (finishing current ride first).
+        try {
+          const rideForNotif = await prisma.ride.findUnique({
+            where: { id: data.rideId },
+            select: { id: true, pickupAddress: true, dropoffAddress: true, userId: true }
+          });
+          if (rideForNotif) {
+            const user = await prisma.user.findUnique({ where: { id: rideForNotif.userId }, select: { phone: true } });
+            const driverName = `${driver.drFname || ''} ${driver.drLname || ''}`.trim() || 'Driver';
+            const driverPhoneText = driver.drPhone ? `\n📞 ${driver.drPhone}` : '';
+            if (user?.phone) {
+              const msg = `🚕 *Driver assigned!*\n\nDriver: ${driverName}${driverPhoneText}\n📋 Ride #${rideForNotif.id}\n📍 ${rideForNotif.pickupAddress} → ${rideForNotif.dropoffAddress}\n\nYour driver is finishing their current ride and will then head to you.`;
+              sendWAText(user.phone, msg).catch(() => {});
+            }
+          }
+        } catch (notifError) {
+          console.error(`Error notifying customer for chain ride ${data.rideId}:`, notifError);
+        }
+      } catch (error) {
+        console.error(`Error accepting chain ride ${data.rideId}:`, error);
+        socket.emit('chainAcceptFailed', { rideId: data.rideId, reason: 'Internal error' });
+      }
+    });
+
     socket.on('acceptRide', async (data) => {
       const authDriverId = Number(socket.data?.driverId);
       const requestedDriverId = Number(data?.driverId);
@@ -4528,7 +5140,8 @@ app.prepare().then(() => {
                 driverId,
                 car: driver.car || null,
                 status: 'DISPATCHED',
-                acceptedAt: txNow
+                acceptedAt: txNow,
+                openToAll: false
               }
             });
 
@@ -4566,6 +5179,15 @@ app.prepare().then(() => {
 
         // Clear active offer
         global.activeOffers.delete(data.rideId);
+
+        // Clear any pending phase-2 proposal for this ride
+        if (global.proposalPending?.has(data.rideId)) {
+          const pendingProposal = global.proposalPending.get(data.rideId);
+          if (pendingProposal?.timeoutId) clearTimeout(pendingProposal.timeoutId);
+          global.proposalPending.delete(data.rideId);
+        }
+        // Refresh open rides for other drivers (in case this was an open ride)
+        emitOpenRidesUpdate().catch(() => {});
 
         // Clear pickup proximity sent
         const proximityKey = `${data.rideId}_${driverId}`;
@@ -4610,7 +5232,7 @@ app.prepare().then(() => {
         try {
           const rideForNotif = await prisma.ride.findUnique({
             where: { id: data.rideId },
-            select: { id: true, pickupAddress: true, dropoffAddress: true, userId: true, startLatLon: true, createdAt: true },
+            select: { id: true, pickupAddress: true, dropoffAddress: true, userId: true, startLatLon: true, createdAt: true, acceptedAt: true },
           });
           // (removed verbose log)
           // original: console.log(`[WA Notify] rideForNotif found:`, !!rideForNotif, 'userId:', rideForNotif?.userId);
@@ -4625,8 +5247,9 @@ app.prepare().then(() => {
               const driverName = `${driver.drFname || ''} ${driver.drLname || ''}`.trim() || 'Driver';
               const carInfo = driver.car || 'N/A';
 
-              // Calculate ETA
+              // Calculate ETA and distance from the driver to the pickup point
               let etaMinutes = 0;
+              let etaDistanceKm = null;
               const driverLocation = connectedDrivers.get(driverId)?.location;
               if (driverLocation && rideForNotif.startLatLon) {
                 try {
@@ -4637,18 +5260,23 @@ app.prepare().then(() => {
                   );
                   if (eta && Number.isFinite(eta.timeMinutes)) {
                     etaMinutes = Math.round(eta.timeMinutes);
+                    etaDistanceKm = Number.isFinite(Number(eta.distanceKm)) ? Number(eta.distanceKm) : null;
                   }
                 } catch {}
               }
 
               const etaText = etaMinutes > 0 ? `\n⏱ ETA: ~${etaMinutes} min` : '';
+              const distanceText = etaDistanceKm != null
+                ? `\n📍 Distance: ~${Math.round(etaDistanceKm * 10) / 10} km away`
+                : '';
               const driverPhoneText = driver.drPhone ? `\n📞 ${driver.drPhone}` : '';
-              const msg = `🚕 *Driver assigned!*\n\nDriver: ${driverName}\nCar: ${carInfo}${etaText}${driverPhoneText}\n📋 Ride #${rideForNotif.id}\n📍 ${rideForNotif.pickupAddress} → ${rideForNotif.dropoffAddress}\n\nThe driver is on the way.`;
+              const msg = `🚕 *Driver assigned!*\n\nDriver: ${driverName}\nCar: ${carInfo}${etaText}${distanceText}${driverPhoneText}\n📋 Ride #${rideForNotif.id}\n📍 ${rideForNotif.pickupAddress} → ${rideForNotif.dropoffAddress}\n\nThe driver is on the way.`;
 
-              // Within 3 minutes of booking the rider can still cancel from here;
-              // otherwise include the support phone number instead.
-              const withinCancelWindow = rideForNotif.createdAt
-                ? (Date.now() - new Date(rideForNotif.createdAt).getTime()) / 1000 <= 180
+              // The rider can cancel within 3 minutes of the driver accepting the
+              // ride (not of booking). Since acceptance just happened, show the
+              // cancel button now; otherwise include the support phone number.
+              const withinCancelWindow = rideForNotif.acceptedAt
+                ? (Date.now() - new Date(rideForNotif.acceptedAt).getTime()) / 1000 <= 180
                 : false;
 
               if (withinCancelWindow) {
@@ -4726,6 +5354,54 @@ app.prepare().then(() => {
       }
 
       const driverId = authDriverId;
+
+      // Phase-2 proposal rejection is a soft "no": no ban, just advance to the
+      // next relaxed candidate.
+      if (global.proposalPending?.has(data.rideId)) {
+        const pendingProposal = global.proposalPending.get(data.rideId);
+        if (pendingProposal?.driverId === driverId) {
+          if (pendingProposal?.timeoutId) clearTimeout(pendingProposal.timeoutId);
+          global.proposalPending.delete(data.rideId);
+          if (!global.rejectedRides.has(data.rideId)) global.rejectedRides.set(data.rideId, new Set());
+          global.rejectedRides.get(data.rideId).add(driverId);
+          setTimeout(() => {
+            if (global.rejectedRides.has(data.rideId)) {
+              global.rejectedRides.get(data.rideId).delete(driverId);
+              if (global.rejectedRides.get(data.rideId).size === 0) global.rejectedRides.delete(data.rideId);
+            }
+          }, 30000);
+          socket.emit('rideProposalRejected', { rideId: data.rideId });
+          setTimeout(async () => {
+            const freshRide = await loadRideForProposal(data.rideId);
+            if (freshRide) processRelaxedProposal(freshRide).catch(() => {});
+          }, 1000);
+        }
+        return;
+      }
+
+      // Chain offer rejection is a soft "no": no ban, just advance to the next
+      // busy-driver candidate.
+      if (global.chainPending?.has(data.rideId)) {
+        const pendingChain = global.chainPending.get(data.rideId);
+        if (pendingChain?.driverId === driverId) {
+          if (pendingChain?.timeoutId) clearTimeout(pendingChain.timeoutId);
+          global.chainPending.delete(data.rideId);
+          if (!global.rejectedRides.has(data.rideId)) global.rejectedRides.set(data.rideId, new Set());
+          global.rejectedRides.get(data.rideId).add(driverId);
+          setTimeout(() => {
+            if (global.rejectedRides.has(data.rideId)) {
+              global.rejectedRides.get(data.rideId).delete(driverId);
+              if (global.rejectedRides.get(data.rideId).size === 0) global.rejectedRides.delete(data.rideId);
+            }
+          }, 30000);
+          socket.emit('chainRideOfferRejected', { rideId: data.rideId });
+          setTimeout(async () => {
+            const freshRide = await loadRideForProposal(data.rideId);
+            if (freshRide) processChainOffer(freshRide).catch(() => {});
+          }, 1000);
+        }
+        return;
+      }
 
       // (removed verbose log)
       // original: console.log(`Driver ${driverId} rejected ride ${data.rideId}`);
@@ -4850,6 +5526,52 @@ app.prepare().then(() => {
       }
 
       const driverId = authDriverId;
+
+      // Phase-2 proposal timeout is a soft "no": no ban, just advance.
+      if (global.proposalPending?.has(data.rideId)) {
+        const pendingProposal = global.proposalPending.get(data.rideId);
+        if (pendingProposal?.driverId === driverId) {
+          if (pendingProposal?.timeoutId) clearTimeout(pendingProposal.timeoutId);
+          global.proposalPending.delete(data.rideId);
+          if (!global.rejectedRides.has(data.rideId)) global.rejectedRides.set(data.rideId, new Set());
+          global.rejectedRides.get(data.rideId).add(driverId);
+          setTimeout(() => {
+            if (global.rejectedRides.has(data.rideId)) {
+              global.rejectedRides.get(data.rideId).delete(driverId);
+              if (global.rejectedRides.get(data.rideId).size === 0) global.rejectedRides.delete(data.rideId);
+            }
+          }, 30000);
+          socket.emit('rideProposalTimeout', { rideId: data.rideId });
+          setTimeout(async () => {
+            const freshRide = await loadRideForProposal(data.rideId);
+            if (freshRide) processRelaxedProposal(freshRide).catch(() => {});
+          }, 1000);
+        }
+        return;
+      }
+
+      // Chain offer timeout is a soft "no": no ban, just advance.
+      if (global.chainPending?.has(data.rideId)) {
+        const pendingChain = global.chainPending.get(data.rideId);
+        if (pendingChain?.driverId === driverId) {
+          if (pendingChain?.timeoutId) clearTimeout(pendingChain.timeoutId);
+          global.chainPending.delete(data.rideId);
+          if (!global.rejectedRides.has(data.rideId)) global.rejectedRides.set(data.rideId, new Set());
+          global.rejectedRides.get(data.rideId).add(driverId);
+          setTimeout(() => {
+            if (global.rejectedRides.has(data.rideId)) {
+              global.rejectedRides.get(data.rideId).delete(driverId);
+              if (global.rejectedRides.get(data.rideId).size === 0) global.rejectedRides.delete(data.rideId);
+            }
+          }, 30000);
+          socket.emit('chainRideOfferTimeout', { rideId: data.rideId });
+          setTimeout(async () => {
+            const freshRide = await loadRideForProposal(data.rideId);
+            if (freshRide) processChainOffer(freshRide).catch(() => {});
+          }, 1000);
+        }
+        return;
+      }
 
       // (removed verbose log)
       // original: console.log(`Driver ${driverId} timed out on ride ${data.rideId}`);
@@ -4997,6 +5719,30 @@ app.prepare().then(() => {
             clearedRideIds.forEach((rideId) => {
               setTimeout(() => reassignRide(rideId), 1000);
             });
+          }
+
+          // Clear any pending phase-2 proposal for this driver.
+          for (const [proposalRideId, pending] of global.proposalPending?.entries?.() || []) {
+            if (pending?.driverId === driverId) {
+              if (pending.timeoutId) clearTimeout(pending.timeoutId);
+              global.proposalPending.delete(proposalRideId);
+              setTimeout(async () => {
+                const freshRide = await loadRideForProposal(proposalRideId);
+                if (freshRide) processRelaxedProposal(freshRide).catch(() => {});
+              }, 1000);
+            }
+          }
+
+          // Clear any pending chain offer for this driver.
+          for (const [chainRideId, pending] of global.chainPending?.entries?.() || []) {
+            if (pending?.driverId === driverId) {
+              if (pending.timeoutId) clearTimeout(pending.timeoutId);
+              global.chainPending.delete(chainRideId);
+              setTimeout(async () => {
+                const freshRide = await loadRideForProposal(chainRideId);
+                if (freshRide) processChainOffer(freshRide).catch(() => {});
+              }, 1000);
+            }
           }
 
           try {

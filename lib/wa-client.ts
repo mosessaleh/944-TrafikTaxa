@@ -255,6 +255,7 @@ export async function sendWAFlow(
     headerText?: string;
     ctaText?: string;
     screenId?: string;
+    data?: Record<string, string>;
   },
 ): Promise<boolean> {
   const phone = validatePhone(to);
@@ -267,14 +268,19 @@ export async function sendWAFlow(
 
   const flowToken = `flow_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
+  const flowActionPayload: Record<string, unknown> = {
+    screen: options?.screenId || 'BOOKING',
+  };
+  if (options?.data && Object.keys(options.data).length > 0) {
+    flowActionPayload.data = options.data;
+  }
+
   const parameters: Record<string, unknown> = {
     flow_message_version: '3',
     flow_token: flowToken,
     flow_cta: (options?.ctaText || 'Continue').substring(0, 20),
     flow_action: 'navigate',
-    flow_action_payload: {
-      screen: options?.screenId || 'BOOKING',
-    },
+    flow_action_payload: flowActionPayload,
   };
 
   if (options?.flowId) {

@@ -1,5 +1,5 @@
 {
-  "version": "6.1",
+  "version": "7.0",
   "routing_model": {
     "BOOKING": []
   },
@@ -8,10 +8,20 @@
       "id": "BOOKING",
       "title": "Taxi Booking",
       "terminal": true,
-      "data": {},
+      "data": {
+        "passenger_name": { "type": "string", "__example__": "John Doe" }
+      },
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
+          {
+            "type": "TextInput",
+            "name": "passenger_name",
+            "label": "Passenger name",
+            "input-type": "text",
+            "required": true,
+            "init-value": "${data.passenger_name}"
+          },
           {
             "type": "TextInput",
             "name": "pickup",
@@ -46,12 +56,18 @@
             ]
           },
           {
-            "type": "TextInput",
-            "name": "scheduled_time",
-            "label": "Pickup date & time",
-            "input-type": "text",
-            "required": false,
-            "helper-text": "Only if scheduled. e.g. tomorrow 08:00"
+            "type": "If",
+            "condition": "${form.when} == 'schedule'",
+            "then": [
+              {
+                "type": "TextInput",
+                "name": "scheduled_time",
+                "label": "Pickup date & time",
+                "input-type": "text",
+                "required": false,
+                "helper-text": "e.g. tomorrow 08:00"
+              }
+            ]
           },
           {
             "type": "Dropdown",
@@ -96,6 +112,7 @@
             "on-click-action": {
               "name": "complete",
               "payload": {
+                "passenger_name": "${form.passenger_name}",
                 "pickup": "${form.pickup}",
                 "dropoff": "${form.dropoff}",
                 "stop": "${form.stop}",

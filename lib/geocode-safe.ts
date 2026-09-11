@@ -9,19 +9,26 @@ function badText(a: string){
   return false;
 }
 
-async function googleDistance(lat1:number, lon1:number, lat2:number, lon2:number){
+async function googleDistance(lat1:number, lon1:number, lat2:number, lon2:number, departureTime?: Date){
   const apiKey = process.env.GOOGLE_MAPS_API_KEY;
   if (!apiKey) return null;
   try {
-    const url = `https://maps.googleapis.com/maps/api/distancematrix/json?origins=${lat1},${lon1}&destinations=${lat2},${lon2}&mode=driving&region=dk&key=${apiKey}`;
+    // For immediate rides use live traffic ("now"); for scheduled rides pass the
+    // future pickup time so Google returns its predicted traffic at that time.
+    let departureParam = 'now';
+    if (departureTime && !isNaN(departureTime.getTime()) && departureTime.getTime() > Date.now()) {
+      departureParam = String(Math.floor(departureTime.getTime() / 1000));
+    }
+    const url = `https://maps.googleapis.com/maps/api/distancematrix/json?origins=${lat1},${lon1}&destinations=${lat2},${lon2}&mode=driving&region=dk&departure_time=${departureParam}&traffic_model=best_guess&key=${apiKey}`;
     const r = await fetch(url, { signal: AbortSignal.timeout(5000) });
     if (!r.ok) return null;
     const j = await r.json();
     const element = j?.rows?.[0]?.elements?.[0];
     if (!element || element.status !== 'OK' || !element.distance || !element.duration) return null;
     const distanceKm = element.distance.value / 1000;
-    const durationMin = Math.max(1, Math.round(element.duration.value / 60));
-    console.log('[ROUTE] Google Distance Matrix:', { distanceKm: distanceKm.toFixed(1), durationMin });
+    // Prefer traffic-aware duration when Google provides it (live or predicted)
+    const durationMin = Math.max(1, Math.round((element.duration_in_traffic?.value || element.duration.value) / 60));
+    console.log('[ROUTE] Google Distance Matrix:', { distanceKm: distanceKm.toFixed(1), durationMin, departure: departureParam });
     return { distanceKm, durationMin };
   } catch {
     return null;
@@ -86,10 +93,10 @@ async function geocode(addr:string): Promise<{ lat: number; lon: number }> {
 
 export type LocInput = { address?: string|null; lat?: number|null; lon?: number|null };
 
-export async function safeEstimateDistance(a: LocInput, b: LocInput){
+export async function safeEstimateDistance(a: LocInput, b: LocInput, departureTime?: Date){
   // 1) Prefer coordinates when available — try Google first, fall back to OSRM
   if (Number.isFinite(a.lat as any) && Number.isFinite(a.lon as any) && Number.isFinite(b.lat as any) && Number.isFinite(b.lon as any)){
-    const googleResult = await googleDistance(a.lat as number, a.lon as number, b.lat as number, b.lon as number);
+    const googleResult = await googleDistance(a.lat as number, a.lon as number, b.lat as number, b.lon as number, departureTime);
     if (googleResult) return googleResult;
 
     try {
@@ -116,7 +123,7 @@ export async function safeEstimateDistance(a: LocInput, b: LocInput){
   if (badText(at) || badText(bt)) throw new Error('Invalid address input');
   const A = await geocode(at);
   const B = await geocode(bt);
-  const googleResult = await googleDistance(A.lat, A.lon, B.lat, B.lon);
+  const googleResult = await googleDistance(A.lat, A.lon, B.lat, B.lon, departureTime);
   if (googleResult) return googleResult;
   try {
     return await osrmDistance(A.lat, A.lon, B.lat, B.lon);

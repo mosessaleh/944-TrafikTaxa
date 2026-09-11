@@ -109,11 +109,44 @@ export async function GET(req: NextRequest) {
     const schedule = await getDriverScheduleSnapshot(prisma, driver.id, now);
     const pendingOffers = buildPendingScheduledOffersForDriver(Number(driver.id));
 
+    // Open-to-all rides: immediate rides that could not be matched to a driver
+    // and are exposed to every driver so they can decide whether to take them.
+    const openRides = await prisma.ride.findMany({
+      where: {
+        openToAll: true,
+        driverId: null,
+        status: 'CONFIRMED',
+        scheduled: false
+      },
+      select: {
+        id: true,
+        pickupAddress: true,
+        dropoffAddress: true,
+        stopAddress: true,
+        price: true,
+        distanceKm: true,
+        durationMin: true,
+        status: true,
+        vehicleTypeId: true,
+        startLatLon: true,
+        stopLatLon: true,
+        endLatLon: true,
+        riderName: true,
+        paymentMethod: true,
+        createdAt: true
+      },
+      orderBy: {
+        createdAt: 'asc'
+      }
+    });
+
     return NextResponse.json({
       ok: true,
       rides,
       pendingOffers,
       pendingCount: pendingOffers.length,
+      openRides,
+      openRidesCount: openRides.length,
       schedule
     });
   } catch (e: any) {

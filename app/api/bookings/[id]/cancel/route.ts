@@ -15,7 +15,8 @@ const SCHEDULED_LATE_CANCEL_FEE_DKK = 50;
  * POST /api/bookings/[id]/cancel - Cancel a booking
  *
  * New rules:
- * - Immediate rides: cancel only within the first 3 minutes of booking.
+ * - Immediate rides: cancel within 3 minutes of the DRIVER ACCEPTING the ride
+ *   (not of booking). If no driver has accepted yet, cancellation is always allowed.
  * - Scheduled rides: cancel anytime before pickup; within the last 30 minutes a
  *   flat 50 DKK cancellation fee is applied and the remainder is refunded.
  */
@@ -128,16 +129,19 @@ export async function POST(
         cancellationFee = SCHEDULED_LATE_CANCEL_FEE_DKK;
       }
     } else {
-      // Immediate rides: only within the first 3 minutes of booking.
-      const elapsedSec = (now.getTime() - new Date(booking.createdAt).getTime()) / 1000;
-      if (elapsedSec > IMMEDIATE_CANCEL_WINDOW_SEC) {
-        return NextResponse.json(
-          {
-            ok: false,
-            error: 'Cannot cancel after 3 minutes. Please contact support to cancel this ride.'
-          },
-          { status: 400 }
-        );
+      // Immediate rides: cancel within 3 minutes of the DRIVER ACCEPTING the ride
+      // (not of booking). If no driver has accepted yet, cancellation is always allowed.
+      if (booking.acceptedAt) {
+        const elapsedSec = (now.getTime() - new Date(booking.acceptedAt).getTime()) / 1000;
+        if (elapsedSec > IMMEDIATE_CANCEL_WINDOW_SEC) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: 'Cannot cancel after 3 minutes of driver acceptance. Please contact support to cancel this ride.'
+            },
+            { status: 400 }
+          );
+        }
       }
       cancellationFee = 0;
     }
@@ -211,7 +215,7 @@ export async function POST(
     if (booking.driverId) {
       const driverRecord = await prisma.comDriver.findUnique({
         where: { id: booking.driverId },
-        select: { currentRideId: true }
+        select: { currentRideId: true, queuedRideId: true }
       });
 
       if (driverRecord?.currentRideId === bookingId) {
@@ -222,6 +226,14 @@ export async function POST(
             isBusy: false,
             rideAccepted: 0
           }
+        });
+      }
+
+      // If this booking was queued (chained) to a busy driver, release the queue.
+      if (driverRecord?.queuedRideId === bookingId) {
+        await prisma.comDriver.update({
+          where: { id: booking.driverId },
+          data: { queuedRideId: null }
         });
       }
     }

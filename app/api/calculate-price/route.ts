@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { computePrice } from '@/lib/price';
-import { getDistanceAndDuration } from '@/lib/distance';
+import { safeEstimateDistance } from '@/lib/geocode-safe';
 
 interface CalculatePriceRequest {
   pickupLat: number;
@@ -23,21 +23,25 @@ export async function POST(request: NextRequest) {
       }, { status: 400 });
     }
 
-    // Get precise distance and duration using Google Distance Matrix
-    const googleResults = await getDistanceAndDuration(
-      [{ lat: pickupLat, lng: pickupLon }],
-      [{ lat: dropoffLat, lng: dropoffLon }]
+    // Get precise distance and duration using Google Distance Matrix with traffic.
+    // For scheduled rides the future pickup time is passed so Google returns its
+    // predicted traffic; for immediate rides it resolves to live traffic ("now").
+    const departureTime = pickupTime ? new Date(pickupTime) : new Date();
+    const result = await safeEstimateDistance(
+      { lat: pickupLat, lon: pickupLon },
+      { lat: dropoffLat, lon: dropoffLon },
+      departureTime
     );
 
-    if (!googleResults || googleResults.length === 0 || !googleResults[0]) {
+    if (!result) {
       return NextResponse.json({
         ok: false,
         error: 'Unable to calculate route distance and duration'
       }, { status: 400 });
     }
 
-    const distanceKm = googleResults[0].distance;
-    const durationMin = googleResults[0].duration;
+    const distanceKm = result.distanceKm;
+    const durationMin = result.durationMin;
 
     // Calculate price using the pricing algorithm
     const pickupDateTime = pickupTime ? new Date(pickupTime) : new Date();

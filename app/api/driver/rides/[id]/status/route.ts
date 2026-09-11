@@ -164,14 +164,56 @@ export async function PUT(req: NextRequest, { params }: { params: { id: string }
     }
 
     if (status === 'COMPLETED') {
-      await prisma.comDriver.update({
+      // Auto-dispatch the next queued (chained) ride if the driver has one.
+      const driverState = await prisma.comDriver.findUnique({
         where: { id: driver.id },
-        data: {
-          currentRideId: null,
-          rideAccepted: 0,
-          isBusy: false,
-        },
+        select: { queuedRideId: true },
       });
+
+      const queuedRideId = driverState?.queuedRideId || null;
+
+      if (queuedRideId) {
+        const queued = await prisma.ride.updateMany({
+          where: { id: queuedRideId, driverId: driver.id, status: 'QUEUED' },
+          data: { status: 'DISPATCHED', acceptedAt: new Date() },
+        });
+
+        if (queued.count > 0) {
+          await prisma.comDriver.update({
+            where: { id: driver.id },
+            data: {
+              currentRideId: queuedRideId,
+              rideAccepted: 1,
+              isBusy: true,
+              queuedRideId: null,
+            },
+          });
+
+          if (io) {
+            io.to(`driver_${driver.id}`).emit('rideAccepted', { rideId: queuedRideId });
+          }
+        } else {
+          // Queued ride is no longer valid — release the driver.
+          await prisma.comDriver.update({
+            where: { id: driver.id },
+            data: {
+              currentRideId: null,
+              rideAccepted: 0,
+              isBusy: false,
+              queuedRideId: null,
+            },
+          });
+        }
+      } else {
+        await prisma.comDriver.update({
+          where: { id: driver.id },
+          data: {
+            currentRideId: null,
+            rideAccepted: 0,
+            isBusy: false,
+          },
+        });
+      }
 
       if (ride.savedPaymentMethodId) {
         try {

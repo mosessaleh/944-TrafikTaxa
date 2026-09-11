@@ -68,11 +68,23 @@ async function sendBookingFlow(phone: string, lang: WaLang) {
       : '🚕 Fill in the booking form: pickup, dropoff, and any stop on the way.';
   const headerText = lang === 'ar' ? 'حجز تكسي' : lang === 'dk' ? 'Taxa booking' : 'Taxi Booking';
   const ctaText = lang === 'ar' ? 'احجز الآن' : lang === 'dk' ? 'Bestil nu' : 'Book now';
+
+  // Pre-fill the passenger name with the customer's full name (editable in the form)
+  let data: Record<string, string> | undefined;
+  try {
+    const u = await findUserByPhone(phone);
+    if (u) {
+      const full = `${u.firstName || ''} ${u.lastName || ''}`.trim();
+      if (full) data = { passenger_name: full };
+    }
+  } catch {}
+
   await sendWAFlow(phone, FLOW_NAME, bodyText, {
     flowId: FLOW_ID || undefined,
     headerText,
     ctaText,
     screenId: 'BOOKING',
+    data,
   });
 }
 
@@ -1208,6 +1220,19 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
     stopResolved = await resolveAddress(rawStop, uid, userSavedAddress);
   }
 
+  // Use the user's requested pickup time (and scheduled flag) so the estimate
+  // matches the main website, which prices by actual pickup time (day/night
+  // tariff, holidays) and scheduled vs immediate minimums. The pickup time is
+  // also passed to Google so traffic is predicted for scheduled rides.
+  const isScheduled = !!(s.collected.pickupTimeISO && s.collected.pickupTime !== 'now' && s.collected.pickupTime !== 'الآن' && s.collected.pickupTime !== 'nu');
+  let pTime: Date;
+  if (s.collected.pickupTimeISO) {
+    pTime = new Date(s.collected.pickupTimeISO);
+    if (isNaN(pTime.getTime())) pTime = new Date();
+  } else {
+    pTime = new Date();
+  }
+
   let dist = 0, dur = 0;
   try {
     if (!pickupResolved || !dropoffResolved) {
@@ -1218,18 +1243,21 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
     if (stopResolved) {
       const leg1 = await safeEstimateDistance(
         { address: pickupResolved!.address, lat: pickupResolved!.lat, lon: pickupResolved!.lon },
-        { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon }
+        { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon },
+        pTime
       );
       const leg2 = await safeEstimateDistance(
         { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon },
-        { address: dropoffResolved!.address, lat: dropoffResolved!.lat, lon: dropoffResolved!.lon }
+        { address: dropoffResolved!.address, lat: dropoffResolved!.lat, lon: dropoffResolved!.lon },
+        pTime
       );
       dist = leg1.distanceKm + leg2.distanceKm;
       dur = leg1.durationMin + leg2.durationMin;
     } else {
       const r = await safeEstimateDistance(
         { address: pickupResolved!.address, lat: pickupResolved!.lat, lon: pickupResolved!.lon },
-        { address: dropoffResolved!.address, lat: dropoffResolved!.lat, lon: dropoffResolved!.lon }
+        { address: dropoffResolved!.address, lat: dropoffResolved!.lat, lon: dropoffResolved!.lon },
+        pTime
       );
       dist = r.distanceKm;
       dur = r.durationMin;
@@ -1238,18 +1266,6 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
   } catch (e) { logWAError('estimate_distance_failed', e); return null; }
 
   if (dist < 0.1) { console.log('[WA estimate] distance too short (<0.1km), returning null'); return null; }
-
-  // Use the user's requested pickup time (and scheduled flag) so the estimate
-  // matches the main website, which prices by actual pickup time (day/night
-  // tariff, holidays) and scheduled vs immediate minimums.
-  const isScheduled = !!(s.collected.pickupTimeISO && s.collected.pickupTime !== 'now' && s.collected.pickupTime !== 'الآن' && s.collected.pickupTime !== 'nu');
-  let pTime: Date;
-  if (s.collected.pickupTimeISO) {
-    pTime = new Date(s.collected.pickupTimeISO);
-    if (isNaN(pTime.getTime())) pTime = new Date();
-  } else {
-    pTime = new Date();
-  }
 
   let vtName = 'Standard';
   let vid: number | undefined;
@@ -1693,7 +1709,13 @@ async function doCreateBooking(
       if (vt) { vid = vt.id; c.vehicleTypeName = vt.title; }
     }
   }
-  // Calculate distance — with stop if present (pickup → stop → dropoff)
+  const isSched = !!(c.pickupTimeISO && c.pickupTime !== 'now' && c.pickupTime !== 'الآن' && c.pickupTime !== 'nu');
+  let pTime: Date;
+  if (c.pickupTimeISO) { pTime = new Date(c.pickupTimeISO); if (isNaN(pTime.getTime())) pTime = new Date(); }
+  else pTime = new Date();
+
+  // Calculate distance — with stop if present (pickup → stop → dropoff).
+  // pTime is passed to Google so scheduled rides use predicted traffic.
   let dist = 0, dur = 0;
   try {
 
@@ -1701,19 +1723,22 @@ async function doCreateBooking(
       // Leg 1: pickup → stop
       const leg1 = await safeEstimateDistance(
         { address: pickupResolved.address, lat: pickupResolved.lat, lon: pickupResolved.lon },
-        { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon }
+        { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon },
+        pTime
       );
       // Leg 2: stop → dropoff
       const leg2 = await safeEstimateDistance(
         { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon },
-        { address: dropoffResolved.address, lat: dropoffResolved.lat, lon: dropoffResolved.lon }
+        { address: dropoffResolved.address, lat: dropoffResolved.lat, lon: dropoffResolved.lon },
+        pTime
       );
       dist = leg1.distanceKm + leg2.distanceKm;
       dur = leg1.durationMin + leg2.durationMin;
     } else {
       const r = await safeEstimateDistance(
         { address: pickupResolved.address, lat: pickupResolved.lat, lon: pickupResolved.lon },
-        { address: dropoffResolved.address, lat: dropoffResolved.lat, lon: dropoffResolved.lon }
+        { address: dropoffResolved.address, lat: dropoffResolved.lat, lon: dropoffResolved.lon },
+        pTime
       );
       dist = r.distanceKm;
       dur = r.durationMin;
@@ -1721,11 +1746,6 @@ async function doCreateBooking(
   } catch { return { ok: false, error: 'route_failed' }; }
 
   if (dist < 0.1) return { ok: false, error: 'distance_too_short' };
-
-  const isSched = !!(c.pickupTimeISO && c.pickupTime !== 'now' && c.pickupTime !== 'الآن' && c.pickupTime !== 'nu');
-  let pTime: Date;
-  if (c.pickupTimeISO) { pTime = new Date(c.pickupTimeISO); if (isNaN(pTime.getTime())) pTime = new Date(); }
-  else pTime = new Date();
 
   const price = await computePrice(dist, dur, pTime, vid, { isScheduled: isSched });
 
@@ -1738,7 +1758,7 @@ async function doCreateBooking(
 
   const booking = await (prisma as any).ride.create({
     data: {
-      userId: uid, riderName: session.firstName || 'User', passengers: passengerCount,
+      userId: uid, riderName: c.passengerName || session.firstName || 'User', passengers: passengerCount,
       pickupAddress: pickupResolved.address, dropoffAddress: dropoffResolved.address,
       stopAddress: stopResolved?.address || (rawStop && !/^(none|no|nej|skip|لا|رفض|بدون|ingen)$/i.test(rawStop.trim()) ? rawStop.trim() : null),
       startLatLon: { lat: pickupResolved.lat, lon: pickupResolved.lon },
@@ -1896,11 +1916,16 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
     return;
   }
 
-  // The most recent ride determines the 3-minute cancellation window.
+  // The most recent ride determines the cancellation window.
   const latestRide = activeRides[0];
-  const elapsedSec = (Date.now() - new Date(latestRide.createdAt).getTime()) / 1000;
+  // Cancellation is allowed within 3 minutes of the DRIVER ACCEPTING the ride
+  // (not of booking). If no driver has accepted yet, cancellation is allowed.
+  const acceptedAt = latestRide.acceptedAt;
+  const elapsedSec = acceptedAt
+    ? (Date.now() - new Date(acceptedAt).getTime()) / 1000
+    : 0;
 
-  // More than 3 minutes since booking -> reject and ask to contact support.
+  // More than 3 minutes since driver acceptance -> reject and ask to contact support.
   if (elapsedSec > 180) {
     const supportPhone = await getSupportPhone();
     await sendWA(phone, MSG.cancelTooLate[lang] + '\n\n' + SUPPORT_CANCEL_HINT[lang](supportPhone));
@@ -2023,6 +2048,12 @@ async function handleBookingFlowSubmission(phone: string, flowData: Record<strin
   const passengers = (flowData['passengers'] || '').trim();
   const luggage = (flowData['luggage'] || '').trim();
   const payment = (flowData['payment'] || '').trim().toLowerCase();
+
+  // Passenger name: form value, falling back to the customer's full name
+  const passengerName = (flowData['passenger_name'] || '').trim()
+    || `${user.firstName || ''} ${user.lastName || ''}`.trim()
+    || s.firstName || '';
+  s.collected.passengerName = passengerName;
 
   if (!pickup || !dropoff) {
     await sendWA(phone, lang === 'ar'

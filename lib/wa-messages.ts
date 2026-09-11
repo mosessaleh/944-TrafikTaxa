@@ -127,9 +127,14 @@ export const MSG = {
     en: '✅ Ride cancelled. No driver was assigned yet.',
   },
   cancelTooLate: {
-    ar: '❌ مرت أكثر من 3 دقائق على الحجز، لذا لا يمكن إلغاؤه من هنا. يرجى الاتصال بالدعم لإلغاء الرحلة.',
-    dk: '❌ Der er gået mere end 3 minutter siden bookingen, så den kan ikke annulleres her. Kontakt venligst support for at annullere turen.',
-    en: '❌ More than 3 minutes have passed since booking, so it cannot be cancelled here. Please contact support to cancel the ride.',
+    ar: '❌ مرت أكثر من 3 دقائق على قبول السائق للرحلة، لذا لا يمكن إلغاؤها من هنا. يرجى الاتصال بالدعم لإلغاء الرحلة.',
+    dk: '❌ Der er gået mere end 3 minutter siden chaufføren accepterede turen, så den kan ikke annulleres her. Kontakt venligst support for at annullere turen.',
+    en: '❌ More than 3 minutes have passed since the driver accepted, so it cannot be cancelled here. Please contact support to cancel the ride.',
+  },
+  noDriverCancellation: {
+    ar: (bookingId: number) => `عذراً، نعتذر عن عدم توفر سائق لرحلتك #${bookingId}.\n\nتم إلغاء الرحلة وإرجاع المبلغ المدفوع إلى وسيلة الدفع الأصلية.\n\nيمكنك محاولة الحجز مرة أخرى في أي وقت. نعتذر عن الإزعاج.\n\n944 Trafik`,
+    dk: (bookingId: number) => `Vi beklager, men vi kunne ikke finde en chauffør til din tur #${bookingId}.\n\nTuren er annulleret, og det betalte beløb er refunderet til den oprindelige betalingsmetode.\n\nDu er velkommen til at bestille igen når som helst. Vi beklager ulejligheden.\n\n944 Trafik`,
+    en: (bookingId: number) => `We apologize, but we could not find a driver for your ride #${bookingId}.\n\nThe ride has been cancelled and the paid amount has been refunded to the original payment method.\n\nYou can try booking again at any time. We apologize for the inconvenience.\n\n944 Trafik`,
   },
   noActiveRideToEdit: {
     ar: 'لا توجد رحلة نشطة حالياً لتعديلها.',

@@ -249,6 +249,9 @@ model Ride {
   riskApproved   Boolean?   // Admin approval status
   riskNotes      String?    // Admin notes about risk assessment
   driverQueue    Json?      @default("[]") // Array of top 3 vehicle IDs prioritized for assignment
+  openToAll      Boolean    @default(false) // When no driver is found, expose the ride to all drivers in upcoming trips
+  chainFromRideId Int?      // Previous ride this ride is chained after (driver was finishing it)
+  queuedAt       DateTime?  // When the ride was queued to a busy driver
 
   vehicleType   VehicleType @relation(fields: [vehicleTypeId], references: [id])
   vehicleTypeId Int
@@ -570,6 +573,7 @@ model comDriver {
   bannedUntil    DateTime?   // Time until driver is banned from receiving rides
   car            String?     // Car ID or license plate
   currentRideId  Int?
+  queuedRideId   Int?        // Next ride queued to this driver while finishing the current one
   rideAccepted   Int         @default(0) // Number of rides accepted by this driver
   acceptedRides  Int         @default(0) // Cumulative total accepted rides (never resets)
   rejectedRides  Int         @default(0) // Cumulative total rejected rides (never resets)

@@ -15,6 +15,10 @@ interface VehicleSelectionRequest {
   excludedDriverIds?: number[];
   // للحجوزات المجدولة: تمرير موعد الالتقاط لاقتراح سائق متسلسل يوضع في driverQueue
   scheduledPickupTime?: string;
+  // للبحث المتراخي (المرحلة الثانية): السماح بسائقين تتجاوز مسافتهم تفضيلاتهم بقدر بسيط
+  relaxedPreference?: boolean;
+  relaxMinutes?: number;
+  relaxKm?: number;
 }
 
 interface RawDriver {
@@ -171,6 +175,10 @@ export async function POST(request: NextRequest) {
       excludedDriverIds = [],
       scheduledPickupTime
     } = body;
+
+    const relaxedPreference = Boolean(body.relaxedPreference);
+    const relaxMinutes = Number.isFinite(Number(body.relaxMinutes)) ? Number(body.relaxMinutes) : 5;
+    const relaxKm = Number.isFinite(Number(body.relaxKm)) ? Number(body.relaxKm) : 2;
 
     if (pickupLat === undefined || pickupLon === undefined || !vehicleTypeId) {
       return NextResponse.json(
@@ -420,9 +428,17 @@ export async function POST(request: NextRequest) {
       // reach them anyway.
       const preference = preferenceMap.get(driver.id);
       if (preference) {
-        const exceedsTime = preference.minTimeMinutes > 0 && etaMinutes > preference.minTimeMinutes;
-        const exceedsDistance = preference.minDistanceKm > 0 && distanceKm > preference.minDistanceKm;
-        if (exceedsTime || exceedsDistance) continue;
+        if (relaxedPreference) {
+          // Relaxed mode (phase 2): allow drivers whose pickup distance/time
+          // slightly exceeds their configured preference (by relaxMinutes or relaxKm).
+          const exceedsTime = preference.minTimeMinutes > 0 && etaMinutes > preference.minTimeMinutes + relaxMinutes;
+          const exceedsDistance = preference.minDistanceKm > 0 && distanceKm > preference.minDistanceKm + relaxKm;
+          if (exceedsTime || exceedsDistance) continue;
+        } else {
+          const exceedsTime = preference.minTimeMinutes > 0 && etaMinutes > preference.minTimeMinutes;
+          const exceedsDistance = preference.minDistanceKm > 0 && distanceKm > preference.minDistanceKm;
+          if (exceedsTime || exceedsDistance) continue;
+        }
       }
 
       const rating = Number(driver.rating || 0);

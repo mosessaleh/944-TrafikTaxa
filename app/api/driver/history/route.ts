@@ -50,6 +50,7 @@ export async function GET(req: NextRequest) {
       select: {
         id: true,
         userId: true,
+        riderName: true,
         pickupAddress: true,
         dropoffAddress: true,
         stopAddress: true,

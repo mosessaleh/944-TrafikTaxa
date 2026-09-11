@@ -511,6 +511,10 @@ export async function POST(request: NextRequest) {
       }
     });
 
+    // For scheduled rides, pass the future pickup time to Google so its predicted
+    // traffic is used; for immediate rides this resolves to live traffic ("now").
+    const departureTime = new Date(validatedData.pickupTime);
+
     let distanceKm: number, durationMin: number;
     try {
       if (validatedData.stopAddress) {
@@ -524,7 +528,8 @@ export async function POST(request: NextRequest) {
             address: validatedData.stopAddress,
             lat: validatedData.stopLat || null,
             lon: validatedData.stopLon || null
-          }
+          },
+          departureTime
         );
         const secondLeg = await safeEstimateDistance(
           {
@@ -536,7 +541,8 @@ export async function POST(request: NextRequest) {
             address: validatedData.dropoffAddress,
             lat: validatedData.dropoffLat || null,
             lon: validatedData.dropoffLon || null
-          }
+          },
+          departureTime
         );
         distanceKm = firstLeg.distanceKm + secondLeg.distanceKm;
         durationMin = firstLeg.durationMin + secondLeg.durationMin;
@@ -551,7 +557,8 @@ export async function POST(request: NextRequest) {
             address: validatedData.dropoffAddress,
             lat: validatedData.dropoffLat || null,
             lon: validatedData.dropoffLon || null
-          }
+          },
+          departureTime
         );
         distanceKm = result.distanceKm;
         durationMin = result.durationMin;
@@ -575,7 +582,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Calculate price
-    const pickupTime = new Date(validatedData.pickupTime);
+    const pickupTime = departureTime;
     const price = await computePrice(
       distanceKm,
       durationMin,
