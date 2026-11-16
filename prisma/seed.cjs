@@ -11,7 +11,7 @@ async function main() {
       title: 'Credit/Debit Card',
       description: 'Pay securely with your credit or debit card',
       isActive: true,
-      devPublicKey: process.env.STRIPE_PUBLIC_KEY,
+      devPublicKey: process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY,
       devSecretKey: process.env.STRIPE_SECRET_KEY
     },
     create: {
@@ -19,7 +19,7 @@ async function main() {
       title: 'Credit/Debit Card',
       description: 'Pay securely with your credit or debit card',
       isActive: true,
-      devPublicKey: process.env.STRIPE_PUBLIC_KEY,
+      devPublicKey: process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY,
       devSecretKey: process.env.STRIPE_SECRET_KEY
     }
   });

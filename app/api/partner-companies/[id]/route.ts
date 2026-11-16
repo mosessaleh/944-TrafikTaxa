@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { hashPassword } from '@/lib/auth';
+import { hashPassword, requireAdmin } from '@/lib/auth';
 import { validateRequestOrigin } from '@/lib/security-headers';
 
 const UpdateSchema = z.object({
@@ -21,6 +21,7 @@ const UpdateSchema = z.object({
 
 export async function PUT(req: Request, { params }: { params: { id: string } }) {
   try {
+    await requireAdmin();
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(
@@ -77,6 +78,7 @@ export async function PUT(req: Request, { params }: { params: { id: string } }) 
 
 export async function DELETE(req: Request, { params }: { params: { id: string } }) {
   try {
+    await requireAdmin();
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(

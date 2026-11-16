@@ -1,1 +1,24 @@
-{}
+{
+  "extends": ["next/core-web-vitals"],
+  "rules": {
+    "react/no-unescaped-entities": "warn",
+    "react/display-name": "warn",
+    "import/no-anonymous-default-export": "warn"
+  },
+  "ignorePatterns": [
+    "node_modules/",
+    ".next/",
+    "public/",
+    "test-results/",
+    "prisma/",
+    "scripts/",
+    "tools/",
+    "messages/",
+    "improvements/",
+    "whatsapp-flow/",
+    "server.js",
+    "*.js",
+    "*.cjs",
+    "*.mjs"
+  ]
+}

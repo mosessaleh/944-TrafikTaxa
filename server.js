@@ -3,15 +3,18 @@ const { parse } = require('url');
 const next = require('next');
 const { Server } = require('socket.io');
 const { PrismaClient } = require('@prisma/client');
-const { randomBytes } = require('crypto');
 const { setSocketServer } = require('./lib/socket-server');
 const { connectedDrivers } = require('./lib/connected-drivers');
+const { getInternalApiKey } = require('./lib/internal-api');
+const { resolveAuthSecret } = require('./lib/auth-secret');
 const realtimeService = require('./lib/realtime-service');
 const DriverStatusMonitor = require('./lib/driver-status-monitor');
 const { sendPushToDriver } = require('./lib/notification-service');
 const { sendEmail } = require('./lib/email');
 const { sendWAText, sendWAButtons } = require('./lib/wa-client');
 const { CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT, MSG } = require('./lib/wa-messages');
+const { normalizeLang } = require('./lib/lang');
+const { emailSystemNoDriver, waDriverAssigned, waRideReminder } = require('./lib/customer-i18n');
 const { applyCancellationPayment } = require('./lib/payment-processor');
 const {
   ensureDriverScheduleTables,
@@ -23,35 +26,44 @@ const Holidays = require('date-holidays');
 const dev = process.env.NODE_ENV !== 'production';
 const app = next({ dev });
 const handle = app.getRequestHandler();
-const prisma = new PrismaClient();
 
-function getInternalApiKey() {
-  const key = process.env.INTERNAL_API_KEY;
-  if (!key) {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('INTERNAL_API_KEY is required in production');
+function buildDbUrl() {
+  const url = process.env.DATABASE_URL || '';
+  if (!url || /[?&]connection_limit=/.test(url)) return url;
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}connection_limit=8`;
+}
+
+const prisma = new PrismaClient({
+  datasources: { db: { url: buildDbUrl() } }
+});
+
+// Ensure base payment method rows exist (idempotent).
+// 'meter' mirrors the WhatsApp cash/meter payment option on the main site.
+async function ensurePaymentMethods() {
+  try {
+    const existing = await prisma.paymentMethod.findUnique({ where: { key: 'meter' } }).catch(() => null);
+    if (!existing) {
+      await prisma.paymentMethod.create({
+        data: {
+          key: 'meter',
+          title: 'Taxi Meter (cash)',
+          description: 'Pay the driver in cash (taximeter)',
+          isActive: true
+        }
+      }).catch(() => {});
+      console.log('[Init] Added payment method: meter');
     }
-    return 'dev-internal-key';
+  } catch (e) {
+    console.error('[Init] ensurePaymentMethods failed:', e.message);
   }
-  return key;
 }
+ensurePaymentMethods();
 
-function resolveSocketJwtSecret() {
-  const configuredSecret = process.env.AUTH_SECRET || process.env.JWT_SECRET;
-  if (configuredSecret && configuredSecret.length >= 32) {
-    return configuredSecret;
-  }
+const PORT = parseInt(process.env.PORT || '3000', 10);
+const INTERNAL_BASE_URL = (process.env.INTERNAL_API_BASE_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('AUTH_SECRET/JWT_SECRET env var is required in production and must be at least 32 characters');
-  }
-
-  const ephemeralSecret = randomBytes(48).toString('hex');
-  console.warn('⚠️ AUTH_SECRET/JWT_SECRET is missing or too short. Using an ephemeral development socket secret for this process only.');
-  return ephemeralSecret;
-}
-
-const SOCKET_JWT_SECRET = resolveSocketJwtSecret();
+const SOCKET_JWT_SECRET = resolveAuthSecret();
 
 // TODO: For production multi-instance deployments, replace `global` state with Redis
 // activeOffers, scheduledOffers, pickupProximitySent should be stored in Redis
@@ -618,7 +630,7 @@ async function getAvailableVehiclesForRide(ride) {
       new Set([...rejectedDrivers, ...getPendingProposalDriverIds()])
     );
 
-    const response = await fetch(`http://localhost:3000/api/vehicle-selection`, {
+    const response = await fetch(`${INTERNAL_BASE_URL}/api/vehicle-selection`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1087,7 +1099,7 @@ async function buildScheduledCandidates(ride) {
 
   let strategyDriverIds = [];
   try {
-    const vsResp = await fetch('http://localhost:3000/api/vehicle-selection', {
+    const vsResp = await fetch(`${INTERNAL_BASE_URL}/api/vehicle-selection`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1429,7 +1441,7 @@ async function buildScheduledStage2Candidates(ride) {
 
   let strategyDriverIds = [];
   try {
-    const vsResp = await fetch('http://localhost:3000/api/vehicle-selection', {
+    const vsResp = await fetch(`${INTERNAL_BASE_URL}/api/vehicle-selection`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1616,7 +1628,7 @@ async function buildScheduledStage3Candidates(ride) {
 
   let strategyDriverIds = [];
   try {
-    const vsResp = await fetch('http://localhost:3000/api/vehicle-selection', {
+    const vsResp = await fetch(`${INTERNAL_BASE_URL}/api/vehicle-selection`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -3195,15 +3207,22 @@ async function cancelRideWithRefund(ride, options = {}) {
     const pickupTimeText = ride.pickupTime
       ? new Date(ride.pickupTime).toLocaleString('en-DK')
       : '';
-    const customerName = ride.user?.firstName || ride.user?.lastName || 'عزيزي العميل';
-    const subject = 'نعتذر عن عدم توفر سيارة لرحلتك';
-    const html = `
-      <p>مرحباً ${customerName},</p>
-      <p>نأسف لإبلاغك بأنه لم نتمكن من توفير سيارة مناسبة لرحلتك رقم <strong>#${ride.id}</strong>${pickupTimeText ? ` بتاريخ <strong>${pickupTimeText}</strong>` : ''}.</p>
-      <p>تم إلغاء الرحلة وإلغاء حجز المبلغ/إرجاعه إلى وسيلة الدفع الأصلية حسب الأصول.</p>
-      <p>ما يزال بإمكانك محاولة الحجز في أي وقت، وسنسعد بخدمتك.</p>
-      <p>نعتذر عن أي إزعاج،<br/>944 Trafik</p>
-    `;
+    let lang = 'en';
+    let customerName = ride.user?.firstName || ride.user?.lastName || 'Customer';
+    try {
+      const userRecord = await prisma.user.findUnique({
+        where: { id: ride.userId },
+        select: { language: true, firstName: true, lastName: true }
+      });
+      if (userRecord) {
+        lang = normalizeLang(userRecord.language);
+        customerName = userRecord.firstName || userRecord.lastName || customerName;
+      }
+    } catch (e) {
+      console.warn(`[mail] failed to resolve user language for ride ${ride.id}`, e);
+    }
+
+    const { subject, html } = emailSystemNoDriver(lang, customerName, ride.id, pickupTimeText);
 
     try {
       await sendEmail(ride.user.email, subject, html);
@@ -3219,8 +3238,7 @@ async function cancelRideWithRefund(ride, options = {}) {
       select: { phone: true, language: true }
     });
     if (userForWa?.phone) {
-      const rawLang = String(userForWa.language || 'dk').toLowerCase();
-      const lang = rawLang === 'ar' ? 'ar' : rawLang === 'en' ? 'en' : 'dk';
+      const lang = normalizeLang(userForWa.language);
       const waMsg = MSG.noDriverCancellation[lang]
         ? MSG.noDriverCancellation[lang](ride.id)
         : MSG.noDriverCancellation.en(ride.id);
@@ -3511,7 +3529,7 @@ async function getRelaxedProposalCandidates(ride) {
 
   let response;
   try {
-    response = await fetch('http://localhost:3000/api/vehicle-selection', {
+    response = await fetch(`${INTERNAL_BASE_URL}/api/vehicle-selection`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -4653,6 +4671,32 @@ app.prepare().then(() => {
   const io = new Server(server);
   setSocketServer(io);
 
+  // Shared Redis clients: socket.io adapter (multi-instance rooms) + driver
+  // location geospatial index. Falls back to in-memory when REDIS_URL is unset.
+  let redisPubClient = null;
+
+  async function initSocketRedis(ioInstance) {
+    if (!process.env.REDIS_URL) {
+      console.log('[Socket] REDIS_URL not set — running with in-memory adapter (single instance)');
+      return;
+    }
+
+    try {
+      const Redis = require('ioredis');
+      const { createAdapter } = require('@socket.io/redis-adapter');
+      const pubClient = new Redis(process.env.REDIS_URL, { maxRetriesPerRequest: null });
+      const subClient = pubClient.duplicate();
+      await Promise.all([pubClient.connect(), subClient.connect()]);
+      ioInstance.adapter(createAdapter(pubClient, subClient));
+      redisPubClient = pubClient;
+      console.log('[Socket] Redis adapter attached (multi-instance enabled)');
+    } catch (error) {
+      console.error('[Socket] Failed to init Redis adapter, continuing in-memory:', error.message);
+    }
+  }
+
+  initSocketRedis(io);
+
   // Initialize driver status monitor
   const driverStatusMonitor = new DriverStatusMonitor(io);
 
@@ -4736,6 +4780,18 @@ app.prepare().then(() => {
           vehicleTypeId: data.vehicleTypeId
         });
 
+        // Seed the Redis geospatial index with the join location
+        if (
+          redisPubClient &&
+          data?.location &&
+          Number.isFinite(Number(data.location.lat)) &&
+          Number.isFinite(Number(data.location.lng))
+        ) {
+          redisPubClient
+            .geoadd('driver:locations', Number(data.location.lng), Number(data.location.lat), String(driverId))
+            .catch(() => {});
+        }
+
         // (removed verbose log)
         // original: console.log(`Connected drivers now: ${Array.from(connectedDrivers.keys()).join(', ')}`);
 
@@ -4811,6 +4867,18 @@ app.prepare().then(() => {
       connectedDrivers.get(authDriverId).lastUpdate = Date.now();
       // (removed verbose log)
       // original: console.log(`Driver ${authDriverId} location updated:`, data.location);
+
+      // Keep the Redis geospatial index fresh (cross-instance + nearby-driver queries)
+      if (
+        redisPubClient &&
+        data?.location &&
+        Number.isFinite(Number(data.location.lat)) &&
+        Number.isFinite(Number(data.location.lng))
+      ) {
+        redisPubClient
+          .geoadd('driver:locations', Number(data.location.lng), Number(data.location.lat), String(authDriverId))
+          .catch(() => {});
+      }
 
       try {
           const driver = await prisma.comDriver.findUnique({
@@ -4937,11 +5005,19 @@ app.prepare().then(() => {
             select: { id: true, pickupAddress: true, dropoffAddress: true, userId: true }
           });
           if (rideForNotif) {
-            const user = await prisma.user.findUnique({ where: { id: rideForNotif.userId }, select: { phone: true } });
+            const user = await prisma.user.findUnique({ where: { id: rideForNotif.userId }, select: { phone: true, language: true } });
             const driverName = `${driver.drFname || ''} ${driver.drLname || ''}`.trim() || 'Driver';
-            const driverPhoneText = driver.drPhone ? `\n📞 ${driver.drPhone}` : '';
             if (user?.phone) {
-              const msg = `🚕 *Driver assigned!*\n\nDriver: ${driverName}${driverPhoneText}\n📋 Ride #${rideForNotif.id}\n📍 ${rideForNotif.pickupAddress} → ${rideForNotif.dropoffAddress}\n\nYour driver is finishing their current ride and will then head to you.`;
+              const lang = normalizeLang(user.language);
+              const msg = waDriverAssigned(lang, {
+                driverName,
+                car: driver.car,
+                driverPhone: driver.drPhone,
+                rideId: rideForNotif.id,
+                pickupAddress: rideForNotif.pickupAddress,
+                dropoffAddress: rideForNotif.dropoffAddress,
+                chain: true,
+              });
               sendWAText(user.phone, msg).catch(() => {});
             }
           }
@@ -5239,11 +5315,12 @@ app.prepare().then(() => {
           if (rideForNotif) {
             const user = await prisma.user.findUnique({
               where: { id: rideForNotif.userId },
-              select: { phone: true, firstName: true },
+              select: { phone: true, firstName: true, language: true },
             });
             // (removed verbose log)
             // original: console.log(`[WA Notify] user found:`, !!user, 'phone:', user?.phone);
             if (user?.phone) {
+              const lang = normalizeLang(user.language);
               const driverName = `${driver.drFname || ''} ${driver.drLname || ''}`.trim() || 'Driver';
               const carInfo = driver.car || 'N/A';
 
@@ -5265,12 +5342,16 @@ app.prepare().then(() => {
                 } catch {}
               }
 
-              const etaText = etaMinutes > 0 ? `\n⏱ ETA: ~${etaMinutes} min` : '';
-              const distanceText = etaDistanceKm != null
-                ? `\n📍 Distance: ~${Math.round(etaDistanceKm * 10) / 10} km away`
-                : '';
-              const driverPhoneText = driver.drPhone ? `\n📞 ${driver.drPhone}` : '';
-              const msg = `🚕 *Driver assigned!*\n\nDriver: ${driverName}\nCar: ${carInfo}${etaText}${distanceText}${driverPhoneText}\n📋 Ride #${rideForNotif.id}\n📍 ${rideForNotif.pickupAddress} → ${rideForNotif.dropoffAddress}\n\nThe driver is on the way.`;
+              const msg = waDriverAssigned(lang, {
+                driverName,
+                car: carInfo,
+                etaMinutes,
+                etaDistanceKm,
+                driverPhone: driver.drPhone,
+                rideId: rideForNotif.id,
+                pickupAddress: rideForNotif.pickupAddress,
+                dropoffAddress: rideForNotif.dropoffAddress,
+              });
 
               // The rider can cancel within 3 minutes of the driver accepting the
               // ride (not of booking). Since acceptance just happened, show the
@@ -5281,7 +5362,7 @@ app.prepare().then(() => {
 
               if (withinCancelWindow) {
                 await sendWAButtons(user.phone, msg, [
-                  { id: `cancel_ride_${rideForNotif.id}`, title: CANCEL_BUTTON_LABEL.en }
+                  { id: `cancel_ride_${rideForNotif.id}`, title: CANCEL_BUTTON_LABEL[lang] }
                 ]);
               } else {
                 let supportPhone = '26444944';
@@ -5289,7 +5370,7 @@ app.prepare().then(() => {
                   const s = await prisma.settings.findFirst({ select: { contactPhone: true } });
                   if (s?.contactPhone) supportPhone = String(s.contactPhone);
                 } catch {}
-                await sendWAText(user.phone, `${msg}\n\n${SUPPORT_CANCEL_HINT.en(supportPhone)}`);
+                await sendWAText(user.phone, `${msg}\n\n${SUPPORT_CANCEL_HINT[lang](supportPhone)}`);
               }
             } else {
               // (removed verbose log)
@@ -5703,6 +5784,11 @@ app.prepare().then(() => {
           // (removed verbose log)
           // original: console.log(`Connected drivers now: ${Array.from(connectedDrivers.keys()).join(', ')}`);
 
+          // Remove stale entry from the Redis geospatial index
+          if (redisPubClient) {
+            redisPubClient.zrem('driver:locations', String(driverId)).catch(() => {});
+          }
+
           const clearedRideIds = [];
           if (global.activeOffers?.size) {
             for (const [rideId, activeDriverId] of global.activeOffers.entries()) {
@@ -5777,9 +5863,9 @@ app.prepare().then(() => {
   // Make io available globally for the robot
   global.io = io;
 
-  server.listen(3000, async (err) => {
+  server.listen(PORT, async (err) => {
     if (err) throw err;
-    console.log('> Ready on http://localhost:3000');
+    console.log(`> Ready on http://localhost:${PORT}`);
 
     try {
       await ensureDriverScheduleTables(prisma);
@@ -5834,13 +5920,13 @@ app.prepare().then(() => {
 
             const user = await prisma.user.findUnique({
               where: { id: ride.userId },
-              select: { phone: true },
+              select: { phone: true, language: true },
             });
             if (!user?.phone) continue;
 
             const pickupTime = new Date(ride.pickupTime);
             const timeStr = pickupTime.toLocaleTimeString('da-DK', { hour: '2-digit', minute: '2-digit' });
-            const msg = `⏰ Reminder: Your ride is in 15 minutes! 🚕\n\nBooking: #${ride.id}\nTime: ${timeStr}`;
+            const msg = waRideReminder(normalizeLang(user.language), ride.id, timeStr);
 
             sendWAText(user.phone, msg).catch(() => {});
 

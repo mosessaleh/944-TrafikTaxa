@@ -1,12 +1,12 @@
 const { PrismaClient } = require('@prisma/client');
-const bcrypt = require('bcrypt');
+const bcrypt = require('bcryptjs');
 
 const prisma = new PrismaClient();
 
 async function createTestPartner() {
   try {
-    // Hash the password
-    const plainPassword = 'partner123';
+    // Use an env-provided password with a random fallback (never hardcode credentials)
+    const plainPassword = process.env.TEST_PARTNER_PASSWORD || require('crypto').randomBytes(12).toString('hex');
     const hashedPassword = await bcrypt.hash(plainPassword, 12);
 
     // Create test partner company
@@ -41,7 +41,7 @@ async function createTestPartner() {
     console.log('');
     console.log('You can now login with:');
     console.log('- Username: testpartner');
-    console.log('- Password: partner123');
+    console.log(`- Password: ${plainPassword}`);
 
   } catch (error) {
     console.error('❌ Error creating test partner:', error);

@@ -27,6 +27,10 @@ function PayIndexContent(){
   const invoiceId = sp.get("invoice") || "";
   const bookingId = sp.get("booking") || sp.get("booking_id") || "";
   const amount = sp.get("amount_dkk") || "";
+  const token = sp.get("token") || "";
+
+  // WhatsApp payment token: authenticates the customer without a login session
+  const authHeaders = token ? { Authorization: `Bearer ${token}` } : undefined;
 
 
   // State for booking data
@@ -87,7 +91,8 @@ function PayIndexContent(){
         else if (bookingId) {
           setLoadingBooking(true);
           const bookingResponse = await fetch(`/api/bookings/${bookingId}`, {
-            credentials: 'include'
+            credentials: 'include',
+            headers: authHeaders
           });
           if (bookingResponse.ok) {
             const bookingData = await bookingResponse.json();
@@ -119,7 +124,8 @@ function PayIndexContent(){
 
         // Fetch user profile to check canPayByInvoice permission
         const profileResponse = await fetch('/api/profile', {
-          credentials: 'include'
+          credentials: 'include',
+          headers: authHeaders
         });
         if (profileResponse.ok) {
           const profileData = await profileResponse.json();
@@ -137,7 +143,8 @@ function PayIndexContent(){
 
         // Fetch user payment methods
         const userMethodsResponse = await fetch('/api/user/payment-methods', {
-          credentials: 'include'
+          credentials: 'include',
+          headers: authHeaders
         });
         if (userMethodsResponse.ok) {
           const userMethodsData = await userMethodsResponse.json();
@@ -171,6 +178,7 @@ function PayIndexContent(){
     if (bookingId) params.set('booking_id', bookingId);
     if (invoiceId) params.set('invoice_id', invoiceId);
     if (paymentAmount > 0) params.set('amount_dkk', paymentAmount.toString());
+    if (token) params.set('token', token);
 
     if (selectedMethod === "invoice") {
       // Handle invoice payment only for invoice method
@@ -183,7 +191,8 @@ function PayIndexContent(){
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'x-csrf-token': await fetchCsrfToken()
+              'x-csrf-token': await fetchCsrfToken(),
+              ...(authHeaders || {})
             },
             credentials: 'include',
             body: JSON.stringify({ paymentMethod: 'invoice' })
@@ -224,7 +233,8 @@ function PayIndexContent(){
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-csrf-token': await fetchCsrfToken()
+            'x-csrf-token': await fetchCsrfToken(),
+            ...(authHeaders || {})
           },
           credentials: 'include',
           body: JSON.stringify({ paymentMethod: 'card' })
@@ -245,6 +255,38 @@ function PayIndexContent(){
           const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
           console.error('❌ Error authorizing card payment:', errorData);
           alert(`❌ Error authorizing payment: ${errorData.error || 'Unknown error'}`);
+        }
+      } catch (networkError) {
+        console.error('❌ Network error:', networkError);
+        alert('❌ Network error. Please try again.');
+      }
+    } else if (selectedMethod === 'meter' && bookingId) {
+      // Taxi meter (cash): confirm the booking immediately, like WhatsApp meter rides
+      try {
+        const response = await fetch(`/api/bookings/${bookingId}/payment-method`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-csrf-token': await fetchCsrfToken(),
+            ...(authHeaders || {})
+          },
+          credentials: 'include',
+          body: JSON.stringify({ paymentMethod: 'meter' })
+        });
+
+        if (response.ok) {
+          const isScheduled = bookingData?.scheduled === true;
+          const redirectPath = isScheduled ? '/bookings' : `/waiting-for-driver?bookingId=${bookingId}`;
+          alert(
+            isScheduled
+              ? '🚕 Meter payment selected! You will be redirected to your bookings.'
+              : '🚕 Meter payment selected! You will be redirected to waiting for a driver.'
+          );
+          router.push(redirectPath);
+        } else {
+          const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
+          console.error('❌ Error selecting meter payment:', errorData);
+          alert(`❌ Error selecting meter payment: ${errorData.error || 'Unknown error'}`);
         }
       } catch (networkError) {
         console.error('❌ Network error:', networkError);
@@ -379,6 +421,7 @@ function PayIndexContent(){
                   {paymentMethod.key === "paypal" && "🅿️"}
                   {paymentMethod.key === "revolut" && "🏦"}
                   {paymentMethod.key === "invoice" && "📄"}
+                  {paymentMethod.key === "meter" && "🚕"}
                   {paymentMethod.title}
                 </div>
                 <div className="text-sm text-gray-500 mt-1">
@@ -390,6 +433,7 @@ function PayIndexContent(){
                   {paymentMethod.key === "paypal" && paymentMethod.description}
                   {paymentMethod.key === "revolut" && paymentMethod.description}
                   {paymentMethod.key === "invoice" && paymentMethod.description}
+                  {paymentMethod.key === "meter" && paymentMethod.description}
                 </div>
                 <div className="text-xs text-gray-400 mt-2">
                   {paymentMethod.key === "card" && !isDisabled && "Secure payment through Stripe or Revolut"}
@@ -398,6 +442,7 @@ function PayIndexContent(){
                   {paymentMethod.key === "paypal" && "Secure PayPal checkout"}
                   {paymentMethod.key === "revolut" && "European banking integration"}
                   {paymentMethod.key === "invoice" && "Payment by invoice (requires approval)"}
+                  {paymentMethod.key === "meter" && "Pay the driver in cash (taximeter)"}
                 </div>
                 <div className={`text-xs mt-1 font-medium ${
                   paymentMethod.key === "card" && isDisabled ? 'text-amber-600' : 'text-green-600'
@@ -408,6 +453,7 @@ function PayIndexContent(){
                   {paymentMethod.key === "paypal" && "✓ Buyer protection"}
                   {paymentMethod.key === "revolut" && "✓ Bank-grade security"}
                   {paymentMethod.key === "invoice" && "✓ Pay later"}
+                  {paymentMethod.key === "meter" && "✓ Pay at end of ride"}
                 </div>
               </button>
             );

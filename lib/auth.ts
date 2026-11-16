@@ -1,30 +1,16 @@
 import { cookies } from 'next/headers';
 import { prisma } from '@/lib/db';
 import { sign, verify } from 'jsonwebtoken';
-import { comparePassword as cmp, hashPassword as hsh } from '@/lib/crypto';
-import { randomBytes, randomUUID } from 'crypto';
+import { randomUUID } from 'crypto';
 import { hasPermission, isStaffRole, Permission } from '@/lib/permissions';
+import { getAuthSecret } from '@/lib/auth-secret';
+import { comparePassword, hashPassword } from '@/lib/crypto';
 
-function resolveAuthSecret() {
-  const configuredSecret = process.env.AUTH_SECRET || process.env.JWT_SECRET;
-  if (configuredSecret && configuredSecret.length >= 32) {
-    return configuredSecret;
-  }
+export { comparePassword, hashPassword };
 
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('AUTH_SECRET/JWT_SECRET env var is required in production and must be at least 32 characters');
-  }
+const SECRET = getAuthSecret();
 
-  const ephemeralSecret = randomBytes(48).toString('hex');
-  console.warn('⚠️ AUTH_SECRET/JWT_SECRET is missing or too short. Using an ephemeral development secret for this process only.');
-  return ephemeralSecret;
-}
-
-const SECRET = resolveAuthSecret();
-
-export function getAuthSecret(){
-  return SECRET;
-}
+export { getAuthSecret };
 
 export function signToken(payload: Record<string, any>, options?: { expiresIn?: string }){
   const tokenPayload = {
@@ -74,9 +60,6 @@ export async function isUserSessionRevoked(userId: number, iat?: number): Promis
     return false;
   }
 }
-
-export async function hashPassword(password: string){ return hsh(password); }
-export async function comparePassword(plain: string, hashed: string){ return cmp(plain, hashed); }
 
 export async function setSessionCookie(token: string){
   const jar = await cookies();

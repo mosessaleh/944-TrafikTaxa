@@ -1,20 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { getUserFromCookie } from '@/lib/auth';
+import { getUserFromCookie, getUserFromRequest } from '@/lib/auth';
 import { validateCSRFMiddleware } from '@/lib/csrf';
 import { notifyUserInvoiceReady } from '@/lib/notify';
 import { authorizeCardPayment } from '@/lib/payment-processor';
 import { sendEmail } from '@/lib/email';
+import { normalizeLang } from '@/lib/lang';
+import { emailPaymentMethodConfirmed } from '@/lib/customer-i18n';
 
-const ALLOWED_PAYMENT_METHODS = new Set(['invoice', 'card', 'cash', 'paypal', 'revolut', 'crypto']);
+const ALLOWED_PAYMENT_METHODS = new Set(['invoice', 'card', 'cash', 'paypal', 'revolut', 'crypto', 'meter']);
 
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    // 1. Authenticate user
-    const me = await getUserFromCookie();
+    // 1. Authenticate user (cookie session or WhatsApp payment token)
+    const me = (await getUserFromCookie()) || (await getUserFromRequest(request));
     if (!me) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -159,10 +161,16 @@ export async function POST(
 
       // Send email (non-critical)
       try {
-        await notifyUserInvoiceReady(fullBooking.user.email, fullBooking.user.firstName, {
-          bookingId: fullBooking.id,
-          price: fullBooking.price,
-        }, invoice.id);
+        await notifyUserInvoiceReady(
+          fullBooking.user.email,
+          fullBooking.user.firstName,
+          {
+            bookingId: fullBooking.id,
+            price: fullBooking.price,
+          },
+          normalizeLang(fullBooking.user.language),
+          invoice.id
+        );
       } catch (emailError) {
         console.error('Email send failed (non-critical):', emailError instanceof Error ? emailError.message : 'Unknown error');
       }
@@ -245,40 +253,44 @@ export async function POST(
         }, { status: 500 });
       }
 
-      // Send booking confirmation email
+      // Send booking confirmation email in the customer's language
       try {
-        const subject = `Booking Confirmed - #${fullBooking.id}`;
-        const html = `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-            <h2 style="color: #22c55e;">Booking Confirmed! ✅</h2>
-            <p>Dear ${fullBooking.user.firstName} ${fullBooking.user.lastName},</p>
-            <p>Your booking has been confirmed and payment has been authorized.</p>
-
-            <div style="background: #f8fafc; padding: 20px; border-radius: 8px; margin: 20px 0;">
-              <h3>Booking Details:</h3>
-              <ul>
-                <li><strong>Booking ID:</strong> ${fullBooking.id}</li>
-                <li><strong>Pickup:</strong> ${fullBooking.pickupAddress}</li>
-                <li><strong>Dropoff:</strong> ${fullBooking.dropoffAddress}</li>
-                <li><strong>Time:</strong> ${new Date(fullBooking.pickupTime).toLocaleString()}</li>
-                <li><strong>Vehicle:</strong> ${fullBooking.vehicleType?.title || 'Standard'}</li>
-                <li><strong>Price:</strong> ${fullBooking.price} DKK</li>
-                <li><strong>Payment Method:</strong> Card (Authorized)</li>
-              </ul>
-            </div>
-
-            <p><strong>Important:</strong> Your card has been authorized for this amount and will be captured after trip completion.</p>
-
-            <p>If you have any questions, please contact our support team.</p>
-
-            <p>Thank you for choosing 944 Trafik!</p>
-          </div>
-        `;
+        const lang = normalizeLang(fullBooking.user.language);
+        const { subject, html } = emailPaymentMethodConfirmed(lang, fullBooking.user.firstName, {
+          id: fullBooking.id,
+          pickupAddress: fullBooking.pickupAddress,
+          dropoffAddress: fullBooking.dropoffAddress,
+          pickupTime: new Date(fullBooking.pickupTime).toISOString(),
+          vehicleType: fullBooking.vehicleType?.title || null,
+          price: fullBooking.price,
+        });
 
         await sendEmail(fullBooking.user.email, subject, html);
       } catch (emailError) {
         console.error('Email send failed (non-critical):', emailError instanceof Error ? emailError.message : 'Unknown error');
       }
+
+    } else if (paymentMethod === 'meter') {
+      // Taxi meter (cash): confirm immediately, payment is settled in the car.
+      // Mirrors the WhatsApp meter booking behaviour.
+      updatedBooking = await prisma.ride.update({
+        where: { id: bookingId },
+        data: {
+          paymentMethod: 'meter',
+          paymentStatus: 'PAID',
+          status: statusUpper === 'PENDING' ? 'CONFIRMED' : undefined,
+          explanation: 'Payment by taxi meter (cash) at end of ride',
+          driverNote: 'CASH - METER RIDE'
+        },
+        include: {
+          vehicleType: {
+            select: {
+              title: true,
+              capacity: true
+            }
+          }
+        }
+      });
 
     } else {
       if (paymentMethod === 'card') {

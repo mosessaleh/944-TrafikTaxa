@@ -6,6 +6,8 @@ import { getSocketServer } from '@/lib/socket-server';
 import { sendPushToDriver } from '@/lib/notification-service';
 import { sendWAText } from '@/lib/wa-client';
 import { logWAError } from '@/lib/wa-logger';
+import { normalizeLang } from '@/lib/lang';
+import { waDriverAssigned } from '@/lib/customer-i18n';
 
 const { connectedDrivers } = require('@/lib/connected-drivers');
 
@@ -391,7 +393,7 @@ async function notifyRiderWhatsApp(rideId: number, driverId: number) {
 
     const user = await prisma.user.findUnique({
       where: { id: ride.userId },
-      select: { phone: true, firstName: true },
+      select: { phone: true, firstName: true, language: true },
     });
     if (!user?.phone) return;
 
@@ -401,9 +403,17 @@ async function notifyRiderWhatsApp(rideId: number, driverId: number) {
     });
     const driverName = driver ? `${driver.drFname} ${driver.drLname}`.trim() : 'Driver';
     const carInfo = driver?.car || 'N/A';
-    const driverPhone = driver?.drPhone ? `\n📞 ${driver.drPhone}` : '';
+    const driverPhone = driver?.drPhone || null;
 
-    const msg = `🚕 *Driver assigned!*\n\nDriver: ${driverName}\nCar: ${carInfo}${driverPhone}\n📋 Ride #${ride.id}\n📍 ${ride.pickupAddress} → ${ride.dropoffAddress}\n\nThe driver is on the way.`;
+    const lang = normalizeLang(user.language);
+    const msg = waDriverAssigned(lang, {
+      driverName,
+      car: carInfo,
+      driverPhone,
+      rideId: ride.id,
+      pickupAddress: ride.pickupAddress,
+      dropoffAddress: ride.dropoffAddress,
+    });
 
     sendWAText(user.phone, msg).catch(() => {});
   } catch (e) {

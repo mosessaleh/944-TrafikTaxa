@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { hashPassword } from '@/lib/auth';
+import { hashPassword, requireAdmin } from '@/lib/auth';
 import { validateRequestOrigin } from '@/lib/security-headers';
 
 const CreateSchema = z.object({
@@ -21,6 +21,8 @@ const CreateSchema = z.object({
 
 export async function GET() {
   try {
+    await requireAdmin();
+
     const partners = await prisma.partnerCompany.findMany({
       orderBy: { createdAt: 'desc' },
       select: {
@@ -48,6 +50,7 @@ export async function GET() {
 
 export async function POST(req: Request) {
   try {
+    await requireAdmin();
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(

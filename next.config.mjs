@@ -171,13 +171,17 @@ const nextConfig = {
 
     // Bundle analyzer (only in development)
     if (dev && process.env.ANALYZE === 'true') {
-      const { BundleAnalyzerPlugin } = require('webpack-bundle-analyzer');
-      config.plugins.push(
-        new BundleAnalyzerPlugin({
-          analyzerMode: 'server',
-          openAnalyzer: true,
-        })
-      );
+      try {
+        const { BundleAnalyzerPlugin } = require('webpack-bundle-analyzer');
+        config.plugins.push(
+          new BundleAnalyzerPlugin({
+            analyzerMode: 'server',
+            openAnalyzer: true,
+          })
+        );
+      } catch (analyzerError) {
+        console.warn('webpack-bundle-analyzer is not installed; skipping bundle analysis.');
+      }
     }
 
     return config;

@@ -49,6 +49,7 @@ export async function GET(request: Request) {
 
 export async function POST(req: Request) {
   try {
+    await requireAdmin();
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(

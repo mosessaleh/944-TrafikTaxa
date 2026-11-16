@@ -19,7 +19,11 @@ const envSchema = z.object({
   SMTP_PORT: z.string().regex(/^\d+$/, 'SMTP_PORT must be a number'),
   SMTP_USER: z.string().email('SMTP_USER must be a valid email'),
   SMTP_PASS: z.string().min(1, 'SMTP_PASS is required'),
-  FROM_EMAIL: z.string().email('FROM_EMAIL must be a valid email'),
+  FROM_EMAIL: z.string().min(1, 'FROM_EMAIL is required').refine((val) => {
+    const match = val.match(/<([^>]+)>/);
+    const email = match ? match[1].trim() : val.trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  }, 'FROM_EMAIL must be a valid email or "Name <email>" format'),
   
   // Optional: Resend Integration
   RESEND_API_KEY: z.string().optional(),

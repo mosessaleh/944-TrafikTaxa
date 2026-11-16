@@ -10,6 +10,7 @@ const sendWA = (to: string, text: string) => sendWAText(to, text);
 import type { AIResponse } from '@/lib/whatsapp-ai';
 import type { BotSession } from '@/lib/wa-sessions';
 import { getUserSession, touchSession, resetSession, createSession } from '@/lib/wa-sessions';
+import { getAvailablePaymentMethodsForUser } from '@/lib/payment-methods';
 import { detectLanguage, MSG, RESET_MSG, HELP_MSG, isGreeting, FAV_MSG, HIST_MSG, COMMAND_MENU, REBOOK_PROMPT, CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT } from '@/lib/wa-messages';
 import { logWAError, logWAWarning } from '@/lib/wa-logger';
 import { sendEmail } from '@/lib/email';
@@ -20,6 +21,8 @@ import { trackRegistrationCompleted, trackBookingCreated, trackBookingFailed } f
 import { limitOrThrow } from '@/lib/rate-limit';
 import { getInternalApiKey } from '@/lib/internal-api';
 import { applyCancellationPayment } from '@/lib/payment-processor';
+import { normalizeLang } from '@/lib/lang';
+import { emailVerifyCode } from '@/lib/customer-i18n';
 
 // Idempotency guard: Meta may redeliver the same message. Track recently
 // processed message ids to avoid double-processing (double booking/charge).
@@ -385,6 +388,7 @@ async function doRegister(
         email: email.trim(), firstName: fname.trim(), lastName: lname.trim(),
         phone: phone.trim(), address: addr.trim(), hashedPassword: hashed,
         emailVerifyCode: code, emailVerifyExpires: new Date(Date.now() + 36e5),
+        language: l,
       },
     });
 
@@ -403,15 +407,10 @@ async function doRegister(
     const resetLink = `${baseUrl}/reset?token=${resetToken}`;
     const verifyLink = `${baseUrl}/verify?email=${encodeURIComponent(email.trim())}`;
 
+    // Send the verification + password email in the customer's language.
+    const { subject, html } = emailVerifyCode(l, fname.trim(), code, verifyLink, resetLink);
     import('@/lib/email').then(({ sendEmail }) =>
-      sendEmail(email.trim(), 'Welcome to 944 Trafik - Verify Email & Set Password',
-        `<p>Welcome ${fname}!</p>
-        <p>Your verification code: <b>${code}</b>. It expires in 1 hour.</p>
-        <p><a href="${verifyLink}">Click here to verify your email</a></p>
-        <hr>
-        <p>Set your password here:</p>
-        <p><a href="${resetLink}">${resetLink}</a></p>
-        <p>This link expires in 30 minutes.</p>`).catch(() => {})
+      sendEmail(email.trim(), subject, html).catch(() => {})
     );
 
     return { ok: true, uid: user.id };
@@ -1304,66 +1303,118 @@ async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | '
     dropoff_not_found: { ar: '❌ لم يتم العثور على عنوان الوجهة. الرجاء كتابة العنوان كاملاً مع الرمز البريدي والمدينة.', dk: '❌ Destinationsadressen blev ikke fundet. Skriv venligst den fulde adresse med postnummer og by.', en: '❌ Dropoff address not found. Please write the full address with postal code and city.' },
   };
 
-  if (paymentChoice === 'fixed') {
+  const failBooking = async (book: any) => {
+    trackBookingFailed(book.error || 'unknown', phone, lang);
+    if (book.error === 'pickup_not_found') delete s.collected.pickupAddress;
+    if (book.error === 'dropoff_not_found') delete s.collected.dropoffAddress;
+    delete s.collected['_awaitingConfirm'];
+    await sendWA(phone, (errorMessages[book.error!] || { en: `❌ ${book.error}` })[lang] || `❌ ${book.error}`);
+    touchSession(s);
+  };
+
+  const resetAfterBooking = (bookingId: number) => {
+    s.stage = 'menu'; s.collected = { _language: lang }; s.chatHistory = [];
+    s.collected['_lastBookingId'] = String(bookingId);
+    s.collected['_lastBookingTs'] = String(Date.now());
+    touchSession(s);
+  };
+
+  if (paymentChoice === 'fixed' || paymentChoice === 'paypal' || paymentChoice === 'revolut') {
     await sendWA(phone, MSG.bookingCreating[lang]);
 
-    const book = await doCreateBooking(s, 'fixed');
-    if (!book.ok) {
-      trackBookingFailed(book.error || 'unknown', phone, lang);
-      if (book.error === 'pickup_not_found') delete s.collected.pickupAddress;
-      if (book.error === 'dropoff_not_found') delete s.collected.dropoffAddress;
-      // Clear awaiting confirm so cancel message doesn't try to cancel a non-existent booking
-      delete s.collected['_awaitingConfirm'];
-      await sendWA(phone, (errorMessages[book.error!] || { en: `❌ ${book.error}` })[lang] || `❌ ${book.error}`); touchSession(s); return;
-    }
+    const book = await doCreateBooking(s, paymentChoice);
+    if (!book.ok) { await failBooking(book); return; }
 
     const resolvedFrom = book.resolvedPickup || s.collected.pickupAddress || '';
     const resolvedTo = book.resolvedDropoff || s.collected.dropoffAddress || '';
     const resolvedStop = s.collected.stopAddress || undefined;
 
-    const lastBookingId = book.id!;
-    const lastBookingTs = Date.now();
-    s.stage = 'menu'; s.collected = { _language: lang }; s.chatHistory = [];
-    s.collected['_lastBookingId'] = String(lastBookingId);
-    s.collected['_lastBookingTs'] = String(lastBookingTs);
-    touchSession(s);
-    trackBookingCreated(lastBookingId, phone, book.price!, 'card', lang);
+    resetAfterBooking(book.id!);
+    trackBookingCreated(book.id!, phone, book.price!, paymentChoice === 'fixed' ? 'card' : paymentChoice, lang);
 
-    try {
-      const baseUrl = process.env.PUBLIC_BASE_URL || 'http://localhost:3000';
-      const { url, sessionId } = await createWhatsAppPaymentSession({
-        bookingId: book.id!,
-        amount: book.price!,
-        userId: s.userId!,
-        userPhone: phone,
-        baseUrl,
-      });
+    if (paymentChoice === 'fixed') {
+      try {
+        const baseUrl = process.env.PUBLIC_BASE_URL || 'http://localhost:3000';
+        const { url, sessionId } = await createWhatsAppPaymentSession({
+          bookingId: book.id!,
+          amount: book.price!,
+          userId: s.userId!,
+          userPhone: phone,
+          baseUrl,
+        });
 
-      // Store the checkout session id so the confirmation page can verify and
-      // record the payment even if the Stripe webhook is delayed or missed.
-      await (prisma as any).ride.update({
-        where: { id: book.id! },
-        data: { paymentRef: sessionId },
-      }).catch(() => {});
+        // Store the checkout session id so the confirmation page can verify and
+        // record the payment even if the Stripe webhook is delayed or missed.
+        await (prisma as any).ride.update({
+          where: { id: book.id! },
+          data: { paymentRef: sessionId },
+        }).catch(() => {});
 
-      await sendWA(phone, MSG.bookingCard(book.id!, book.vtName!, resolvedFrom, resolvedTo, book.price!, url, lang, resolvedStop));
-    } catch (e) {
-      logWAError('stripe_session_failed', e);
-      await sendWA(phone, '❌ Failed to create payment link. Please try again.');
+        await sendWA(phone, MSG.bookingCard(book.id!, book.vtName!, resolvedFrom, resolvedTo, book.price!, url, lang, resolvedStop));
+      } catch (e) {
+        logWAError('stripe_session_failed', e);
+        await sendWA(phone, '❌ Failed to create payment link. Please try again.');
+      }
+    } else {
+      // PayPal / Revolut: redirect the customer to the browser with their own
+      // signed token so they can pay without logging in.
+      try {
+        const baseUrl = process.env.PUBLIC_BASE_URL || 'http://localhost:3000';
+        const token = signToken(
+          { type: 'user', id: s.userId, bookingId: book.id, scope: 'wa_payment' },
+          { expiresIn: '24h' },
+        );
+        const payUrl = `${baseUrl}/pay?booking_id=${book.id}&token=${token}`;
+        const methodLabel = PAYMENT_METHOD_LABELS[paymentChoice]?.(lang) || paymentChoice;
+        const bodyText = lang === 'ar'
+          ? `✅ تم إنشاء حجزك #${book.id}.\n\n💳 لإتمام الدفع عبر ${methodLabel} اضغط الزر أدناه وستنتقل للمتصفح.`
+          : lang === 'dk'
+            ? `✅ Din booking #${book.id} er oprettet.\n\n💳 For at betale med ${methodLabel}, tryk på knappen nedenfor — du sendes til browseren.`
+            : `✅ Your booking #${book.id} has been created.\n\n💳 To pay with ${methodLabel}, tap the button below and you will be taken to the browser.`;
+        const buttonTitle = lang === 'ar' ? '💳 ادفع الآن' : lang === 'dk' ? '💳 Betal nu' : '💳 Pay now';
+        await sendWAUrlButton(phone, bodyText, payUrl, buttonTitle);
+      } catch (e) {
+        logWAError('payment_token_failed', e);
+        await sendWA(phone, '❌ Failed to create payment link. Please try again.');
+      }
     }
+    return;
+  }
+
+  if (paymentChoice === 'invoice') {
+    await sendWA(phone, MSG.bookingCreating[lang]);
+
+    const book = await doCreateBooking(s, 'invoice');
+    if (!book.ok) { await failBooking(book); return; }
+
+    const resolvedFrom = book.resolvedPickup || s.collected.pickupAddress || '';
+    const resolvedTo = book.resolvedDropoff || s.collected.dropoffAddress || '';
+    const timeDisplay = s.collected.pickupTime === 'now'
+      ? (lang === 'dk' ? 'NU' : lang === 'en' ? 'Now' : 'فوري')
+      : (s.collected.pickupTime || '---');
+
+    resetAfterBooking(book.id!);
+    trackBookingCreated(book.id!, phone, book.price!, 'invoice', lang);
+
+    const invoiceMsg = lang === 'ar'
+      ? `✅ تم تأكيد حجزك #${book.id} 🚕\n\n📍 من: ${resolvedFrom}\n📍 إلى: ${resolvedTo}\n🕐 ${timeDisplay}\n💰 السعر التقديري: ${book.price} DKK\n\n📄 الدفع بالفاتورة — ستصلك الفاتورة بعد الرحلة.`
+      : lang === 'dk'
+        ? `✅ Din booking #${book.id} er bekræftet 🚕\n\n📍 Fra: ${resolvedFrom}\n📍 Til: ${resolvedTo}\n🕐 ${timeDisplay}\n💰 Estimeret pris: ${book.price} DKK\n\n📄 Betaling via faktura — fakturaen sendes efter turen.`
+        : `✅ Your booking #${book.id} is confirmed 🚕\n\n📍 From: ${resolvedFrom}\n📍 To: ${resolvedTo}\n🕐 ${timeDisplay}\n💰 Estimated price: ${book.price} DKK\n\n📄 Payment by invoice — the invoice will be sent after the ride.`;
+
+    await sendWAButtons(
+      phone,
+      invoiceMsg,
+      [{ id: `cancel_ride_${book.id}`, title: CANCEL_BUTTON_LABEL[lang] }],
+    );
+    sendCommandList(phone, lang);
     return;
   }
 
   await sendWA(phone, MSG.bookingCreatingMeter[lang]);
 
   const book = await doCreateBooking(s, 'meter');
-  if (!book.ok) {
-    trackBookingFailed(book.error || 'unknown', phone, lang);
-    if (book.error === 'pickup_not_found') delete s.collected.pickupAddress;
-    if (book.error === 'dropoff_not_found') delete s.collected.dropoffAddress;
-    delete s.collected['_awaitingConfirm'];
-    await sendWA(phone, (errorMessages[book.error!] || { en: `❌ ${book.error}` })[lang] || `❌ ${book.error}`); touchSession(s); return;
-  }
+  if (!book.ok) { await failBooking(book); return; }
 
   const resolvedFrom = book.resolvedPickup || s.collected.pickupAddress || '';
   const resolvedTo = book.resolvedDropoff || s.collected.dropoffAddress || '';
@@ -1374,13 +1425,8 @@ async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | '
 
   const resolvedStop = s.collected.stopAddress || undefined;
 
-  const lastBookingId = book.id!;
-  const lastBookingTs = Date.now();
-  s.stage = 'menu'; s.collected = { _language: lang }; s.chatHistory = [];
-  s.collected['_lastBookingId'] = String(lastBookingId);
-  s.collected['_lastBookingTs'] = String(lastBookingTs);
-  touchSession(s);
-  trackBookingCreated(lastBookingId, phone, book.price!, 'meter', lang);
+  resetAfterBooking(book.id!);
+  trackBookingCreated(book.id!, phone, book.price!, 'meter', lang);
 
   await sendWAButtons(
     phone,
@@ -1653,7 +1699,7 @@ async function resolveAddress(
 
 async function doCreateBooking(
   session: BotSession,
-  paymentMethod: 'meter' | 'fixed'
+  paymentMethod: 'meter' | 'fixed' | 'invoice' | 'paypal' | 'revolut'
 ): Promise<{ ok: boolean; id?: number; price?: number; vtName?: string; resolvedPickup?: string; resolvedDropoff?: string; error?: string; failedAddress?: string }> {
   const { collected: c, userId: uid } = session;
   if (!uid) return { ok: false, error: 'User unknown' };
@@ -1750,11 +1796,21 @@ async function doCreateBooking(
   const price = await computePrice(dist, dur, pTime, vid, { isScheduled: isSched });
 
   const isMeter = paymentMethod === 'meter';
+  const isInvoice = paymentMethod === 'invoice';
+  const dbPaymentMethod = paymentMethod === 'fixed' ? 'card' : paymentMethod;
 
   const passengerCount = (() => {
     const p = parseInt(c.passengerCount || '');
     return Number.isFinite(p) && p >= 1 && p <= 16 ? p : 1;
   })();
+
+  const explanation = isMeter
+    ? 'WhatsApp booking - cash payment (meter)'
+    : isInvoice
+      ? 'WhatsApp booking - payment by invoice'
+      : paymentMethod === 'fixed'
+        ? 'WhatsApp booking - awaiting card payment via Stripe'
+        : `WhatsApp booking - awaiting ${paymentMethod} payment`;
 
   const booking = await (prisma as any).ride.create({
     data: {
@@ -1766,12 +1822,10 @@ async function doCreateBooking(
       stopLatLon: stopResolved ? { lat: stopResolved.lat, lon: stopResolved.lon } : null,
       scheduled: isSched, pickupTime: pTime,
       distanceKm: Math.round(dist * 100) / 100, durationMin: dur, price,
-      status: isMeter ? 'CONFIRMED' : 'PENDING',
+      status: isMeter || isInvoice ? 'CONFIRMED' : 'PENDING',
       paymentStatus: isMeter ? 'PAID' : 'UNPAID',
-      paymentMethod: isMeter ? 'meter' : 'card',
-      explanation: isMeter
-        ? 'WhatsApp booking - cash payment (meter)'
-        : 'WhatsApp booking - awaiting card payment via Stripe',
+      paymentMethod: dbPaymentMethod,
+      explanation,
       driverNote: isMeter ? 'CASH - METER RIDE' : null,
       vehicleTypeId: vid, driverQueue: [],
     },
@@ -2100,13 +2154,48 @@ async function handleBookingFlowSubmission(phone: string, flowData: Record<strin
     delete s.collected.pickupTimeISO;
   }
 
-  if (/^(card|fixed|online|kort|dankort|بطاقة|فيزا|visa)$/i.test(payment)) {
-    s.collected.paymentPreference = 'fixed';
-  } else {
-    s.collected.paymentPreference = 'meter';
-  }
-
+  // Payment method is selected dynamically after submission — the list mirrors
+  // exactly the payment methods enabled on the main site for this customer.
   s.stage = 'payment';
+  s.collected['_awaitingPaymentMethod'] = 'true';
+  s.chatHistory = [];
+  touchSession(s);
+
+  const availableMethods = await getAvailablePaymentMethodsForUser(user.id);
+  await sendPaymentMethodList(phone, lang, availableMethods);
+  return;
+}
+
+const PAYMENT_METHOD_LABELS: Record<string, (lang: 'ar' | 'dk' | 'en') => string> = {
+  meter: (lang) => (lang === 'ar' ? 'عداد (كاش)' : lang === 'dk' ? 'Taxameter (kontant)' : 'Meter (cash)'),
+  fixed: (lang) => (lang === 'ar' ? 'بطاقة (أونلاين)' : lang === 'dk' ? 'Kort (online)' : 'Card (online)'),
+  card: (lang) => (lang === 'ar' ? 'بطاقة (أونلاين)' : lang === 'dk' ? 'Kort (online)' : 'Card (online)'),
+  invoice: (lang) => (lang === 'ar' ? 'فاتورة' : lang === 'dk' ? 'Faktura' : 'Invoice'),
+  paypal: () => 'PayPal',
+  revolut: () => 'Revolut',
+};
+
+async function sendPaymentMethodList(
+  phone: string,
+  lang: 'ar' | 'dk' | 'en',
+  methods: { key: string; title: string; description?: string | null }[],
+) {
+  const rows = methods.map((m) => ({
+    id: `pay_${m.key === 'card' ? 'fixed' : m.key}`,
+    title: PAYMENT_METHOD_LABELS[m.key]?.(lang) || m.title,
+  }));
+  const header =
+    lang === 'ar'
+      ? '💳 اختر طريقة الدفع:'
+      : lang === 'dk'
+        ? '💳 Vælg betalingsmetode:'
+        : '💳 Choose payment method:';
+  const buttonText =
+    lang === 'ar' ? 'طرق الدفع' : lang === 'dk' ? 'Betalingsmetoder' : 'Payment methods';
+  await sendWAList(phone, header, [{ title: 'payment_methods', rows }], buttonText);
+}
+
+async function sendBookingSummaryAndConfirm(s: BotSession, phone: string, lang: 'ar' | 'dk' | 'en') {
   s.collected['_awaitingConfirm'] = 'true';
   s.chatHistory = [];
   touchSession(s);
@@ -2119,11 +2208,14 @@ async function handleBookingFlowSubmission(phone: string, flowData: Record<strin
         ? '❌ Vi kunne ikke finde adresserne. Skriv venligst den fulde adresse med postnummer og by.'
         : '❌ We could not resolve the addresses. Please write the full address with postal code and city.');
     delete s.collected['_awaitingConfirm'];
+    delete s.collected['_awaitingPaymentMethod'];
     touchSession(s);
     await sendBookingFlow(phone, lang);
     return;
   }
 
+  const pickup = s.collected.pickupAddress || '';
+  const dropoff = s.collected.dropoffAddress || '';
   const timeDisplay = s.collected.pickupTime === 'now'
     ? (lang === 'dk' ? 'NU' : lang === 'en' ? 'Now' : 'فوري')
     : (s.collected.pickupTime || '---');
@@ -2132,9 +2224,7 @@ async function handleBookingFlowSubmission(phone: string, flowData: Record<strin
     ? (lang === 'ar' ? `\n🛑 محطة: ${s.collected.stopAddress}` : lang === 'dk' ? `\n🛑 Stop: ${s.collected.stopAddress}` : `\n🛑 Stop: ${s.collected.stopAddress}`)
     : '';
 
-  const paymentLabel = s.collected.paymentPreference === 'fixed'
-    ? (lang === 'ar' ? 'بطاقة (أونلاين)' : lang === 'dk' ? 'Kort (online)' : 'Card (online)')
-    : (lang === 'ar' ? 'عداد (كاش)' : lang === 'dk' ? 'Taxameter (kontant)' : 'Meter (cash)');
+  const paymentLabel = PAYMENT_METHOD_LABELS[s.collected.paymentPreference || 'meter']?.(lang) || 'Meter (cash)';
 
   let summary = lang === 'ar'
     ? `📋 ملخص الحجز:\n\n📍 من: ${pickup}\n📍 إلى: ${dropoff}${stopLine}\n🕐 ${timeDisplay}\n👥 الركاب: ${s.collected.passengerCount}\n💵 الدفع: ${paymentLabel}`
@@ -2603,10 +2693,11 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     if (msg.toLowerCase() === 'resend' || msg === 'إعادة' || msg === 'اعادة') {
       const user = await prisma.user.findUnique({
         where: { id: s.userId! },
-        select: { email: true, firstName: true },
+        select: { email: true, firstName: true, language: true },
       });
       if (!user) {
-        await sendWA(phone, 'خطأ. أرسل /reset للبدء من جديد.');
+        const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
+        await sendWA(phone, lang === 'ar' ? 'خطأ. أرسل /reset للبدء من جديد.' : lang === 'dk' ? 'Fejl. Send /reset for at starte forfra.' : 'Error. Send /reset to start over.');
         return;
       }
 
@@ -2616,8 +2707,9 @@ async function handleMessage(phone: string, text: string, contactName: string) {
         data: { emailVerifyCode: newCode, emailVerifyExpires: new Date(Date.now() + 36e5) },
       });
 
-      sendEmail(user.email, 'Verify your email - 944 Trafik',
-        `<p>Your verification code: <b>${newCode}</b>. It expires in 1 hour.</p>`).catch(() => {});
+      const userLang = normalizeLang(user.language);
+      const { subject, html } = emailVerifyCode(userLang, user.firstName || '', newCode);
+      sendEmail(user.email, subject, html).catch(() => {});
 
       const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
       await sendWA(phone, MSG.codeResent[lang](user.email));
@@ -2630,7 +2722,8 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       });
 
       if (!user) {
-        await sendWA(phone, 'خطأ. أرسل /reset للبدء من جديد.');
+        const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
+        await sendWA(phone, lang === 'ar' ? 'خطأ. أرسل /reset للبدء من جديد.' : lang === 'dk' ? 'Fejl. Send /reset for at starte forfra.' : 'Error. Send /reset to start over.');
         return;
       }
 
@@ -2673,6 +2766,20 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
     await sendWA(phone, MSG.askCode[lang]);
     return;
+  }
+
+  // ---- Dynamic payment method selection (WhatsApp interactive list) ----
+  if (s.collected['_awaitingPaymentMethod'] && /^pay_/.test(msg)) {
+    const methodKey = msg.slice(4);
+    const VALID_PAYMENT_KEYS = ['meter', 'fixed', 'invoice', 'paypal', 'revolut'];
+    if (VALID_PAYMENT_KEYS.includes(methodKey)) {
+      delete s.collected['_awaitingPaymentMethod'];
+      s.collected.paymentPreference = methodKey;
+      touchSession(s);
+      const plang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
+      await sendBookingSummaryAndConfirm(s, phone, plang);
+      return;
+    }
   }
 
   // ---- Payment button handling (from WhatsApp interactive buttons) ----

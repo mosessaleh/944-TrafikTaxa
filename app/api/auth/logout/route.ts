@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { clearSessionCookie } from '@/lib/auth';
 import jwt from 'jsonwebtoken';
-import { PrismaClient } from '@prisma/client';
 import { getAuthSecret } from '@/lib/auth';
+import { prisma } from '@/lib/db';
 import { blacklistToken, extractJtiFromToken, revokeDriverSessions } from '@/lib/session-manager';
 
-const prisma = new PrismaClient();
 const JWT_SECRET = getAuthSecret();
 
 function extractDriverIdFromToken(token: string): number | null {

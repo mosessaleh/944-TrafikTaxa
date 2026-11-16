@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requirePermission } from '@/lib/auth';
 import { sendPaymentReminderEmail, sendLateFeeNotificationEmail } from '@/lib/mail';
+import { normalizeLang } from '@/lib/lang';
 
 interface InvoiceWithUser {
   id: number;
@@ -168,12 +169,13 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ success: true, message: 'Payment confirmed' });
 
       case 'send_reminder':
-        // Send payment reminder email
+        // Send payment reminder email in the customer's language
         const reminderResult = await sendPaymentReminderEmail(
           invoice.user.email,
           invoice.invoiceNumber,
           invoice.dueDate.toISOString(),
-          invoice.paymentAmount || invoice.ride?.price || 0
+          invoice.paymentAmount || invoice.ride?.price || 0,
+          normalizeLang(invoice.user.language)
         );
 
         if (!reminderResult.sent) {
@@ -211,7 +213,8 @@ export async function POST(request: NextRequest) {
             invoice.invoiceNumber,
             lateFeeAmount,
             newDueDate.toISOString(),
-            totalAmount
+            totalAmount,
+            normalizeLang(invoice.user.language)
           );
 
           if (!lateFeeResult.sent) {
@@ -245,7 +248,8 @@ export async function POST(request: NextRequest) {
             invoice.invoiceNumber,
             lateFeeAmount,
             newDueDate.toISOString(),
-            totalAmount
+            totalAmount,
+            normalizeLang(invoice.user.language)
           );
 
           if (!lateFeeResult.sent) {

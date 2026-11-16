@@ -4,6 +4,8 @@ import { prisma } from '@/lib/db';
 import { getUserFromCookie } from '@/lib/auth';
 import { sendEmail } from '@/lib/email';
 import { clientIpKey, limitOrThrow } from '@/lib/rate-limit';
+import { normalizeLang } from '@/lib/lang';
+import { emailVerifyCode } from '@/lib/customer-i18n';
 
 export async function POST(req: Request){
   try{
@@ -23,7 +25,10 @@ export async function POST(req: Request){
     const expires = new Date(Date.now() + 1000 * 60 * 15);
 
     await prisma.user.update({ where: { id: me.id }, data: { pendingEmailCode: code, pendingEmailExpires: expires } });
-    await sendEmail(user.pendingEmail, 'Verify your new email', `<p>Your verification code is <b>${code}</b>. It expires in 15 minutes.</p>`);
+
+    const lang = normalizeLang(user.language);
+    const { subject, html } = emailVerifyCode(lang, user.firstName || '', code);
+    await sendEmail(user.pendingEmail, subject, html);
     return NextResponse.json({ ok:true });
   }catch(e:any){
     return NextResponse.json({ ok:false, error:'Invalid request' }, { status:400 });

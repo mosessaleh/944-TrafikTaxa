@@ -8,6 +8,7 @@ import { getAuthSecret } from '@/lib/auth';
 import { notifyCustomerPickedUp, notifyCustomerCompleted } from '@/lib/whatsapp-notify';
 import { sendWAButtons } from '@/lib/wa-client';
 import { sendRatingButtons } from '@/lib/wa-rating';
+import { normalizeLang } from '@/lib/lang';
 
 const JWT_SECRET = getAuthSecret();
 
@@ -275,6 +276,7 @@ export async function PUT(req: NextRequest, { params }: { params: { id: string }
                 bookingId: ride.id,
                 price: Number(ride.price).toFixed(2),
               },
+              normalizeLang(ride.user.language),
               invoice.id
             );
           } catch (notifyError) {

@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { sendPushToUser } from '@/lib/notification-service';
 import { requireDriverByJWT } from '@/lib/auth';
+import { resolveUserLanguage } from '@/lib/lang';
+import { pushRideAccepted } from '@/lib/customer-i18n';
 
 const AcceptRideSchema = z.object({
   driverId: z.number().int().positive('Invalid driver ID').optional(),
@@ -82,8 +84,10 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
       }
     });
 
-    // Send push notification to user
-    await sendPushToUser(ride.userId, 'Ride Accepted', `Your ride #${rideId} has been accepted by a driver.`, {
+    // Send push notification to user in their own language
+    const lang = await resolveUserLanguage(ride.userId);
+    const push = pushRideAccepted(lang, rideId);
+    await sendPushToUser(ride.userId, push.title, push.body, {
       bookingId: rideId,
     });
 

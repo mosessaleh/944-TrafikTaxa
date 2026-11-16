@@ -77,6 +77,10 @@ export async function GET(req: NextRequest, { params }: { params: { driverId: st
       ok: true,
       driver: {
         ...driver,
+        // Strip sensitive fields before returning
+        drPass: undefined,
+        apiKey: undefined,
+        cpr: undefined,
         vehicle
       }
     });

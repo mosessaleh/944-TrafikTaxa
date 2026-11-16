@@ -5,6 +5,8 @@ import { prisma } from '@/lib/db';
 import { hashPassword, setSessionCookie, signToken } from '@/lib/auth';
 import { sendEmail } from '@/lib/email';
 import { validateRequestOrigin } from '@/lib/security-headers';
+import { normalizeLang } from '@/lib/lang';
+import { emailVerifyCode } from '@/lib/customer-i18n';
 
 const Schema = z.object({
   email: z.string().email(),
@@ -12,7 +14,8 @@ const Schema = z.object({
   firstName: z.string().min(1).regex(/^[\u0600-\u06FF\s\-'.a-zA-Z]+$/u, "First name contains invalid characters"),
   lastName: z.string().min(1).regex(/^[\u0600-\u06FF\s\-'.a-zA-Z]+$/u, "Last name contains invalid characters"),
   phone: z.string().min(6),
-  address: z.string().min(1)
+  address: z.string().min(1),
+  language: z.enum(['ar', 'dk', 'en']).optional()
 });
 
 export async function POST(req: Request){
@@ -39,6 +42,8 @@ export async function POST(req: Request){
     const hashedPassword = await hashPassword(data.password);
     const code = crypto.randomInt(100000, 999999).toString();
     const expires = new Date(Date.now()+1000*60*60); // 1 hour expiry
+    // لغة العميل: إن لم تُمرَّر نستخدم الإنجليزية كافتراضي (بدل الافتراضي الدنماركي في قاعدة البيانات)
+    const lang = normalizeLang(data.language ?? 'en');
 
     const { password, ...userData } = data;
 
@@ -49,13 +54,15 @@ export async function POST(req: Request){
         lastName: userData.lastName,
         phone: userData.phone,
         address: userData.address,
+        language: lang,
         hashedPassword,
         emailVerifyCode: code,
         emailVerifyExpires: expires
       }
     });
 
-    const mail = await sendEmail(data.email, 'Verify your email', `<p>Your verification code is <b>${code}</b>. It expires in 1 hour.</p>`);
+    const { subject, html } = emailVerifyCode(lang, user.firstName, code);
+    const mail = await sendEmail(data.email, subject, html);
 
     const token = signToken({ id: user.id, type: 'user', role: user.role });
     await setSessionCookie(token);

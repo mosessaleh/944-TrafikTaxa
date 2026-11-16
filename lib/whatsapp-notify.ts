@@ -1,24 +1,34 @@
 import { prisma } from '@/lib/db';
 import { sendWAText, sendWATemplate } from '@/lib/wa-client';
 import { logWAError } from '@/lib/wa-logger';
-import { resetSession, getUserSession } from '@/lib/wa-sessions';
+import { resetSession } from '@/lib/wa-sessions';
+import { normalizeLang, type Lang } from '@/lib/lang';
 
-type Lang = 'ar' | 'dk' | 'en';
-
-async function getLang(phone: string): Promise<Lang> {
-  const s = await getUserSession(phone);
-  const lang = s?.collected?.['_language'];
-  if (lang === 'ar' || lang === 'dk' || lang === 'en') return lang;
-  return 'en';
+/**
+ * جلب لغة العميل الأساسية من قاعدة البيانات (وليس من جلسة واتساب)
+ * والافتراضي عند الفشل هو الإنجليزية.
+ */
+async function getUserLang(userId: number): Promise<Lang> {
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { language: true },
+    });
+    return normalizeLang(user?.language);
+  } catch {
+    return 'en';
+  }
 }
 
 async function sendTemplateOrText(
   phone: string,
   templateName: string,
+  lang: Lang,
   params: string[],
   fallbackText: string,
 ): Promise<void> {
-  const sent = await sendWATemplate(phone, templateName, 'en', params);
+  const templateLang = lang === 'dk' ? 'da' : lang;
+  const sent = await sendWATemplate(phone, templateName, templateLang, params);
   if (!sent) {
     await sendWAText(phone, fallbackText);
   }
@@ -34,13 +44,14 @@ export async function notifyCustomerPickedUp(rideId: number) {
       select: {
         id: true,
         dropoffAddress: true,
+        userId: true,
         user: { select: { phone: true, firstName: true } },
       },
     });
 
     if (!ride?.user?.phone) return;
 
-    const lang = await getLang(ride.user.phone);
+    const lang = await getUserLang(ride.userId);
 
     const msg = lang === 'ar'
       ? `✅ *تم اصطحابك!*\n\n📋 رقم الرحلة: #${ride.id}\n📍 الوجهة: ${ride.dropoffAddress}\n\nاستمتع برحلتك! 🚕`
@@ -48,7 +59,7 @@ export async function notifyCustomerPickedUp(rideId: number) {
         ? `✅ *Du er blevet hentet!*\n\n📋 Tur #${ride.id}\n📍 Destination: ${ride.dropoffAddress}\n\nGod tur! 🚕`
         : `✅ *You've been picked up!*\n\n📋 Ride #${ride.id}\n📍 Heading to: ${ride.dropoffAddress}\n\nEnjoy your ride! 🚕`;
 
-    await sendTemplateOrText(ride.user.phone, 'ride_picked_up', [
+    await sendTemplateOrText(ride.user.phone, 'ride_picked_up', lang, [
       String(ride.id),
       ride.dropoffAddress,
     ], msg);
@@ -68,13 +79,14 @@ export async function notifyCustomerCompleted(rideId: number, invoiceId: number)
         id: true,
         price: true,
         paymentMethod: true,
+        userId: true,
         user: { select: { phone: true, firstName: true, email: true } },
       },
     });
 
     if (!ride?.user?.phone) return;
 
-    const lang = await getLang(ride.user.phone);
+    const lang = await getUserLang(ride.userId);
     const baseUrl = process.env.PUBLIC_BASE_URL || process.env.NEXTAUTH_URL || 'http://localhost:3000';
     const invoiceLink = `${baseUrl}/invoice/${invoiceId}`;
 
@@ -91,7 +103,7 @@ export async function notifyCustomerCompleted(rideId: number, invoiceId: number)
         ? `🏁 *Turen er gennemført!*\n\n📋 Tur #${ride.id}\n💰 Pris: ${priceDisplay} DKK\n💵 Betaling: ${paymentLabel}\n\n🧾 *Kvittering:* ${invoiceLink}\n\nTak fordi du valgte 944 Trafik! 🚕`
         : `🏁 *Ride completed!*\n\n📋 Ride #${ride.id}\n💰 Price: ${priceDisplay} DKK\n💵 Payment: ${paymentLabel}\n\n🧾 *Receipt:* ${invoiceLink}\n\nThank you for choosing 944 Trafik! 🚕`;
 
-    await sendTemplateOrText(ride.user.phone, 'ride_completed', [
+    await sendTemplateOrText(ride.user.phone, 'ride_completed', lang, [
       String(ride.id),
       priceDisplay,
       invoiceLink,

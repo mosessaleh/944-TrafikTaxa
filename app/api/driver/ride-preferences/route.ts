@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { PrismaClient } from '@prisma/client';
 import { verify } from 'jsonwebtoken';
 import { checkTokenBlacklist, getAuthSecret } from '@/lib/auth';
+import { prisma } from '@/lib/db';
 
-const prisma = new PrismaClient();
 const JWT_SECRET = getAuthSecret();
 
 async function getDriverIdFromToken(request: NextRequest): Promise<number | null> {

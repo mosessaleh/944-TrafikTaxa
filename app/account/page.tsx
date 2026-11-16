@@ -2,8 +2,8 @@ import dynamic from 'next/dynamic';
 import dkMessages from '../../messages/dk.json';
 import enMessages from '../../messages/en.json';
 
-// Translation function
-function useTranslations() {
+// Translation function (not a React hook)
+function getTranslations() {
   const language = typeof window !== 'undefined' ? (localStorage.getItem('language') || 'dk') : 'dk';
 
   const t = (key: string) => {
@@ -22,7 +22,7 @@ function useTranslations() {
 const AccountClient = dynamic(() => import("@/components/account-client"), {
   ssr: false,
   loading: () => {
-    const t = useTranslations();
+    const t = getTranslations();
     return (
       <div className="min-h-screen pt-20 pb-8">
         <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">

@@ -30,6 +30,15 @@ export async function POST(request: NextRequest) {
     const bytes = await file.arrayBuffer();
     const buffer = Buffer.from(bytes);
 
+    // Verify actual image content (magic bytes) instead of trusting the client MIME type
+    const isJpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    const isPng = buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+    const isWebp = buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP';
+
+    if (!isJpeg && !isPng && !isWebp) {
+      return NextResponse.json({ ok: false, error: 'File content is not a valid image' }, { status: 400 });
+    }
+
     // Create uploads directory if it doesn't exist
     const uploadsDir = join(process.cwd(), 'public', 'uploads', 'drivers');
     try {
@@ -55,9 +64,8 @@ export async function POST(request: NextRequest) {
         .jpeg({ quality: 80 })
         .toBuffer();
     } catch (sharpError) {
-      console.error('Sharp processing failed, saving original file:', sharpError);
-      // If Sharp fails, save the original file
-      finalBuffer = buffer;
+      console.error('Sharp processing failed:', sharpError);
+      return NextResponse.json({ ok: false, error: 'Invalid image file' }, { status: 400 });
     }
 
     // Save file

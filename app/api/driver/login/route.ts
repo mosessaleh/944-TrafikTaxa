@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
+import { prisma } from '@/lib/db';
 import { createDriverSession, sendLoginNotificationEmail, getClientIp } from '@/lib/session-manager';
 
 const {
@@ -8,8 +8,6 @@ const {
   ensureDriverScheduleTables,
   invalidateDriverScheduleCache
 } = require('@/lib/driver-schedule');
-
-const prisma = new PrismaClient();
 
 const DRIVER_CORS_METHODS = 'POST, OPTIONS';
 const DRIVER_CORS_HEADERS = 'Content-Type';

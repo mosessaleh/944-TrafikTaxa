@@ -2,6 +2,8 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { sendWAText, sendWATemplate } from '@/lib/wa-client';
 import { logWAError } from '@/lib/wa-logger';
+import { normalizeLang } from '@/lib/lang';
+import { waRideReminder } from '@/lib/customer-i18n';
 
 export async function GET() {
   try {
@@ -26,16 +28,18 @@ export async function GET() {
 
         const user = await prisma.user.findUnique({
           where: { id: ride.userId },
-          select: { phone: true },
+          select: { phone: true, language: true },
         });
         if (!user?.phone) continue;
 
+        const lang = normalizeLang(user.language);
         const pickupTime = new Date(ride.pickupTime);
         const timeStr = pickupTime.toLocaleTimeString('da-DK', { hour: '2-digit', minute: '2-digit' });
 
-        const msg = `⏰ Reminder: Your ride is in 15 minutes! 🚕\n\nBooking: #${ride.id}\nTime: ${timeStr}`;
+        const msg = waRideReminder(lang, ride.id, timeStr);
 
-        const templateSent = await sendWATemplate(user.phone, 'ride_reminder', 'en', [
+        const templateLang = lang === 'dk' ? 'da' : lang;
+        const templateSent = await sendWATemplate(user.phone, 'ride_reminder', templateLang, [
           String(ride.id),
           timeStr,
         ]);

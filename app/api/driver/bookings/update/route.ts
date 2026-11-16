@@ -5,19 +5,10 @@ import { sendEmail } from '@/lib/email';
 import { requireDriverByApiKey } from '@/lib/auth';
 import { chargeSavedPaymentMethod } from '@/lib/payment-processor';
 import { validateDriverApiOrigin } from '@/lib/security-headers';
+import { normalizeLang } from '@/lib/lang';
+import { emailRideStatus } from '@/lib/customer-i18n';
 
 const Schema = z.object({ id: z.number().int(), action: z.enum(['DELIVERED']) });
-
-function emailTpl(subject: string, body: string) {
-  return {
-    subject,
-    html: `<div style="font-family:Arial,Helvetica,sans-serif;line-height:1.6;color:#0f172a">
-  <h2 style="margin:0 0 12px">${subject}</h2>
-  <p>${body}</p>
-  <p style="margin-top:16px;color:#475569;font-size:13px">944 Trafik<br/>Frederikssund - Phone: 26444944 - Email: trafik@944.dk</p>
-</div>`,
-  };
-}
 
 export async function POST(req: NextRequest) {
   const originCheck = validateDriverApiOrigin(req);
@@ -216,10 +207,9 @@ export async function POST(req: NextRequest) {
     try {
       if (action === 'DELIVERED') {
         const invoiceLink = `${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/account?tab=invoices`;
-        const { subject, html } = emailTpl(
-          'Thank you for choosing 944 Trafik!',
-          `Your ride <b>#${ride.id}</b> has been completed successfully. Thank you for choosing 944 Trafik for your transportation needs. We hope to serve you again soon!<br/><br/>Your invoice has been generated and is available in your account: <a href="${invoiceLink}">View Invoice</a>`
-        );
+        const lang = normalizeLang(ride.user.language);
+        const firstName = ride.user.firstName || ride.user.lastName || 'Customer';
+        const { subject, html } = emailRideStatus(lang, 'DELIVERED', firstName, ride.id, undefined, invoiceLink);
         await sendEmail(email, subject, html);
       }
     } catch (e) {

@@ -6,6 +6,8 @@ import { notifyUserInvoiceReady } from '@/lib/notify';
 import { getSocketServer } from '@/lib/socket-server';
 import { sendPushToUser } from '@/lib/notification-service';
 import { getAuthSecret } from '@/lib/auth';
+import { normalizeLang } from '@/lib/lang';
+import { pushRideCompletedCard, pushRideCompletedCash, pushRideCompletedInvoice } from '@/lib/customer-i18n';
 
 const JWT_SECRET = getAuthSecret();
 
@@ -62,6 +64,8 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     if (ride.status !== 'IN_PROGRESS') {
       return NextResponse.json({ ok: false, error: 'Ride is not in progress' }, { status: 400 });
     }
+
+    const lang = normalizeLang(ride.user?.language);
 
     let paymentResult: PaymentResult | null = null;
 
@@ -167,7 +171,7 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
             await notifyUserInvoiceReady(ride.user.email, ride.user.firstName, {
               bookingId: ride.id,
               price: Number(ride.price).toFixed(2)
-            }, invoice.id);
+            }, lang, invoice.id);
           } catch (notifyError) {
             console.error('Failed to notify user about invoice:', notifyError);
           }
@@ -175,16 +179,19 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
 
       // Send push notification based on payment method
       if (paymentResult?.success) {
-        await sendPushToUser(ride.userId, 'Ride Completed', `Your ride #${rideId} has been completed. Payment of ${Number(ride.price).toFixed(2)} DKK has been charged to your card.`, {
+        const push = pushRideCompletedCard(lang, rideId, Number(ride.price).toFixed(2));
+        await sendPushToUser(ride.userId, push.title, push.body, {
           bookingId: rideId,
           invoiceId: invoice.id,
         });
       } else if (ride.paymentMethod === 'cash') {
-        await sendPushToUser(ride.userId, 'Ride Completed', `Your ride #${rideId} has been completed. Payment was collected in cash.`, {
+        const push = pushRideCompletedCash(lang, rideId);
+        await sendPushToUser(ride.userId, push.title, push.body, {
           bookingId: rideId,
         });
       } else {
-        await sendPushToUser(ride.userId, 'Ride Completed', `Your ride #${rideId} has been completed. Invoice #${invoice.invoiceNumber} is ready for payment.`, {
+        const push = pushRideCompletedInvoice(lang, rideId, invoice.invoiceNumber);
+        await sendPushToUser(ride.userId, push.title, push.body, {
           bookingId: rideId,
           invoiceId: invoice.id,
         });

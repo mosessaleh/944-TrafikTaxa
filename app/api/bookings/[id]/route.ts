@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { getUserFromCookie } from '@/lib/auth';
+import { getUserFromCookie, getUserFromRequest } from '@/lib/auth';
 import { validateCSRFMiddleware } from '@/lib/csrf';
 
 export async function PATCH(req: Request, { params }: { params: { id: string } }) {
@@ -59,7 +59,7 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
 
 export async function GET(req: Request, { params }: { params: { id: string } }) {
   try {
-    const u = await getUserFromCookie();
+    const u = (await getUserFromCookie()) || (await getUserFromRequest(req));
     if (!u) return NextResponse.json({ ok: false }, { status: 401 });
 
     if (u.type !== 'user') {

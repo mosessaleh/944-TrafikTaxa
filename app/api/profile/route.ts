@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import crypto from 'crypto';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { getUserFromCookie } from '@/lib/auth';
+import { getUserFromCookie, getUserFromRequest } from '@/lib/auth';
 import { validateCSRFMiddleware } from '@/lib/csrf';
 import { limitCSRFValidationFailures, clientIpKey } from '@/lib/rate-limit';
 
@@ -14,8 +14,8 @@ const Schema = z.object({
   address: z.string().min(1)
 });
 
-export async function GET(){
-  const me = await getUserFromCookie();
+export async function GET(req: Request){
+  const me = (await getUserFromCookie()) || (await getUserFromRequest(req));
   if(!me) return NextResponse.json({ ok:false, me:null }, { status:200 });
   const safe = await prisma.user.findUnique({ where:{ id: me.id }, select:{ id:true, email:true, emailVerified:true, firstName:true, lastName:true, phone:true, address:true, role:true, canPayByInvoice:true, language:true } });
   return NextResponse.json({ ok:true, me: safe });

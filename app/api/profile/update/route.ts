@@ -7,6 +7,8 @@ import { sendEmail } from '@/lib/email';
 import { validateRequestOrigin } from '@/lib/security-headers';
 import { validateCSRFMiddleware } from '@/lib/csrf';
 import { limitCSRFValidationFailures, clientIpKey } from '@/lib/rate-limit';
+import { normalizeLang } from '@/lib/lang';
+import { emailVerifyCode } from '@/lib/customer-i18n';
 
 const Schema = z.object({
   firstName: z.string().min(1).optional(),
@@ -14,7 +16,7 @@ const Schema = z.object({
   phone: z.string().min(6).optional(),
   address: z.string().min(1).optional(),
   email: z.string().email().optional(),
-  language: z.enum(['dk', 'en']).optional()
+  language: z.enum(['ar', 'dk', 'en']).optional()
 }).refine((data) => {
   // For language-only updates, make other fields truly optional
   if (Object.keys(data).length === 1 && data.language) {
@@ -98,7 +100,9 @@ export async function POST(req: Request){
         }
       });
 
-      await sendEmail(data.email!, 'Verify your new email', `<p>Your verification code is <b>${code}</b>. It expires in 1 hour.</p>`);
+      const lang = normalizeLang((me as any).language);
+      const { subject, html } = emailVerifyCode(lang, (me as any).firstName || '', code);
+      await sendEmail(data.email!, subject, html);
       pendingNotice = true;
     } else {
         await prisma.user.update({

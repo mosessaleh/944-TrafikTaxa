@@ -3,6 +3,8 @@ import { prisma } from '@/lib/db';
 import { verify } from 'jsonwebtoken';
 import { sendPushToUser } from '@/lib/notification-service';
 import { getAuthSecret } from '@/lib/auth';
+import { resolveUserLanguage } from '@/lib/lang';
+import { pushDriverArrived } from '@/lib/customer-i18n';
 
 const JWT_SECRET = getAuthSecret();
 
@@ -65,8 +67,10 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
       }
     });
 
-    // Send push notification to user
-    await sendPushToUser(ride.userId, 'Driver Arrived', `Your driver has arrived at the pickup location for ride #${rideId}.`, {
+    // Send push notification to user in their own language
+    const lang = await resolveUserLanguage(ride.userId);
+    const push = pushDriverArrived(lang, rideId);
+    await sendPushToUser(ride.userId, push.title, push.body, {
       bookingId: rideId,
     });
 

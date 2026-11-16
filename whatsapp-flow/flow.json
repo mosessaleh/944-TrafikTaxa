@@ -97,16 +97,6 @@
             ]
           },
           {
-            "type": "Dropdown",
-            "name": "payment",
-            "label": "Payment method",
-            "required": true,
-            "data-source": [
-              { "id": "meter", "title": "Meter (cash)" },
-              { "id": "card", "title": "Card (online)" }
-            ]
-          },
-          {
             "type": "Footer",
             "label": "Submit booking",
             "on-click-action": {
@@ -119,8 +109,7 @@
                 "when": "${form.when}",
                 "scheduled_time": "${form.scheduled_time}",
                 "passengers": "${form.passengers}",
-                "luggage": "${form.luggage}",
-                "payment": "${form.payment}"
+                "luggage": "${form.luggage}"
               }
             }
           }

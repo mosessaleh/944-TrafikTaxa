@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { PrismaClient } from '@prisma/client';
 import { verify, TokenExpiredError, JsonWebTokenError, NotBeforeError } from 'jsonwebtoken';
 import { checkTokenBlacklist, getAuthSecret } from '@/lib/auth';
+import { prisma } from '@/lib/db';
 import { trackIpChange, getClientIp } from '@/lib/session-manager';
 
 const {
@@ -9,7 +9,6 @@ const {
   ensureDriverScheduleTables
 } = require('@/lib/driver-schedule');
 
-const prisma = new PrismaClient();
 const JWT_SECRET = getAuthSecret();
 
 function verifyDriverToken(authHeader: string | null): Promise<{ driverId?: number; id?: number; type?: string; jti?: string }> {

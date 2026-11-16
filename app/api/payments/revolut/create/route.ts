@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getUserFromCookie } from "@/lib/auth";
+import { getUserFromCookie, getUserFromRequest } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 import { RevolutPaymentIntentSchema } from "@/lib/validation";
 import { validateRequestOrigin } from "@/lib/security-headers";
@@ -14,7 +14,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const me = await getUserFromCookie();
+    const me = (await getUserFromCookie()) || (await getUserFromRequest(request));
     if (!me) return NextResponse.json({ error: "Unauthenticated" }, { status: 401 });
 
     const raw = await request.json().catch(() => ({}));

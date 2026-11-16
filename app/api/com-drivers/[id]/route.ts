@@ -29,6 +29,7 @@ const UpdateSchema = z.object({
 
 export async function PUT(req: Request, { params }: { params: { id: string } }) {
   try {
+    await requireAdmin();
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(
@@ -120,6 +121,7 @@ export async function PUT(req: Request, { params }: { params: { id: string } }) 
 
 export async function DELETE(req: Request, { params }: { params: { id: string } }) {
   try {
+    await requireAdmin();
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(

@@ -6,6 +6,10 @@ import { clientIpKey, limitCSRFValidationFailures } from '@/lib/rate-limit';
 import { sendEmail } from '@/lib/email';
 import { getSocketServer } from '@/lib/socket-server';
 import { applyCancellationPayment } from '@/lib/payment-processor';
+import { sendPushToDriver } from '@/lib/notification-service';
+import { sendWAText } from '@/lib/wa-client';
+import { resolveUserLanguage } from '@/lib/lang';
+import { emailCancelConfirmation } from '@/lib/customer-i18n';
 
 const IMMEDIATE_CANCEL_WINDOW_SEC = 180; // 3 minutes
 const SCHEDULED_LATE_CANCEL_WINDOW_MIN = 30;
@@ -212,10 +216,23 @@ export async function POST(
       });
     }
 
+    // Push notification for the assigned driver, so they are notified even
+    // when the app is in the background (e.g. navigating with Google Maps).
+    if (booking.driverId) {
+      await sendPushToDriver(
+        booking.driverId,
+        'Ride Cancelled',
+        'The customer has cancelled the ride. Open the app for more details.',
+        { type: 'ride_cancelled', rideId: bookingId }
+      ).catch((error: any) => {
+        console.error('[Cancel] Failed to send push notification to driver:', error);
+      });
+    }
+
     if (booking.driverId) {
       const driverRecord = await prisma.comDriver.findUnique({
         where: { id: booking.driverId },
-        select: { currentRideId: true, queuedRideId: true }
+        select: { currentRideId: true, queuedRideId: true, drPhone: true }
       });
 
       if (driverRecord?.currentRideId === bookingId) {
@@ -234,6 +251,19 @@ export async function POST(
         await prisma.comDriver.update({
           where: { id: booking.driverId },
           data: { queuedRideId: null }
+        });
+      }
+
+      // WhatsApp fallback: the driver must be notified even when the app is in
+      // the background or they are navigating with Google Maps. Push notifications
+      // are unavailable in Expo Go, so WhatsApp covers every environment.
+      if (driverRecord?.drPhone) {
+        sendWAText(
+          driverRecord.drPhone,
+          `🚕 Din tur #${bookingId} er blevet annulleret af kunden. Åbn appen for detaljer. / Your ride #${bookingId} has been cancelled by the customer. Open the app for details.`,
+          false
+        ).catch((error: any) => {
+          console.error('[Cancel] Failed to send WhatsApp notification to driver:', error);
         });
       }
     }
@@ -278,28 +308,19 @@ export async function POST(
       }
     }
 
-    // Send confirmation email to user.
+    // Send confirmation email to user in their own language.
     try {
-      await sendEmail(
-        (user as any).email,
-        'Booking Cancellation Confirmation',
-        `<p>Dear ${(user as any).firstName},</p>
-        <p>Your booking has been successfully cancelled.</p>
-        <div style="background-color: #f8f9fa; border-left: 4px solid #007bff; padding: 20px; margin: 20px 0;">
-          <h3 style="margin: 0 0 15px 0; color: #333;">Cancellation Details:</h3>
-          <ul style="margin: 0; padding-left: 20px;">
-            <li><strong>Booking ID:</strong> ${booking.id}</li>
-            <li><strong>Pickup:</strong> ${booking.pickupAddress}</li>
-            <li><strong>Dropoff:</strong> ${booking.dropoffAddress}</li>
-            <li><strong>Scheduled Time:</strong> ${new Date(booking.pickupTime).toLocaleString('en-DK')}</li>
-            <li><strong>Original Amount:</strong> ${booking.price} DKK</li>
-            ${cancellationFee > 0 ? `<li><strong>Cancellation Fee:</strong> ${cancellationFee} DKK</li>` : ''}
-            ${refundAmount > 0 ? `<li><strong>Refund Amount:</strong> ${refundAmount} DKK</li>` : ''}
-          </ul>
-        </div>
-        <p>If you have any questions about this cancellation, please contact our support team.</p>
-        <p>Best regards,<br>944 Trafik Team</p>`
-      );
+      const lang = await resolveUserLanguage(user.id);
+      const { subject, html } = emailCancelConfirmation(lang, (user as any).firstName, {
+        id: booking.id,
+        pickupAddress: booking.pickupAddress,
+        dropoffAddress: booking.dropoffAddress,
+        pickupTime: new Date(booking.pickupTime).toISOString(),
+        price: booking.price,
+        cancellationFee,
+        refundAmount,
+      });
+      await sendEmail((user as any).email, subject, html);
     } catch (emailError) {
       console.error('[API] Failed to send confirmation email to user:', emailError);
     }

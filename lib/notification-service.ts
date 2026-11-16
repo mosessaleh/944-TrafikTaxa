@@ -4,6 +4,12 @@ import {
   notifyUserPaymentReceived,
   notifyUserInvoiceReady,
 } from './notify';
+import { resolveUserLanguage } from './lang';
+import {
+  pushBookingConfirmed,
+  pushPaymentReceived,
+  pushInvoiceReady,
+} from './customer-i18n';
 import { Expo, ExpoPushMessage, ExpoPushTicket, ExpoPushReceipt } from 'expo-server-sdk';
 import { getExpoAccessToken, hasExpoAccessToken } from './security-config';
 
@@ -144,14 +150,13 @@ export async function notifyBookingConfirmedUnified(
 ) {
   await ensureNotificationSettings(user.id);
 
-  const pickupTime = bookingDetails.pickupTime
-    ? new Date(bookingDetails.pickupTime).toLocaleString('en-DK')
-    : '';
+  const lang = await resolveUserLanguage(user.id);
 
+  const push = pushBookingConfirmed(lang, bookingDetails.id);
   await createNotification(user.id, {
     type: 'booking_confirmed',
-    title: 'Your booking is confirmed',
-    body: `Your ride #${bookingDetails.id} on ${pickupTime} is confirmed.`,
+    title: push.title,
+    body: push.body,
     data: {
       bookingId: bookingDetails.id,
       actionUrl: `/bookings/${bookingDetails.id}`,
@@ -159,12 +164,12 @@ export async function notifyBookingConfirmedUnified(
   });
 
   // Send push notification
-  await sendPushToUser(user.id, 'Booking Confirmed', `Your ride #${bookingDetails.id} is confirmed.`, {
+  await sendPushToUser(user.id, push.title, push.body, {
     bookingId: bookingDetails.id,
   });
 
   if (await shouldSendEmail(user.id, 'booking')) {
-    await notifyUserBookingConfirmation(user.email, user.firstName, bookingDetails);
+    await notifyUserBookingConfirmation(user.email, user.firstName, bookingDetails, lang);
   }
 }
 
@@ -185,14 +190,16 @@ export async function notifyPaymentReceivedUnified(
 ) {
   await ensureNotificationSettings(user.id);
 
+  const lang = await resolveUserLanguage(user.id);
   const bookingId = paymentDetails.bookingId
     ? Number(paymentDetails.bookingId)
     : undefined;
 
+  const push = pushPaymentReceived(lang, paymentDetails.amount, paymentDetails.method);
   await createNotification(user.id, {
     type: 'payment_received',
-    title: 'Payment received',
-    body: `We have received your payment of ${paymentDetails.amount} DKK via ${paymentDetails.method}.`,
+    title: push.title,
+    body: push.body,
     data: {
       bookingId: bookingId,
       invoiceId: paymentDetails.invoiceId,
@@ -201,7 +208,7 @@ export async function notifyPaymentReceivedUnified(
   });
 
   if (await shouldSendEmail(user.id, 'payment')) {
-    await notifyUserPaymentReceived(user.email, user.firstName, paymentDetails);
+    await notifyUserPaymentReceived(user.email, user.firstName, paymentDetails, lang);
   }
 }
 
@@ -217,10 +224,12 @@ export async function notifyInvoiceReadyUnified(
 ) {
   await ensureNotificationSettings(user.id);
 
+  const lang = await resolveUserLanguage(user.id);
+  const push = pushInvoiceReady(lang, invoiceDetails.bookingId, invoiceDetails.price);
   await createNotification(user.id, {
     type: 'invoice_ready',
-    title: 'Your invoice is ready',
-    body: `Your invoice for booking #${invoiceDetails.bookingId} (${invoiceDetails.price} DKK) is ready.`,
+    title: push.title,
+    body: push.body,
     data: {
       bookingId: invoiceDetails.bookingId,
       invoiceId,
@@ -229,7 +238,7 @@ export async function notifyInvoiceReadyUnified(
   });
 
   if (await shouldSendEmail(user.id, 'invoice')) {
-    await notifyUserInvoiceReady(user.email, user.firstName, invoiceDetails, invoiceId);
+    await notifyUserInvoiceReady(user.email, user.firstName, invoiceDetails, lang, invoiceId);
   }
 }
 

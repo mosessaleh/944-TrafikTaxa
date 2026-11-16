@@ -60,6 +60,7 @@ export async function GET(request: Request, { params }: { params: { id: string }
 
 export async function PUT(request: Request, { params }: { params: { id: string } }) {
   try {
+    await requireAdmin();
     const originCheck = validateRequestOrigin(request);
     if (!originCheck.ok) {
       return NextResponse.json(
@@ -142,6 +143,7 @@ export async function PUT(request: Request, { params }: { params: { id: string }
 
 export async function DELETE(request: Request, { params }: { params: { id: string } }) {
   try {
+    await requireAdmin();
     const originCheck = validateRequestOrigin(request);
     if (!originCheck.ok) {
       return NextResponse.json(
