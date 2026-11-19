@@ -15,11 +15,46 @@ export const metadata: Metadata = {
 async function getData() {
   const settings = await prisma.settings.findFirst();
   const vehicles = await prisma.vehicleType.findMany({ where: { active: true }, orderBy: { id: 'asc' } });
-  return { settings, vehicles };
+
+  // Upcoming special price periods only
+  const today = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Copenhagen',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(new Date());
+  const ymd = `${today.find((p) => p.type === 'year')?.value}-${today.find((p) => p.type === 'month')?.value}-${today.find((p) => p.type === 'day')?.value}`;
+  const fetched = await prisma.specialPricing.findMany({
+    where: {
+      OR: [
+        { endDate: { gte: new Date(`${ymd}T00:00:00.000Z`) } },
+        { endDate: null, date: { gte: new Date(`${ymd}T00:00:00.000Z`) } }
+      ]
+    },
+    orderBy: [{ date: 'asc' }, { fromTime: 'asc' }],
+    take: 20
+  }).catch(() => []);
+
+  // Exclude periods that have already fully ended (end date/time < now)
+  const stampOf = (ymdStr: string, hhmm: string) => Number(`${ymdStr.replace(/-/g, '')}${hhmm.replace(':', '')}`);
+  const nowParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Copenhagen',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(new Date());
+  const nowStamp = stampOf(ymd, `${nowParts.find((p) => p.type === 'hour')?.value || '00'}:${nowParts.find((p) => p.type === 'minute')?.value || '00'}`);
+  const specials = (fetched as any[]).filter((r) => {
+    const endYmd = r.endDate ? new Date(r.endDate).toISOString().slice(0, 10) : ymd;
+    const end = stampOf(endYmd, r.toTime);
+    return Number.isFinite(end) && end > nowStamp;
+  });
+
+  return { settings, vehicles, specials };
 }
 
 export default async function PricingPage() {
-  const { settings, vehicles } = await getData();
+  const { settings, vehicles, specials } = await getData();
 
   if (!settings) {
     return <div>Settings not found</div>;
@@ -31,6 +66,9 @@ export default async function PricingPage() {
 
   const exampleKm = 10;
   const exampleMin = 12;
+
+  const fmtSpecialDate = (iso: string | Date) =>
+    new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Copenhagen', weekday: 'long', day: '2-digit', month: 'long' }).format(new Date(iso));
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-blue-50 to-cyan-50 py-12 px-4">
@@ -101,6 +139,51 @@ export default async function PricingPage() {
             </div>
           </div>
         </div>
+
+        {/* Special price periods */}
+        {specials.length > 0 && (
+          <div className="mb-16">
+            <h2 className="text-3xl font-bold text-center mb-8 text-gray-800">⭐ Special Price Periods</h2>
+            <div className="max-w-3xl mx-auto space-y-4">
+              {specials.map((sp: any) => {
+                const endDiffers = sp.endDate && sp.endDate !== sp.date;
+                return (
+                <div key={sp.id} className="bg-gradient-to-r from-rose-500 to-orange-500 rounded-2xl p-5 shadow-lg text-white flex flex-col sm:flex-row sm:items-center gap-4">
+                  <div className="flex-1">
+                    <div className="font-bold text-lg">
+                      {fmtSpecialDate(sp.date)}
+                      <span className="font-normal text-white/90"> · {sp.fromTime} - {sp.toTime}</span>
+                      {endDiffers && (
+                        <span className="block text-sm text-white/85 mt-0.5">
+                          until {new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Copenhagen', weekday: 'long', day: '2-digit', month: 'long' }).format(new Date(sp.endDate))}
+                        </span>
+                      )}
+                    </div>
+                    {sp.note && <div className="text-sm text-white/85 mt-0.5">{sp.note}</div>}
+                  </div>
+                  <div className="flex gap-6 text-sm">
+                    <div>
+                      <div className="text-white/75">Start</div>
+                      <div className="font-bold">{formatCurrency(sp.basePrice)}</div>
+                    </div>
+                    <div>
+                      <div className="text-white/75">Per km</div>
+                      <div className="font-bold">{formatCurrency(sp.perKm)}</div>
+                    </div>
+                    <div>
+                      <div className="text-white/75">Per min</div>
+                      <div className="font-bold">{formatCurrency(sp.perMin)}</div>
+                    </div>
+                  </div>
+                </div>
+                );
+              })}
+            </div>
+            <p className="text-center text-sm text-gray-500 mt-4">
+              During these periods the special rates apply instead of the regular day/night rates.
+            </p>
+          </div>
+        )}
 
         {/* Vehicle Examples */}
         <div>

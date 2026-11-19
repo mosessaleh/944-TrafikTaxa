@@ -4,7 +4,7 @@ import { prisma } from '@/lib/db';
 import { hashPassword, signToken } from '@/lib/auth';
 import { processMessage } from '@/lib/whatsapp-ai';
 import { createWhatsAppPaymentSession } from '@/lib/stripe';
-import { sendWAText, sendWAButtons, sendWATemplate, sendWAList, sendWAFlow, sendWAUrlButton } from '@/lib/wa-client';
+import { sendWAText, sendWAButtons, sendWATemplate, sendWAList, sendWAFlow, sendWAUrlButton, sendWALocationRequest } from '@/lib/wa-client';
 
 const sendWA = (to: string, text: string) => sendWAText(to, text);
 import type { AIResponse } from '@/lib/whatsapp-ai';
@@ -14,7 +14,7 @@ import { getAvailablePaymentMethodsForUser } from '@/lib/payment-methods';
 import { detectLanguage, MSG, RESET_MSG, HELP_MSG, isGreeting, FAV_MSG, HIST_MSG, COMMAND_MENU, REBOOK_PROMPT, CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT } from '@/lib/wa-messages';
 import { logWAError, logWAWarning } from '@/lib/wa-logger';
 import { sendEmail } from '@/lib/email';
-import { safeEstimateDistance } from '@/lib/geocode-safe';
+import { safeEstimateDistance, safeEstimateDistanceFinal } from '@/lib/geocode-safe';
 import { handleRatingClick, handleRatingComplaintInput, handleComplaintConfirm, sendRatingButtons } from '@/lib/wa-rating';
 import { computePrice, computePriceWithDetails } from '@/lib/price';
 import { trackRegistrationCompleted, trackBookingCreated, trackBookingFailed } from '@/lib/wa-analytics';
@@ -23,6 +23,7 @@ import { getInternalApiKey } from '@/lib/internal-api';
 import { applyCancellationPayment } from '@/lib/payment-processor';
 import { normalizeLang } from '@/lib/lang';
 import { emailVerifyCode } from '@/lib/customer-i18n';
+import { releaseOfferLock } from '@/lib/location-flush';
 
 // Idempotency guard: Meta may redeliver the same message. Track recently
 // processed message ids to avoid double-processing (double booking/charge).
@@ -398,10 +399,15 @@ async function doRegister(
     );
     const resetExp = new Date(Date.now() + 30 * 60 * 1000);
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { resetToken, resetExpires: resetExp },
-    });
+    try {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { resetToken, resetExpires: resetExp },
+      });
+    } catch (e) {
+      await prisma.user.delete({ where: { id: user.id } }).catch(() => {});
+      throw e;
+    }
 
     const baseUrl = process.env.PUBLIC_BASE_URL || 'http://localhost:3000';
     const resetLink = `${baseUrl}/reset?token=${resetToken}`;
@@ -963,11 +969,12 @@ async function handleRebook(phone: string, rideId: number) {
     s.collected['_awaitingConfirm'] = 'true';
     touchSession(s);
 
-    const summaryText = lang === 'ar'
+    const summaryText = (lang === 'ar'
       ? `📋 إعادة حجز الرحلة #${rideId}\n\n📍 من: ${ride.pickupAddress}\n📍 إلى: ${ride.dropoffAddress}\n🚕 ${estimate.vtName}\n💰 السعر التقديري: ${estimate.price} DKK`
       : lang === 'dk'
         ? `📋 Genbestil tur #${rideId}\n\n📍 Fra: ${ride.pickupAddress}\n📍 Til: ${ride.dropoffAddress}\n🚕 ${estimate.vtName}\n💰 Estimeret pris: ${estimate.price} DKK`
-        : `📋 Rebook ride #${rideId}\n\n📍 From: ${ride.pickupAddress}\n📍 To: ${ride.dropoffAddress}\n🚕 ${estimate.vtName}\n💰 Estimated price: ${estimate.price} DKK`;
+        : `📋 Rebook ride #${rideId}\n\n📍 From: ${ride.pickupAddress}\n📍 To: ${ride.dropoffAddress}\n🚕 ${estimate.vtName}\n💰 Estimated price: ${estimate.price} DKK`)
+      + waPriceBreakdown(lang, estimate);
 
     const buttons = lang === 'ar'
       ? [{ id: 'confirm', title: '✅ تأكيد الحجز' }, { id: 'discard', title: '❌ إلغاء' }]
@@ -1195,7 +1202,7 @@ async function sendPickupEtaMessage(s: BotSession, phone: string, lang: 'ar' | '
   return true;
 }
 
-async function computePriceEstimate(s: BotSession): Promise<{ price: number; distance: number; vtName: string; minimumApplied: boolean; originalPrice: number } | null> {
+async function computePriceEstimate(s: BotSession): Promise<{ price: number; distance: number; vtName: string; minimumApplied: boolean; originalPrice: number; basePrice: number; trafficSurcharge: number } | null> {
   const rawPickup = s.collected.pickupAddress || '';
   const rawDropoff = s.collected.dropoffAddress || '';
 
@@ -1240,12 +1247,12 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
     }
 
     if (stopResolved) {
-      const leg1 = await safeEstimateDistance(
+      const leg1 = await safeEstimateDistanceFinal(
         { address: pickupResolved!.address, lat: pickupResolved!.lat, lon: pickupResolved!.lon },
         { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon },
         pTime
       );
-      const leg2 = await safeEstimateDistance(
+      const leg2 = await safeEstimateDistanceFinal(
         { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon },
         { address: dropoffResolved!.address, lat: dropoffResolved!.lat, lon: dropoffResolved!.lon },
         pTime
@@ -1253,7 +1260,7 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
       dist = leg1.distanceKm + leg2.distanceKm;
       dur = leg1.durationMin + leg2.durationMin;
     } else {
-      const r = await safeEstimateDistance(
+      const r = await safeEstimateDistanceFinal(
         { address: pickupResolved!.address, lat: pickupResolved!.lat, lon: pickupResolved!.lon },
         { address: dropoffResolved!.address, lat: dropoffResolved!.lat, lon: dropoffResolved!.lon },
         pTime
@@ -1288,9 +1295,53 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
   const price = priceDetails.finalPrice;
   const minimumApplied = priceDetails.finalPrice > priceDetails.originalPrice;
   const originalPrice = priceDetails.originalPrice;
-  console.log('[WA estimate] price:', price, 'DKK, vehicle:', vtName, 'id:', vid, 'minApplied:', minimumApplied, 'original:', originalPrice);
 
-  return { price, distance: dist, vtName, minimumApplied, originalPrice };
+  // Base estimate WITHOUT traffic (OSRM) — for the price breakdown
+  let baseDist = dist;
+  let baseDur = dur;
+  try {
+    if (stopResolved) {
+      const l1 = await safeEstimateDistance(
+        { address: pickupResolved!.address, lat: pickupResolved!.lat, lon: pickupResolved!.lon },
+        { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon }
+      );
+      const l2 = await safeEstimateDistance(
+        { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon },
+        { address: dropoffResolved!.address, lat: dropoffResolved!.lat, lon: dropoffResolved!.lon }
+      );
+      baseDist = l1.distanceKm + l2.distanceKm;
+      baseDur = l1.durationMin + l2.durationMin;
+    } else {
+      const r = await safeEstimateDistance(
+        { address: pickupResolved!.address, lat: pickupResolved!.lat, lon: pickupResolved!.lon },
+        { address: dropoffResolved!.address, lat: dropoffResolved!.lat, lon: dropoffResolved!.lon }
+      );
+      baseDist = r.distanceKm;
+      baseDur = r.durationMin;
+    }
+  } catch (e) {
+    logWAError('base_estimate_failed', e);
+    baseDist = dist;
+    baseDur = dur;
+  }
+  const basePriceDetails = await computePriceWithDetails(baseDist, baseDur, pTime, vid, { isScheduled });
+  const basePrice = basePriceDetails.finalPrice;
+  const trafficSurcharge = Math.max(0, price - basePrice);
+
+  console.log('[WA estimate] price:', price, 'DKK, vehicle:', vtName, 'id:', vid, 'minApplied:', minimumApplied, 'original:', originalPrice, 'base:', basePrice, 'traffic:', trafficSurcharge);
+
+  return { price, distance: dist, vtName, minimumApplied, originalPrice, basePrice, trafficSurcharge };
+}
+
+// Extra lines showing the traffic breakdown (only when there is a surcharge)
+function waPriceBreakdown(lang: 'ar' | 'dk' | 'en', est: { basePrice?: number; trafficSurcharge?: number }): string {
+  const surcharge = Math.max(0, Math.round(est.trafficSurcharge ?? 0));
+  if (surcharge <= 0 || est.basePrice == null) return '';
+  return lang === 'ar'
+    ? `\n🧾 السعر الأساسي: ${est.basePrice} DKK\n🚦 إضافة الزحمة: +${surcharge} DKK`
+    : lang === 'dk'
+      ? `\n🧾 Basispris: ${est.basePrice} DKK\n🚦 Trafiktillæg: +${surcharge} DKK`
+      : `\n🧾 Base price: ${est.basePrice} DKK\n🚦 Traffic surcharge: +${surcharge} DKK`;
 }
 
 async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | 'dk' | 'en') {
@@ -1761,19 +1812,20 @@ async function doCreateBooking(
   else pTime = new Date();
 
   // Calculate distance — with stop if present (pickup → stop → dropoff).
-  // pTime is passed to Google so scheduled rides use predicted traffic.
+  // Final stage before sending the confirmation with the price: in peak hours
+  // this uses Google's traffic-aware matrix, otherwise the free OSRM engine.
   let dist = 0, dur = 0;
   try {
 
     if (stopResolved) {
       // Leg 1: pickup → stop
-      const leg1 = await safeEstimateDistance(
+      const leg1 = await safeEstimateDistanceFinal(
         { address: pickupResolved.address, lat: pickupResolved.lat, lon: pickupResolved.lon },
         { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon },
         pTime
       );
       // Leg 2: stop → dropoff
-      const leg2 = await safeEstimateDistance(
+      const leg2 = await safeEstimateDistanceFinal(
         { address: stopResolved.address, lat: stopResolved.lat, lon: stopResolved.lon },
         { address: dropoffResolved.address, lat: dropoffResolved.lat, lon: dropoffResolved.lon },
         pTime
@@ -1781,7 +1833,7 @@ async function doCreateBooking(
       dist = leg1.distanceKm + leg2.distanceKm;
       dur = leg1.durationMin + leg2.durationMin;
     } else {
-      const r = await safeEstimateDistance(
+      const r = await safeEstimateDistanceFinal(
         { address: pickupResolved.address, lat: pickupResolved.lat, lon: pickupResolved.lon },
         { address: dropoffResolved.address, lat: dropoffResolved.lat, lon: dropoffResolved.lon },
         pTime
@@ -1916,7 +1968,9 @@ function cleanupScheduledOffer(rideId: number) {
     const activeOffers = (global as any).activeOffers;
     if (activeOffers?.has(rideId)) {
       console.log(`[cleanupScheduledOffer] removing from activeOffers for ride ${rideId}`);
+      const activeDriverId = activeOffers.get(rideId);
       activeOffers.delete(rideId);
+      releaseOfferLock(rideId, activeDriverId);
     }
     return;
   }
@@ -2031,7 +2085,9 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
           });
         }
         if ((global as any).activeOffers?.has?.(rideId)) {
+          const activeDriverId = (global as any).activeOffers.get(rideId);
           (global as any).activeOffers.delete(rideId);
+          releaseOfferLock(rideId, activeDriverId);
         }
         try {
           await prisma.comDriver.updateMany({
@@ -2095,6 +2151,7 @@ async function handleBookingFlowSubmission(phone: string, flowData: Record<strin
   s.firstName = user.firstName || s.firstName || '';
 
   const pickup = (flowData['pickup'] || '').trim();
+  const pickupMethod = (flowData['pickup_method'] || '').trim().toLowerCase();
   const dropoff = (flowData['dropoff'] || '').trim();
   const stop = (flowData['stop'] || '').trim();
   const when = (flowData['when'] || 'now').trim().toLowerCase();
@@ -2108,6 +2165,25 @@ async function handleBookingFlowSubmission(phone: string, flowData: Record<strin
     || `${user.firstName || ''} ${user.lastName || ''}`.trim()
     || s.firstName || '';
   s.collected.passengerName = passengerName;
+  s.collected['_language'] = lang;
+
+  // Store the non-pickup fields so they survive a location handoff
+  const pendingFields = { dropoff, stop, when, scheduledTime, passengers, luggage, passengerName };
+  s.collected['_pendingFlow'] = JSON.stringify(pendingFields);
+
+  // Customer does not know their address → ask them to share their location
+  if (pickupMethod === 'send_location') {
+    s.collected['_awaitingLocation'] = 'pickup';
+    touchSession(s);
+    const locPrompt = lang === 'ar'
+      ? '📍 اضغط زر "مشاركة موقعك الحالي" في الأسفل وسنحدد عنوان الانطلاق تلقائياً.'
+      : lang === 'dk'
+        ? '📍 Tryk på knappen "Del din aktuelle placering" nedenfor, så finder vi din adresse automatisk.'
+        : '📍 Tap the "Share your current location" button below and we will set your pickup automatically.';
+    await sendWA(phone, locPrompt);
+    await sendWALocationRequest(phone, lang === 'ar' ? 'شارك موقعك' : lang === 'dk' ? 'Del din placering' : 'Share your location');
+    return;
+  }
 
   if (!pickup || !dropoff) {
     await sendWA(phone, lang === 'ar'
@@ -2119,8 +2195,34 @@ async function handleBookingFlowSubmission(phone: string, flowData: Record<strin
     return;
   }
 
-  s.collected['_language'] = lang;
   s.collected.pickupAddress = pickup;
+  await finishBookingSubmission(s, phone, lang, user.id);
+  return;
+}
+
+// Continues after the pickup is known (from the flow form OR from a shared
+// location): stores all fields, moves to payment method selection.
+async function finishBookingSubmission(s: BotSession, phone: string, lang: 'ar' | 'dk' | 'en', userId: number) {
+  const pending = JSON.parse((s.collected['_pendingFlow'] as string) || '{}');
+  const dropoff = (pending.dropoff || s.collected.dropoffAddress || '').trim();
+  const stop = (pending.stop || '').trim();
+  const when = (pending.when || 'now').trim().toLowerCase();
+  const scheduledTime = (pending.scheduledTime || '').trim();
+  const passengers = (pending.passengers || '').trim();
+  const luggage = (pending.luggage || '').trim();
+  const passengerName = (pending.passengerName || s.collected.passengerName || '').trim();
+
+  if (!s.collected.pickupAddress || !dropoff) {
+    await sendWA(phone, lang === 'ar'
+      ? '❌ يرجى تعبئة عنوان الالتقاط وعنوان الوجهة.'
+      : lang === 'dk'
+        ? '❌ Udfyld venligst afhentnings- og destinationsadressen.'
+        : '❌ Please fill in both pickup and dropoff.');
+    await sendBookingFlow(phone, lang);
+    return;
+  }
+
+  s.collected.passengerName = passengerName || s.collected.passengerName;
   s.collected.dropoffAddress = dropoff;
   s.collected.stopAddress = stop || 'none';
 
@@ -2159,11 +2261,11 @@ async function handleBookingFlowSubmission(phone: string, flowData: Record<strin
   s.stage = 'payment';
   s.collected['_awaitingPaymentMethod'] = 'true';
   s.chatHistory = [];
+  delete s.collected['_pendingFlow'];
   touchSession(s);
 
-  const availableMethods = await getAvailablePaymentMethodsForUser(user.id);
+  const availableMethods = await getAvailablePaymentMethodsForUser(userId);
   await sendPaymentMethodList(phone, lang, availableMethods);
-  return;
 }
 
 const PAYMENT_METHOD_LABELS: Record<string, (lang: 'ar' | 'dk' | 'en') => string> = {
@@ -2239,6 +2341,7 @@ async function sendBookingSummaryAndConfirm(s: BotSession, phone: string, lang: 
       : `\n\n🚕 ${estimate.vtName}\n💰 Estimated price: ${estimate.price} DKK (distance: ~${Math.round(estimate.distance * 10) / 10} km)`;
 
   if (estimate.minimumApplied) summary += '\n' + MSG.minimumFareNote[lang](estimate.price);
+  summary += waPriceBreakdown(lang, estimate);
 
   s.collected['_estimatedPrice'] = String(estimate.price);
   touchSession(s);
@@ -2672,6 +2775,27 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     touchSession(s);
   }
 
+  // ---- Location shared while waiting for the pickup (flow "send my location") ----
+  if (s.collected['_awaitingLocation'] === 'pickup') {
+    const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
+    const pickupText = msg.trim().startsWith('\u{1F4CD}') ? '' : msg.trim();
+    delete s.collected['_awaitingLocation'];
+    if (pickupText) s.collected.pickupAddress = pickupText;
+    touchSession(s);
+    await sendWA(phone, lang === 'ar'
+      ? `✅ تم استلام موقعك${pickupText ? `: ${pickupText}` : ''} — جارٍ المتابعة...`
+      : lang === 'dk'
+        ? `✅ Din placering er modtaget${pickupText ? `: ${pickupText}` : ''} — fortsætter...`
+        : `✅ Location received${pickupText ? `: ${pickupText}` : ''} — continuing...`);
+    if (!s.collected.pickupAddress && sharedLat !== null && sharedLon !== null) {
+      // Fallback: keep raw coordinates as the pickup so booking can continue
+      s.collected.pickupAddress = `${sharedLat.toFixed(6)}, ${sharedLon.toFixed(6)}`;
+      touchSession(s);
+    }
+    await finishBookingSubmission(s, phone, lang, s.userId!);
+    return;
+  }
+
   // ---- Unregistered user guard: route to registration form ----
   if (!s.userExists && s.stage !== 'verify_email') {
     const lang = detectLanguage(msg);
@@ -2797,11 +2921,12 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       let replyText = s.chatHistory.length > 0 ? '' : '📋 ';
       if (estimate) {
         const plang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
-        const priceLine = plang === 'ar'
+        const priceLine = (plang === 'ar'
           ? `🚕 ${estimate.vtName}\n💰 السعر التقديري: ${estimate.price} DKK (المسافة: ~${Math.round(estimate.distance * 10) / 10} كم)`
           : plang === 'dk'
             ? `🚕 ${estimate.vtName}\n💰 Estimeret pris: ${estimate.price} DKK (afstand: ~${Math.round(estimate.distance * 10) / 10} km)`
-            : `🚕 ${estimate.vtName}\n💰 Estimated price: ${estimate.price} DKK (distance: ~${Math.round(estimate.distance * 10) / 10} km)`;
+            : `🚕 ${estimate.vtName}\n💰 Estimated price: ${estimate.price} DKK (distance: ~${Math.round(estimate.distance * 10) / 10} km)`)
+          + waPriceBreakdown(plang, estimate);
         replyText += priceLine;
         s.collected['_estimatedPrice'] = String(estimate.price);
         if (estimate.minimumApplied) {
@@ -2847,11 +2972,12 @@ async function handleMessage(phone: string, text: string, contactName: string) {
         let rText = aiFallback.reply;
         if (est) {
           const pl = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
-          rText += pl === 'ar'
+          rText += (pl === 'ar'
             ? `\n\n🚕 ${est.vtName}\n💰 السعر التقديري: ${est.price} DKK (~${Math.round(est.distance * 10) / 10} كم)`
             : pl === 'dk'
               ? `\n\n🚕 ${est.vtName}\n💰 Estimeret pris: ${est.price} DKK (~${Math.round(est.distance * 10) / 10} km)`
-              : `\n\n🚕 ${est.vtName}\n💰 Estimated price: ${est.price} DKK (~${Math.round(est.distance * 10) / 10} km)`;
+              : `\n\n🚕 ${est.vtName}\n💰 Estimated price: ${est.price} DKK (~${Math.round(est.distance * 10) / 10} km)`)
+            + waPriceBreakdown(pl, est);
           s.collected['_estimatedPrice'] = String(est.price);
           if (est.minimumApplied) {
             rText += '\n' + MSG.minimumFareNote[pl](est.price);

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { getUserFromCookie } from '@/lib/auth';
-import { safeEstimateDistance } from '@/lib/geocode-safe';
+import { safeEstimateDistanceFinal } from '@/lib/geocode-safe';
 import { computePrice } from '@/lib/price';
 import { validateCSRFMiddleware } from '@/lib/csrf';
 import { clientIpKey, limitOrThrow, limitCSRFValidationFailures } from '@/lib/rate-limit';
@@ -518,7 +518,7 @@ export async function POST(request: NextRequest) {
     let distanceKm: number, durationMin: number;
     try {
       if (validatedData.stopAddress) {
-        const firstLeg = await safeEstimateDistance(
+        const firstLeg = await safeEstimateDistanceFinal(
           {
             address: validatedData.pickupAddress,
             lat: validatedData.pickupLat || null,
@@ -531,7 +531,7 @@ export async function POST(request: NextRequest) {
           },
           departureTime
         );
-        const secondLeg = await safeEstimateDistance(
+        const secondLeg = await safeEstimateDistanceFinal(
           {
             address: validatedData.stopAddress,
             lat: validatedData.stopLat || null,
@@ -547,7 +547,7 @@ export async function POST(request: NextRequest) {
         distanceKm = firstLeg.distanceKm + secondLeg.distanceKm;
         durationMin = firstLeg.durationMin + secondLeg.durationMin;
       } else {
-        const result = await safeEstimateDistance(
+        const result = await safeEstimateDistanceFinal(
           {
             address: validatedData.pickupAddress,
             lat: validatedData.pickupLat || null,

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { flushDriverLocationNow, invalidateRideContextCache } from '@/lib/location-flush';
 
 export async function POST(req: NextRequest, { params }: { params: { id: string } }) {
   try {
@@ -39,6 +40,10 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
         isBusy: false
       },
     });
+
+    // حدث مهم (انتهاء الرحلة): حفظ فوري لآخر موقع حي للسائق
+    invalidateRideContextCache(rideId);
+    await flushDriverLocationNow(ride.driverId);
 
     return NextResponse.json({
       ok: true,

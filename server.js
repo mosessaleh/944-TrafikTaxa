@@ -12,6 +12,8 @@ const DriverStatusMonitor = require('./lib/driver-status-monitor');
 const { sendPushToDriver } = require('./lib/notification-service');
 const { sendEmail } = require('./lib/email');
 const { sendWAText, sendWAButtons } = require('./lib/wa-client');
+const liveLocations = require('./lib/live-locations');
+const offerLocks = require('./lib/offer-locks');
 const { CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT, MSG } = require('./lib/wa-messages');
 const { normalizeLang } = require('./lib/lang');
 const { emailSystemNoDriver, waDriverAssigned, waRideReminder } = require('./lib/customer-i18n');
@@ -34,9 +36,43 @@ function buildDbUrl() {
   return `${url}${separator}connection_limit=8`;
 }
 
+// =============================================================================
+// عدادات الأداء (تُفعَّل عبر PERF_COUNTERS=1 في بيئات الاختبار فقط)
+// =============================================================================
+global.perfStats = {
+  startedAt: Date.now(),
+  mysql: { reads: 0, writes: 0, byModel: {} },
+  location: { updates: 0, totalMs: 0, maxMs: 0, errors: 0 },
+};
+const PERF_COUNTERS_ENABLED = process.env.PERF_COUNTERS === '1';
+
+function buildPerfExtension() {
+  if (!PERF_COUNTERS_ENABLED) return undefined;
+  const WRITE_OPS = new Set(['create', 'createMany', 'update', 'updateMany', 'upsert', 'delete', 'deleteMany']);
+  return {
+    query: {
+      $allModels: {
+        $allOperations({ model, operation, args, query }) {
+          const stats = global.perfStats.mysql;
+          const isWrite = WRITE_OPS.has(operation);
+          stats.byModel[model] = stats.byModel[model] || { reads: 0, writes: 0 };
+          if (isWrite) {
+            stats.writes += 1;
+            stats.byModel[model].writes += 1;
+          } else {
+            stats.reads += 1;
+            stats.byModel[model].reads += 1;
+          }
+          return query(args);
+        }
+      }
+    }
+  };
+}
+
 const prisma = new PrismaClient({
   datasources: { db: { url: buildDbUrl() } }
-});
+}).$extends(buildPerfExtension() || {});
 
 // Ensure base payment method rows exist (idempotent).
 // 'meter' mirrors the WhatsApp cash/meter payment option on the main site.
@@ -75,6 +111,8 @@ global.rejectedRides = rejectedRides;
 // In-memory storage for active ride offers
 const activeOffers = new Map(); // rideId -> driverId currently being offered
 global.activeOffers = activeOffers;
+const activeOfferTokens = new Map(); // rideId -> token الفريد لمحاولة العرض الحالية
+global.activeOfferTokens = activeOfferTokens;
 
 // In-memory storage for pickup proximity notifications sent
 const pickupProximitySent = new Map(); // rideId_driverId -> { driverId, sentAt, countdownStart, countdownDuration, distanceMeters }
@@ -132,6 +170,172 @@ async function canAccessBooking(bookingId, socket) {
 
 const PICKUP_PROXIMITY_THRESHOLD_METERS = 30;
 const PICKUP_COUNTDOWN_DURATION_SEC = 300;
+
+// =============================================================================
+// كاش سياق الرحلة: يقلل قراءة MySQL أثناء تحديثات الموقع المتكررة.
+// الرحلة تُقرأ من قاعدة البيانات عند الحاجة فقط (كاش TTL قصير + فحص driverId).
+// =============================================================================
+const RIDE_CONTEXT_CACHE_TTL_MS = Number(process.env.RIDE_CONTEXT_CACHE_TTL_MS) > 0
+  ? Number(process.env.RIDE_CONTEXT_CACHE_TTL_MS)
+  : 15000;
+const rideContextCache = new Map(); // rideId -> { ctx, expiresAt }
+
+async function getRideContext(rideId, driverId) {
+  const cached = rideContextCache.get(rideId);
+  if (cached && cached.expiresAt > Date.now()) {
+    if (cached.ctx.driverId === driverId) return cached.ctx;
+    rideContextCache.delete(rideId); // تغيّر سائق الرحلة → إعادة قراءة
+  }
+  try {
+    const ride = await prisma.ride.findUnique({
+      where: { id: rideId },
+      select: {
+        id: true,
+        status: true,
+        scheduled: true,
+        pickupTime: true,
+        startLatLon: true,
+        driverId: true
+      }
+    });
+    if (!ride) return null;
+    rideContextCache.set(rideId, { ctx: ride, expiresAt: Date.now() + RIDE_CONTEXT_CACHE_TTL_MS });
+    return ride;
+  } catch (error) {
+    console.error(`Error loading ride context for ride ${rideId}:`, error.message);
+    return null;
+  }
+}
+
+function invalidateRideContext(rideId) {
+  rideContextCache.delete(rideId);
+}
+global.invalidateRideContext = invalidateRideContext;
+
+// تحديث سياق الرحلة الحالية للسائق في ذاكرة العملية فور الإسناد
+// (connectedDrivers + وحدة المواقع الحية) دون انتظار دورة المراقب.
+function updateDriverRideContext(driverId, currentRideId) {
+  if (!Number.isFinite(Number(driverId))) return;
+  const connEntry = connectedDrivers.get(Number(driverId));
+  if (connEntry) {
+    connEntry.currentRideId = currentRideId ?? null;
+  }
+  liveLocations.setDriverContext(Number(driverId), { currentRideId: currentRideId ?? null });
+}
+global.updateDriverRideContext = updateDriverRideContext;
+
+// بث لقطة تتبع فورية للعميل فور نجاح الإسناد/القبول:
+// آخر موقع حي صالح + ETA + معلومات السائق — دون انتظار تحديث GPS التالي.
+async function emitDriverTrackingSnapshot(rideId, driverId) {
+  const rid = Number(rideId);
+  const did = Number(driverId);
+  if (!Number.isFinite(rid) || !Number.isFinite(did)) return;
+
+  const now = Date.now();
+  try {
+    const connEntry = connectedDrivers.get(did);
+
+    let driverInfo = connEntry?.driverInfo || null;
+    if (!driverInfo) {
+      const dbDriver = await prisma.comDriver.findUnique({
+        where: { id: did },
+        select: { id: true, drFname: true, drLname: true, car: true }
+      });
+      if (dbDriver) {
+        driverInfo = {
+          id: dbDriver.id,
+          drFname: dbDriver.drFname ?? null,
+          drLname: dbDriver.drLname ?? null,
+          car: dbDriver.car ?? null
+        };
+        if (connEntry) connEntry.driverInfo = driverInfo;
+      }
+    }
+
+    // آخر موقع حي صالح: الاتصال المباشر أولاً، ثم Redis، مع فلترة القديم
+    let location = null;
+    if (
+      connEntry?.location &&
+      Number.isFinite(connEntry.location.lat) &&
+      Number.isFinite(connEntry.location.lng) &&
+      liveLocations.isLocationFresh(connEntry.lastUpdate)
+    ) {
+      location = connEntry.location;
+    } else {
+      try {
+        const live = await liveLocations.getLiveLocation(did);
+        if (live) location = { lat: live.lat, lng: live.lng };
+      } catch (err) {
+        console.error(`Error resolving live location in tracking snapshot for driver ${did}:`, err.message);
+      }
+    }
+
+    // سياق الرحلة (الكاش أُبطل عند الإسناد فيُقرأ من قاعدة البيانات حديثاً)
+    const rideCtx = await getRideContext(rid, did);
+    let eta = null;
+    if (
+      location &&
+      rideCtx?.startLatLon &&
+      (rideCtx.status === 'DISPATCHED' || rideCtx.status === 'ONGOING' || rideCtx.status === 'IN_PROGRESS')
+    ) {
+      eta = await calculateETA(location, rideCtx.startLatLon.lat, rideCtx.startLatLon.lon);
+    }
+
+    io.to(`booking_${rid}`).emit('driverInfoUpdate', {
+      bookingId: rid,
+      driverId: did,
+      driver: driverInfo,
+      location,
+      eta,
+      timestamp: new Date(now).toISOString()
+    });
+    return { location, eta };
+  } catch (error) {
+    console.error(`Error emitting tracking snapshot for ride ${rid} driver ${did}:`, error);
+    return null;
+  }
+}
+global.emitDriverTrackingSnapshot = emitDriverTrackingSnapshot;
+
+// يحلّ موقع السائق من المصادر الحية (اتصال مباشر/Redis) ثم MySQL كملاذ أخير.
+// يتجاهل المواقع القديمة (غير المحدثة خلال LOCATION_FRESH_MS).
+async function resolveDriverLocation(driverId) {
+  if (!driverId) return null;
+  const connected = connectedDrivers?.get(driverId);
+  if (
+    connected?.location &&
+    Number.isFinite(connected.location.lat) &&
+    Number.isFinite(connected.location.lng) &&
+    liveLocations.isLocationFresh(connected.lastUpdate)
+  ) {
+    return { lat: connected.location.lat, lng: connected.location.lng };
+  }
+
+  try {
+    const live = await liveLocations.getLiveLocation(driverId);
+    if (live) return { lat: live.lat, lng: live.lng };
+  } catch (error) {
+    console.error(`Error resolving live location for driver ${driverId}:`, error.message);
+  }
+
+  try {
+    const driver = await prisma.comDriver.findUnique({
+      where: { id: driverId },
+      select: { lastLocation: true }
+    });
+
+    if (driver?.lastLocation && Array.isArray(driver.lastLocation) && driver.lastLocation.length >= 2) {
+      const [lat, lng] = driver.lastLocation;
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        return { lat, lng };
+      }
+    }
+  } catch (error) {
+    console.error(`Error resolving location for driver ${driverId}:`, error);
+  }
+
+  return null;
+}
 
 // Scheduled ride offers (upcoming inbox + push notifications)
 const scheduledOffers = new Map(); // rideId -> offer state
@@ -1143,7 +1347,12 @@ async function buildScheduledCandidates(ride) {
 
   uniqueStrategyDriverIds.forEach((driverId) => {
     const connected = connectedDrivers.get(driverId);
-    if (connected?.location && typeof connected.location.lat === 'number' && typeof connected.location.lng === 'number') {
+    if (
+      connected?.location &&
+      typeof connected.location.lat === 'number' &&
+      typeof connected.location.lng === 'number' &&
+      liveLocations.isLocationFresh(connected.lastUpdate)
+    ) {
       rawDriversMap.set(driverId, {
         driverId,
         location: connected.location,
@@ -1155,32 +1364,51 @@ async function buildScheduledCandidates(ride) {
 
   const missingLocationDriverIds = uniqueStrategyDriverIds.filter((driverId) => !rawDriversMap.has(driverId));
   if (missingLocationDriverIds.length) {
+    // المصادر الحية (ذاكرة العملية + Redis) قبل اللجوء إلى MySQL
     try {
-      const fallbackDrivers = await prisma.comDriver.findMany({
-        where: {
-          id: { in: missingLocationDriverIds },
-          lastLocation: { not: null }
-        },
-        select: {
-          id: true,
-          lastLocation: true
-        }
-      });
-
-      fallbackDrivers.forEach((driver) => {
-        if (rawDriversMap.has(driver.id)) return;
-        if (!Array.isArray(driver.lastLocation) || driver.lastLocation.length < 2) return;
-        const [lat, lng] = driver.lastLocation;
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-        rawDriversMap.set(driver.id, {
-          driverId: driver.id,
-          location: { lat, lng },
-          vehicleTypeId: null,
-          connected: Boolean(connectedDrivers.get(driver.id))
+      const liveMap = await liveLocations.getLiveLocations(missingLocationDriverIds);
+      liveMap.forEach((live, driverId) => {
+        if (rawDriversMap.has(driverId)) return;
+        rawDriversMap.set(driverId, {
+          driverId,
+          location: { lat: live.lat, lng: live.lng },
+          vehicleTypeId: live.vehicleTypeId ? Number(live.vehicleTypeId) : null,
+          connected: Boolean(connectedDrivers.get(driverId))
         });
       });
     } catch (error) {
-      console.error(`Error loading fallback locations for scheduled ride ${ride.id}:`, error);
+      console.error(`Error loading live locations for scheduled ride ${ride.id}:`, error);
+    }
+
+    const stillMissingDriverIds = missingLocationDriverIds.filter((driverId) => !rawDriversMap.has(driverId));
+    if (stillMissingDriverIds.length) {
+      try {
+        const fallbackDrivers = await prisma.comDriver.findMany({
+          where: {
+            id: { in: stillMissingDriverIds },
+            lastLocation: { not: null }
+          },
+          select: {
+            id: true,
+            lastLocation: true
+          }
+        });
+
+        fallbackDrivers.forEach((driver) => {
+          if (rawDriversMap.has(driver.id)) return;
+          if (!Array.isArray(driver.lastLocation) || driver.lastLocation.length < 2) return;
+          const [lat, lng] = driver.lastLocation;
+          if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+          rawDriversMap.set(driver.id, {
+            driverId: driver.id,
+            location: { lat, lng },
+            vehicleTypeId: null,
+            connected: Boolean(connectedDrivers.get(driver.id))
+          });
+        });
+      } catch (error) {
+        console.error(`Error loading fallback locations for scheduled ride ${ride.id}:`, error);
+      }
     }
   }
 
@@ -1496,7 +1724,12 @@ async function buildScheduledStage2Candidates(ride) {
   const rawDriversMap = new Map();
   uniqueDriverIds.forEach((driverId) => {
     const connected = connectedDrivers.get(driverId);
-    if (connected?.location && typeof connected.location.lat === 'number' && typeof connected.location.lng === 'number') {
+    if (
+      connected?.location &&
+      typeof connected.location.lat === 'number' &&
+      typeof connected.location.lng === 'number' &&
+      liveLocations.isLocationFresh(connected.lastUpdate)
+    ) {
       rawDriversMap.set(driverId, {
         driverId,
         location: connected.location,
@@ -1507,28 +1740,46 @@ async function buildScheduledStage2Candidates(ride) {
 
   const missingIds = uniqueDriverIds.filter((id) => !rawDriversMap.has(id));
   if (missingIds.length) {
+    // المصادر الحية (ذاكرة العملية + Redis) قبل اللجوء إلى MySQL
     try {
-      const fallback = await prisma.comDriver.findMany({
-        where: {
-          id: { in: missingIds },
-          lastLocation: { not: null }
-        },
-        select: { id: true, lastLocation: true }
-      });
-
-      fallback.forEach((driver) => {
-        if (rawDriversMap.has(driver.id)) return;
-        if (!Array.isArray(driver.lastLocation) || driver.lastLocation.length < 2) return;
-        const [lat, lng] = driver.lastLocation;
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-        rawDriversMap.set(driver.id, {
-          driverId: driver.id,
-          location: { lat, lng },
-          connected: Boolean(connectedDrivers.get(driver.id))
+      const liveMap = await liveLocations.getLiveLocations(missingIds);
+      liveMap.forEach((live, driverId) => {
+        if (rawDriversMap.has(driverId)) return;
+        rawDriversMap.set(driverId, {
+          driverId,
+          location: { lat: live.lat, lng: live.lng },
+          connected: Boolean(connectedDrivers.get(driverId))
         });
       });
     } catch (error) {
-      console.error(`Error loading fallback locations for stage2 ride ${ride?.id}:`, error);
+      console.error(`Error loading live locations for stage2 ride ${ride?.id}:`, error);
+    }
+
+    const stillMissingIds = missingIds.filter((id) => !rawDriversMap.has(id));
+    if (stillMissingIds.length) {
+      try {
+        const fallback = await prisma.comDriver.findMany({
+          where: {
+            id: { in: stillMissingIds },
+            lastLocation: { not: null }
+          },
+          select: { id: true, lastLocation: true }
+        });
+
+        fallback.forEach((driver) => {
+          if (rawDriversMap.has(driver.id)) return;
+          if (!Array.isArray(driver.lastLocation) || driver.lastLocation.length < 2) return;
+          const [lat, lng] = driver.lastLocation;
+          if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+          rawDriversMap.set(driver.id, {
+            driverId: driver.id,
+            location: { lat, lng },
+            connected: Boolean(connectedDrivers.get(driver.id))
+          });
+        });
+      } catch (error) {
+        console.error(`Error loading fallback locations for stage2 ride ${ride?.id}:`, error);
+      }
     }
   }
 
@@ -2631,8 +2882,15 @@ async function dispatchScheduledRide(ride, minutesToPickup) {
     return false;
   }
 
-  await prisma.ride.update({
-    where: { id: ride.id },
+  // إسناد ذري: الطلب الشرطي يمنع إسناداً مزدوجاً متزامناً (أدمن/تلقائي/نسخة أخرى).
+  // يسمح بأن تكون الرحلة مُعيَّنة مسبقاً لهذا السائق (نظام الرحلات المجدولة).
+  const previouslyAssignedDriverId = ride.driverId;
+  const claim = await prisma.ride.updateMany({
+    where: {
+      id: ride.id,
+      status: 'CONFIRMED',
+      OR: [{ driverId: null }, { driverId: selectedDriver }]
+    },
     data: {
       status: 'DISPATCHED',
       driverId: selectedDriver,
@@ -2640,15 +2898,36 @@ async function dispatchScheduledRide(ride, minutesToPickup) {
       acceptedAt: new Date()
     }
   });
+  if (claim.count !== 1) {
+    // الرحلة أُسندت/أُلغيت من مسار آخر في اللحظة نفسها
+    return false;
+  }
 
-  await prisma.comDriver.update({
-    where: { id: selectedDriver },
+  const driverClaim = await prisma.comDriver.updateMany({
+    where: { id: selectedDriver, isOnline: true, isBusy: false, currentRideId: null },
     data: {
       currentRideId: ride.id,
       rideAccepted: 1,
       isBusy: true
     }
   });
+  if (driverClaim.count !== 1) {
+    // السائق انشغل برحلة أخرى في اللحظة نفسها — تراجع عن إسناد الرحلة
+    // مع إعادة الإسناد المسبق (إن وجد) حتى لا يُفقد
+    await prisma.ride.updateMany({
+      where: { id: ride.id, driverId: selectedDriver },
+      data: {
+        status: 'CONFIRMED',
+        driverId: previouslyAssignedDriverId ?? null,
+        car: previouslyAssignedDriverId ? ride.car : null,
+        acceptedAt: null
+      }
+    }).catch(() => {});
+    return false;
+  }
+
+  // تحديث سياق السائق فوراً (لا انتظار لدورة المراقب أو TTL)
+  updateDriverRideContext(selectedDriver, ride.id);
 
   const io = global.io;
   const timestamp = new Date().toISOString();
@@ -2679,14 +2958,9 @@ async function dispatchScheduledRide(ride, minutesToPickup) {
       driver: driverPayload,
       timestamp
     });
-    io.to(`booking_${ride.id}`).emit('driverInfoUpdate', {
-      bookingId: ride.id,
-      driverId: selectedDriver,
-      driver: driverPayload,
-      location: null,
-      eta: null,
-      timestamp
-    });
+    // لقطة تتبع فورية بآخر موقع حي صالح بدل location: null
+    invalidateRideContext(ride.id);
+    emitDriverTrackingSnapshot(ride.id, selectedDriver).catch(() => {});
   }
 
   try {
@@ -2980,36 +3254,6 @@ async function reassignScheduledRideDueToLate(ride, originalDriverId, candidates
   return true;
 }
 
-async function resolveDriverLocation(driverId) {
-  if (!driverId) return null;
-  const connected = connectedDrivers?.get(driverId);
-  if (
-    connected?.location &&
-    Number.isFinite(connected.location.lat) &&
-    Number.isFinite(connected.location.lng)
-  ) {
-    return connected.location;
-  }
-
-  try {
-    const driver = await prisma.comDriver.findUnique({
-      where: { id: driverId },
-      select: { lastLocation: true }
-    });
-
-    if (driver?.lastLocation && Array.isArray(driver.lastLocation) && driver.lastLocation.length >= 2) {
-      const [lat, lng] = driver.lastLocation;
-      if (Number.isFinite(lat) && Number.isFinite(lng)) {
-        return { lat, lng };
-      }
-    }
-  } catch (error) {
-    console.error(`Error resolving location for driver ${driverId}:`, error);
-  }
-
-  return null;
-}
-
 async function getScheduledDispatchLeadMinutes(ride) {
   if (!ride?.driverId || !ride?.startLatLon) {
     return SCHEDULED_IMMEDIATE_WINDOW_MINUTES;
@@ -3115,6 +3359,9 @@ async function cancelRideWithRefund(ride, options = {}) {
       io.to(`driver_${driverId}`).emit('rideCancelled', { rideId: ride.id, reason });
     }
     global.activeOffers.delete(ride.id);
+    global.activeOfferTokens?.delete?.(ride.id);
+    // تنظيف على مستوى الرحلة: يقرأ الـ token الحالي ويحرر القفلين
+    offerLocks.releaseOfferByRide(ride.id).catch(() => {});
   }
 
   if (global.proposalPending?.has?.(ride.id)) {
@@ -3252,6 +3499,13 @@ async function cancelRideWithRefund(ride, options = {}) {
 // Function to auto-assign ride to the closest available driver
 async function autoAssignRide(ride, vehicleInfo) {
   try {
+    // حماية fail-closed: عند انقطاع Redis (وكان مُهيأً) لا نرسل عروضاً جديدة —
+    // أقفال الذاكرة لا تحمي عبر نسخ متعددة. الرحلات النشطة لا تتأثر.
+    if (!offerLocks.canOfferSafely()) {
+      console.warn(`[Dispatch] Skipping auto-offer for ride ${ride.id}: Redis unavailable (fail-closed)`);
+      return;
+    }
+
     // Atomically claim the ride for assignment. This check-and-set is
     // synchronous (no await before it) so it cannot interleave with another
     // dispatcher (e.g. checkForNewRides vs reassignRide) assigning the same ride.
@@ -3306,12 +3560,14 @@ async function autoAssignRide(ride, vehicleInfo) {
         if (!driverData) continue;
 
         if (isDriverInActiveOffer(driver.driverId)) {
+          if (PERF_COUNTERS_ENABLED) console.log(`[Dispatch-DBG] ride ${ride.id}: skip driver=${driver.driverId} (in active offer)`);
           // (removed verbose log)
           // original: console.log(`Skipping driver ${driver.driverId} - already has active offer`);
           continue;
         }
 
         if (isDriverInPendingProposal(driver.driverId)) {
+          if (PERF_COUNTERS_ENABLED) console.log(`[Dispatch-DBG] ride ${ride.id}: skip driver=${driver.driverId} (pending proposal)`);
           // (removed verbose log)
           // original: console.log(`Skipping driver ${driver.driverId} - has a pending open proposal`);
           continue;
@@ -3320,6 +3576,7 @@ async function autoAssignRide(ride, vehicleInfo) {
         // Check if driver is banned
         const now = new Date();
         if (driverData.bannedUntil && driverData.bannedUntil > now) {
+          if (PERF_COUNTERS_ENABLED) console.log(`[Dispatch-DBG] ride ${ride.id}: skip driver=${driver.driverId} (banned)`);
           if (isDriverOfferRestrictedByBan(driverData.bannedUntil, now)) {
             // (removed verbose log)
             // original: console.log(`Driver ${driver.driverId} has short ban (${driverData.bannedUntil}) - login allowed but offers restricted`);
@@ -3332,6 +3589,7 @@ async function autoAssignRide(ride, vehicleInfo) {
 
         // Check conditions: currentRideId = null, isOnline = 1, isBusy = 0
         if (driverData.currentRideId !== null || !driverData.isOnline || driverData.isBusy) {
+          if (PERF_COUNTERS_ENABLED) console.log(`[Dispatch-DBG] ride ${ride.id}: skip driver=${driver.driverId} (ride=${driverData.currentRideId} online=${driverData.isOnline} busy=${driverData.isBusy})`);
           continue; // Driver not available
         }
 
@@ -3339,6 +3597,7 @@ async function autoAssignRide(ride, vehicleInfo) {
 
         // Check if driver is still connected in socket
         if (!connectedDrivers.has(driver.driverId)) {
+          if (PERF_COUNTERS_ENABLED) console.log(`[Dispatch-DBG] ride ${ride.id}: skip driver=${driver.driverId} (not connected)`);
           continue; // Driver not connected
         }
 
@@ -3349,6 +3608,7 @@ async function autoAssignRide(ride, vehicleInfo) {
           now
         );
         if (!scheduledCheck.ok) {
+          if (PERF_COUNTERS_ENABLED) console.log(`[Dispatch-DBG] ride ${ride.id}: skip driver=${driver.driverId} (schedule: ${scheduledCheck.reason || '-'})`);
           // (removed verbose log)
           // original: console.log(
           //   `Skipping driver ${driver.driverId} - cannot reach scheduled ride ${scheduledCheck.upcomingRideId} before pickup buffer`
@@ -3359,7 +3619,10 @@ async function autoAssignRide(ride, vehicleInfo) {
         const skipByPreferences = await shouldSkipDriverByPreferences(
           driver.driverId, ride, driver.timeMinutes
         );
-        if (skipByPreferences) continue;
+        if (skipByPreferences) {
+          if (PERF_COUNTERS_ENABLED) console.log(`[Dispatch-DBG] ride ${ride.id}: skip driver=${driver.driverId} (preferences)`);
+          continue;
+        }
 
         // Send ride offer to driver
         const driverSocket = connectedDrivers.get(driver.driverId);
@@ -3387,8 +3650,17 @@ async function autoAssignRide(ride, vehicleInfo) {
               timeoutMs: 30000 // 30 seconds timeout
             };
 
-            // Mark as active offer before sending
+            // Mark as active offer before sending (قفل موزّع عبر Redis + خريطة محلية)
+            const lockResult = await offerLocks.acquireOffer(ride.id, driver.driverId);
+            if (!lockResult.ok) {
+              // (removed verbose log)
+              // original: console.log(`Skipping driver ${driver.driverId} — offer lock conflict: ${lockResult.reason}`);
+              continue;
+            }
             global.activeOffers.set(ride.id, driver.driverId);
+            if (lockResult.token) {
+              global.activeOfferTokens.set(ride.id, lockResult.token);
+            }
 
             io.to(`driver_${driver.driverId}`).emit('rideOffer', rideOfferData);
             // (removed verbose log)
@@ -3933,22 +4205,27 @@ async function calculateETA(driverLocation, pickupLat, pickupLon) {
   };
 }
 
-async function maybeSendPickupProximity(rideId, driverId, driverLocation, startLatLon) {
+async function maybeSendPickupProximity(rideId, driverId, driverLocation, startLatLon, rideCtx) {
   if (!rideId || !driverId || !driverLocation || !startLatLon) return;
 
-  try {
-    const ride = await prisma.ride.findUnique({
-      where: { id: rideId },
-      select: { status: true, scheduled: true, pickupTime: true }
-    });
-    if (!ride || !['DISPATCHED', 'ONGOING', 'IN_PROGRESS'].includes(ride.status)) {
+  // يُستخدم سياق الرحلة المحمّل مسبقاً (كاش) عند توفره لتجنب قراءة MySQL
+  let ride = rideCtx || null;
+  if (!ride) {
+    try {
+      ride = await prisma.ride.findUnique({
+        where: { id: rideId },
+        select: { status: true, scheduled: true, pickupTime: true }
+      });
+    } catch (error) {
+      console.error(`Error checking ride ${rideId} status for pickup proximity:`, error);
       return;
     }
-    if (!canStartPickupCountdown(ride)) {
-      return;
-    }
-  } catch (error) {
-    console.error(`Error checking ride ${rideId} status for pickup proximity:`, error);
+  }
+
+  if (!ride || !['DISPATCHED', 'ONGOING', 'IN_PROGRESS'].includes(ride.status)) {
+    return;
+  }
+  if (!canStartPickupCountdown(ride)) {
     return;
   }
 
@@ -4191,6 +4468,8 @@ async function checkForNewRides() {
             io.to(`driver_${driverId}`).emit('rideCancelled', { rideId: ride.id });
           }
           global.activeOffers.delete(ride.id);
+          global.activeOfferTokens?.delete?.(ride.id);
+          offerLocks.releaseOfferByRide(ride.id).catch(() => {});
         }
         continue;
       }
@@ -4631,22 +4910,8 @@ async function checkOngoingRidesDistances() {
 
       if (!driverId || !startLatLon) continue;
 
-      // Get driver location
-      let driverLocation = null;
-      const connectedDriver = connectedDrivers?.get(driverId);
-      if (connectedDriver && connectedDriver.location) {
-        driverLocation = connectedDriver.location;
-      } else {
-        // Get from database
-        const driver = await prisma.comDriver.findUnique({
-          where: { id: driverId },
-          select: { lastLocation: true }
-        });
-
-        if (driver && driver.lastLocation && Array.isArray(driver.lastLocation)) {
-          driverLocation = { lat: driver.lastLocation[0], lng: driver.lastLocation[1] };
-        }
-      }
+      // Get driver location (live sources first, MySQL fallback, freshness-aware)
+      const driverLocation = await resolveDriverLocation(driverId);
 
     if (driverLocation) {
       await maybeSendPickupProximity(rideId, driverId, driverLocation, startLatLon);
@@ -4662,20 +4927,96 @@ global.checkForNewRides = checkForNewRides;
 global.checkOngoingRidesDistances = checkOngoingRidesDistances;
 global.checkScheduledLateWarnings = checkScheduledLateWarnings;
 
-app.prepare().then(() => {
+  app.prepare().then(() => {
   const server = createServer((req, res) => {
     const parsedUrl = parse(req.url, true);
+    // نقطة إغلاق آمنة داخلية (معطلة افتراضياً):
+    // - لا تعمل إلا إذا ضُبط ENABLE_INTERNAL_SHUTDOWN=1 صراحةً
+    // - ترفض مفتاح التطوير الافتراضي: يتطلب INTERNAL_API_KEY حقيقياً مضبوطاً
+    // - مقارنة ثابتة الزمن للمفتاح، و404 عند التعطيل حتى لا تكشف وجودها
+    if (parsedUrl.pathname === '/api/internal/shutdown' && req.method === 'POST') {
+      if (process.env.ENABLE_INTERNAL_SHUTDOWN !== '1') {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Not found' }));
+        return;
+      }
+      const configuredKey = process.env.INTERNAL_API_KEY || '';
+      const providedKey = String(req.headers['x-internal-api-key'] || '');
+      const keyIsSafe =
+        configuredKey.length >= 24 &&
+        configuredKey !== 'dev-internal-key' &&
+        configuredKey !== 'development-internal-key' &&
+        providedKey.length > 0 &&
+        safeKeysEqual(configuredKey, providedKey);
+      if (!keyIsSafe) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true, message: 'Shutting down gracefully' }));
+      shutdownFlush('HTTP');
+      return;
+    }
     handle(req, res, parsedUrl);
   });
 
   const io = new Server(server);
   setSocketServer(io);
 
-  // Shared Redis clients: socket.io adapter (multi-instance rooms) + driver
-  // location geospatial index. Falls back to in-memory when REDIS_URL is unset.
-  let redisPubClient = null;
+  // تهيئة وحدة المواقع الحية: Redis (GEO + meta) + الحفظ الدوري في MySQL.
+  // تعمل بوضع الذاكرة الداخلية تلقائياً عند غياب REDIS_URL أو تعطله.
+  liveLocations.init({ prisma, redisUrl: process.env.REDIS_URL || null });
 
+  // تهيئة أقفال عروض الرحلات (منع عروض متعارضة عبر نسخ الخادم)
+  offerLocks.init({ redisUrl: process.env.REDIS_URL || null });
+
+  // معالج انتهاء العرض من جهة الخادم: يُستدعى عندما تنتهي صلاحية عرض فوري
+  // لم يستجب له السائق (أو لم يصل رفضه) — تنظيف + تنبيه + إعادة توزيع.
+  // يعتمد على ZSET في Redis فلا يضيع عند إعادة تشغيل نسخة: النسخة الباقية
+  // تتولى المعالجة في جولتها التالية.
+  offerLocks.registerExpiryHandler(async (rideId, driverId, token) => {
+    // (removed verbose log)
+    // original: console.log(`[OfferExpiry] Immediate offer ${rideId} expired (driver ${driverId})`);
+    // تنظيف الخرائط المحلية (قد تكون النسخة الأخرى هي من عالجت القفل)
+    if (global.activeOffers instanceof Map) {
+      global.activeOffers.delete(rideId);
+    }
+    if (global.activeOfferTokens instanceof Map) {
+      global.activeOfferTokens.delete(rideId);
+    }
+
+    // إعلام تطبيق السائق بإغلاق العرض (العميل يتعامل مع rideOfferTimeout أصلاً)
+    const ioRef = global.io;
+    if (ioRef && Number.isFinite(Number(driverId)) && Number(driverId) > 0) {
+      ioRef.to(`driver_${driverId}`).emit('rideOfferTimeout', { rideId });
+    }
+
+    // التأكد من أن الرحلة ما زالت معلقة (CONFIRMED وغير مسندة) ثم إعادة التوزيع
+    try {
+      const ride = await prisma.ride.findUnique({
+        where: { id: Number(rideId) },
+        select: { id: true, status: true, driverId: true, scheduled: true }
+      });
+      if (ride && ride.status === 'CONFIRMED' && !ride.driverId && !ride.scheduled) {
+        await reassignRide(Number(rideId));
+      }
+    } catch (error) {
+      console.error(`[OfferExpiry] reassign after expiry failed for ride ${rideId}:`, error);
+    }
+  });
+
+  // Redis adapter لمشاركة الغرف بين نسخ الخادم (multi-instance).
+  // يتراجع تلقائياً إلى المحول الداخلي عند غياب REDIS_URL.
   async function initSocketRedis(ioInstance) {
+    // علم خاص باختبارات الانقطاع: تعطيل المحول فقط مع إبقاء مخزن المواقع على Redis
+    if (process.env.SOCKET_REDIS_ADAPTER_DISABLED === '1') {
+      console.log('[Socket] SOCKET_REDIS_ADAPTER_DISABLED=1 — running with in-memory adapter (test mode)');
+      return;
+    }
     if (!process.env.REDIS_URL) {
       console.log('[Socket] REDIS_URL not set — running with in-memory adapter (single instance)');
       return;
@@ -4684,11 +5025,12 @@ app.prepare().then(() => {
     try {
       const Redis = require('ioredis');
       const { createAdapter } = require('@socket.io/redis-adapter');
-      const pubClient = new Redis(process.env.REDIS_URL, { maxRetriesPerRequest: null });
+      // lazyConnect إلزامي: ioredis يتصل تلقائياً عند الإنشاء، واستدعاء connect()
+      // بعده كان يرمي "already connected" ويعطّل المحول تماماً (خطأ سابق).
+      const pubClient = new Redis(process.env.REDIS_URL, { maxRetriesPerRequest: null, lazyConnect: true });
       const subClient = pubClient.duplicate();
       await Promise.all([pubClient.connect(), subClient.connect()]);
       ioInstance.adapter(createAdapter(pubClient, subClient));
-      redisPubClient = pubClient;
       console.log('[Socket] Redis adapter attached (multi-instance enabled)');
     } catch (error) {
       console.error('[Socket] Failed to init Redis adapter, continuing in-memory:', error.message);
@@ -4697,8 +5039,8 @@ app.prepare().then(() => {
 
   initSocketRedis(io);
 
-  // Initialize driver status monitor
-  const driverStatusMonitor = new DriverStatusMonitor(io);
+  // Initialize driver status monitor (يتتبع السائقين المتصلين فقط + يحدّث السياق)
+  const driverStatusMonitor = new DriverStatusMonitor(io, prisma, connectedDrivers, liveLocations);
 
   io.on('connection', (socket) => {
     const authToken = socket.handshake.auth?.token;
@@ -4749,10 +5091,17 @@ app.prepare().then(() => {
         // (removed verbose log)
         // original: console.log(`Driver ${driverId} joined room with vehicle type ${data.vehicleTypeId}`);
 
+        let driverBanStatus = null;
         try {
-          const driverBanStatus = await prisma.comDriver.findUnique({
+          driverBanStatus = await prisma.comDriver.findUnique({
             where: { id: driverId },
-            select: { bannedUntil: true }
+            select: {
+              bannedUntil: true,
+              car: true,
+              currentRideId: true,
+              drFname: true,
+              drLname: true
+            }
           });
           const now = new Date();
           const isRestricted = !!(
@@ -4772,23 +5121,35 @@ app.prepare().then(() => {
           console.error('Error checking driver ban status on join:', banStatusError);
         }
 
-        // Add to connected drivers
+        // Add to connected drivers (مع سياق السائق لتجنب قراءات MySQL المتكررة)
+        const driverContext = {
+          car: driverBanStatus?.car ?? null,
+          currentRideId: driverBanStatus?.currentRideId ?? null,
+          driverInfo: driverBanStatus
+            ? {
+                id: driverId,
+                drFname: driverBanStatus.drFname ?? null,
+                drLname: driverBanStatus.drLname ?? null,
+                car: driverBanStatus.car ?? null
+              }
+            : null
+        };
         connectedDrivers.set(driverId, {
           socketId: socket.id,
           location: data.location || null,
           lastUpdate: Date.now(),
-          vehicleTypeId: data.vehicleTypeId
+          vehicleTypeId: data.vehicleTypeId,
+          ...driverContext
         });
 
-        // Seed the Redis geospatial index with the join location
-        if (
-          redisPubClient &&
-          data?.location &&
-          Number.isFinite(Number(data.location.lat)) &&
-          Number.isFinite(Number(data.location.lng))
-        ) {
-          redisPubClient
-            .geoadd('driver:locations', Number(data.location.lng), Number(data.location.lat), String(driverId))
+        // تسجيل الموقع الحي (Redis GEO + meta + ذاكرة العملية) عند توفر موقع join
+        if (data?.location) {
+          liveLocations
+            .recordLiveLocation(driverId, data.location, {
+              ts: Date.now(),
+              vehicleTypeId: data.vehicleTypeId,
+              ...driverContext
+            })
             .catch(() => {});
         }
 
@@ -4811,10 +5172,7 @@ app.prepare().then(() => {
 
         // Check if driver has an ongoing ride with expired pickup countdown
         try {
-          const driver = await prisma.comDriver.findUnique({
-            where: { id: driverId },
-            select: { currentRideId: true }
-          });
+          const driver = driverBanStatus; // أُحضر سابقاً في نفس المعالج — لا قراءة إضافية
 
           if (driver && driver.currentRideId) {
             const ride = await prisma.ride.findUnique({
@@ -4854,7 +5212,8 @@ app.prepare().then(() => {
       }
     });
 
-    socket.on('updateLocation', async (data) => {
+    socket.on('updateLocation', async (data, ack) => {
+      const startedAt = Date.now();
       const authDriverId = socket.data?.driverId;
       if (!authDriverId) return;
       if (data.driverId && data.driverId !== authDriverId) {
@@ -4863,90 +5222,73 @@ app.prepare().then(() => {
         return;
       }
       if (!connectedDrivers.has(authDriverId)) return;
-      connectedDrivers.get(authDriverId).location = data.location;
-      connectedDrivers.get(authDriverId).lastUpdate = Date.now();
-      // (removed verbose log)
-      // original: console.log(`Driver ${authDriverId} location updated:`, data.location);
+      const conn = connectedDrivers.get(authDriverId);
+      const now = Date.now();
 
-      // Keep the Redis geospatial index fresh (cross-instance + nearby-driver queries)
-      if (
-        redisPubClient &&
-        data?.location &&
-        Number.isFinite(Number(data.location.lat)) &&
-        Number.isFinite(Number(data.location.lng))
-      ) {
-        redisPubClient
-          .geoadd('driver:locations', Number(data.location.lng), Number(data.location.lat), String(authDriverId))
-          .catch(() => {});
+      // 1) تسجيل الموقع الحي: ذاكرة العملية + Redis (GEO + meta) — دون أي كتابة MySQL
+      const record = await liveLocations.recordLiveLocation(authDriverId, data?.location, {
+        ts: now,
+        vehicleTypeId: conn.vehicleTypeId,
+        car: conn.car,
+        currentRideId: conn.currentRideId,
+        driverInfo: conn.driverInfo
+      });
+
+      if (!record.accepted) {
+        // تجاهل التحديثات غير الصالحة أو المتأخرة حتى لا نُظهر للسائق موقعاً خاطئاً
+        if (typeof ack === 'function') ack({ ok: false, reason: record.reason });
+        return;
       }
 
-      try {
-          const driver = await prisma.comDriver.findUnique({
-            where: { id: authDriverId },
-            select: { car: true, currentRideId: true }
-          });
+      const lat = Number(data.location.lat);
+      const lng = Number(data.location.lng);
+      conn.location = { lat, lng };
+      conn.lastUpdate = now;
 
-        if (driver?.car) {
-          const vehicle = await prisma.comVehicles.findFirst({
-            where: { regNumber: driver.car }
-          });
+      // 2) التتبع المباشر للعميل أثناء الرحلة — بدون قراءات MySQL (كاش السياق)
+      if (conn.currentRideId) {
+        try {
+          const rideCtx = await getRideContext(conn.currentRideId, authDriverId);
+          if (rideCtx) {
+            let eta = null;
+            if (
+              rideCtx.startLatLon &&
+              (rideCtx.status === 'ONGOING' || rideCtx.status === 'IN_PROGRESS' || rideCtx.status === 'DISPATCHED')
+            ) {
+              eta = await calculateETA({ lat, lng }, rideCtx.startLatLon.lat, rideCtx.startLatLon.lon);
+            }
 
-          if (vehicle) {
-            await prisma.comVehicles.update({
-              where: { id: vehicle.id },
-              data: {
-                lastLat: data.location.lat,
-                lastLon: data.location.lng,
-                lastLocationUpdate: new Date()
-              }
+            const driverInfo = conn.driverInfo || {
+              id: authDriverId,
+              drFname: null,
+              drLname: null,
+              car: conn.car ?? null
+            };
+
+            io.to(`booking_${conn.currentRideId}`).emit('driverInfoUpdate', {
+              bookingId: conn.currentRideId,
+              driverId: authDriverId,
+              driver: driverInfo,
+              location: { lat, lng },
+              eta: eta,
+              timestamp: new Date(now).toISOString()
             });
 
-              await prisma.comDriver.update({
-                where: { id: authDriverId },
-                data: {
-                  lastLocation: [data.location.lat, data.location.lng]
-                }
-              });
-
-            if (driver.currentRideId) {
-              const ride = await prisma.ride.findUnique({
-                where: { id: driver.currentRideId },
-                select: { startLatLon: true, status: true, scheduled: true, pickupTime: true }
-              });
-
-              let eta = null;
-              if (ride?.startLatLon && (ride.status === 'ONGOING' || ride.status === 'IN_PROGRESS' || ride.status === 'DISPATCHED')) {
-                eta = await calculateETA(data.location, ride.startLatLon.lat, ride.startLatLon.lon);
-              }
-
-              const driverInfo = await prisma.comDriver.findUnique({
-                where: { id: authDriverId },
-                select: {
-                  id: true,
-                  drFname: true,
-                  drLname: true,
-                  car: true
-                }
-              });
-
-               io.to(`booking_${driver.currentRideId}`).emit('driverInfoUpdate', {
-                 bookingId: driver.currentRideId,
-                 driverId: authDriverId,
-                driver: driverInfo,
-                location: data.location,
-                eta: eta,
-                timestamp: new Date().toISOString()
-              });
-
-               if (ride?.startLatLon && (ride.status === 'ONGOING' || ride.status === 'DISPATCHED')) {
-                 await maybeSendPickupProximity(driver.currentRideId, authDriverId, data.location, ride.startLatLon);
-               }
-             }
-           }
-         }
-       } catch (error) {
-        console.error('Error updating location in database:', error);
+            if (rideCtx.startLatLon && (rideCtx.status === 'ONGOING' || rideCtx.status === 'DISPATCHED')) {
+              await maybeSendPickupProximity(conn.currentRideId, authDriverId, { lat, lng }, rideCtx.startLatLon, rideCtx);
+            }
+          }
+        } catch (error) {
+          global.perfStats.location.errors += 1;
+          console.error('Error processing live location update:', error);
+        }
       }
+
+      const elapsedMs = Date.now() - startedAt;
+      global.perfStats.location.updates += 1;
+      global.perfStats.location.totalMs += elapsedMs;
+      if (elapsedMs > global.perfStats.location.maxMs) global.perfStats.location.maxMs = elapsedMs;
+      if (typeof ack === 'function') ack({ ok: true, ts: now });
     });
 
     socket.on('acceptChainRide', async (data) => {
@@ -5178,6 +5520,33 @@ app.prepare().then(() => {
         }
 
         if (!ride.scheduled) {
+          // فحص صلاحية العرض المعلق عبر Redis المشترك بين النسخ (وضع صارم):
+          // - عرض منتهٍ أو لسائق آخر → رفض
+          // - لا سجل للعرض (لم يُسجَّل أو انتهى تسجيله) → رفض no_active_offer
+          // - Redis منقطع في الوضع الصارم → رفض offer_state_unavailable
+          // الاستثناء: الرحلات المفتوحة للجميع (openToAll) لا تمر بهذا الفحص —
+          // القبول فيها أول من يضغط "نعم" وتُحسم ذرياً في قاعدة البيانات أدناه.
+          if (!ride.openToAll) {
+            try {
+              const pendingCheck = await offerLocks.checkPendingOffer(data.rideId, driverId, { strictMissing: true });
+              if (pendingCheck && !pendingCheck.ok) {
+                const reasonMap = {
+                  offer_expired: 'Offer expired',
+                  offered_to_another_driver: 'Ride offered to another driver',
+                  no_active_offer: 'No active offer for this ride',
+                  offer_state_unavailable: 'Cannot verify offer state right now — try again'
+                };
+                socket.emit('rideAcceptFailed', {
+                  rideId: data.rideId,
+                  reason: reasonMap[pendingCheck.reason] || 'Ride not available'
+                });
+                return;
+              }
+            } catch (pendingCheckError) {
+              console.error(`Error checking pending offer for ride ${data.rideId}:`, pendingCheckError);
+            }
+          }
+
           let driverPickupEtaMinutes = 0;
           const driverLocation = await resolveDriverLocation(driverId);
           if (driverLocation && ride.startLatLon) {
@@ -5253,8 +5622,22 @@ app.prepare().then(() => {
           throw txError;
         }
 
-        // Clear active offer
+        // Clear active offer (خريطة محلية + قفل Redis الموزّع بالـ token + سجل العرض)
         global.activeOffers.delete(data.rideId);
+        const acceptOfferToken = global.activeOfferTokens?.get(data.rideId);
+        if (acceptOfferToken) {
+          global.activeOfferTokens.delete(data.rideId);
+          offerLocks.releaseOffer(data.rideId, driverId, acceptOfferToken).catch(() => {});
+        } else {
+          // عرض أُنشئ في نسخة خادم أخرى: حرر بالقراءة الحالية للقفل (تحقق السائق)
+          offerLocks.releaseOffer(data.rideId, driverId).catch(() => {});
+        }
+        offerLocks.removeOfferRecord(data.rideId).catch(() => {});
+
+        // تحديث سياق السائق فوراً + بث لقطة تتبع للعميل دون انتظار GPS التالي
+        updateDriverRideContext(driverId, data.rideId);
+        invalidateRideContext(data.rideId);
+        emitDriverTrackingSnapshot(data.rideId, driverId).catch(() => {});
 
         // Clear any pending phase-2 proposal for this ride
         if (global.proposalPending?.has(data.rideId)) {
@@ -5413,6 +5796,16 @@ app.prepare().then(() => {
 
         console.log(`Ride ${data.rideId} assigned to driver ${driverId}`);
 
+        // تحديث سياق السائق فوراً ليبدأ التتبع المباشر دون انتظار دورة المراقب،
+        // + حفظ فوري لآخر موقع في MySQL (حدث مهم) + إبطال كاش سياق الرحلة
+        invalidateRideContext(data.rideId);
+        const connEntry = connectedDrivers.get(driverId);
+        if (connEntry) {
+          connEntry.currentRideId = data.rideId;
+          liveLocations.setDriverContext(driverId, { currentRideId: data.rideId });
+        }
+        liveLocations.flushDriverLocation(driverId, { force: true }).catch(() => {});
+
       } catch (error) {
         console.error('Error accepting ride:', error);
         socket.emit('rideAcceptFailed', { rideId: data.rideId, reason: 'Server error' });
@@ -5565,8 +5958,16 @@ app.prepare().then(() => {
         }
       }, timeoutMs);
 
-      // Clear active offer
-      global.activeOffers.delete(data.rideId);
+        // Clear active offer (خريطة محلية + قفل Redis الموزّع بالـ token + سجل العرض) — السائق رفض العرض
+        global.activeOffers.delete(data.rideId);
+        const rejectOfferToken = global.activeOfferTokens?.get(data.rideId);
+        if (rejectOfferToken) {
+          global.activeOfferTokens.delete(data.rideId);
+          offerLocks.releaseOffer(data.rideId, driverId, rejectOfferToken).catch(() => {});
+        } else {
+          offerLocks.releaseOffer(data.rideId, driverId).catch(() => {});
+        }
+        offerLocks.removeOfferRecord(data.rideId).catch(() => {});
 
       // Clear pickup proximity sent
       const proximityKey = `${data.rideId}_${driverId}`;
@@ -5700,6 +6101,15 @@ app.prepare().then(() => {
         });
         invalidateDriverScheduleCache(driverId);
 
+        // مزامنة السياق في الذاكرة + حفظ فوري لآخر موقع (حدث مهم)
+        invalidateRideContext(data.rideId);
+        const timeoutConnEntry = connectedDrivers.get(driverId);
+        if (timeoutConnEntry) {
+          timeoutConnEntry.currentRideId = null;
+          liveLocations.setDriverContext(driverId, { currentRideId: null });
+        }
+        liveLocations.flushDriverLocation(driverId, { force: true }).catch(() => {});
+
         // Add to rejected rides to avoid re-offering
         if (!global.rejectedRides.has(data.rideId)) {
           global.rejectedRides.set(data.rideId, new Set());
@@ -5724,8 +6134,16 @@ app.prepare().then(() => {
           rideAccepted: null
         });
 
-        // Clear active offer
+        // Clear active offer (خريطة محلية + قفل Redis الموزّع بالـ token + سجل العرض) — انتهت مهلة العرض
         global.activeOffers.delete(data.rideId);
+        const timeoutOfferToken = global.activeOfferTokens?.get(data.rideId);
+        if (timeoutOfferToken) {
+          global.activeOfferTokens.delete(data.rideId);
+          offerLocks.releaseOffer(data.rideId, driverId, timeoutOfferToken).catch(() => {});
+        } else {
+          offerLocks.releaseOffer(data.rideId, driverId).catch(() => {});
+        }
+        offerLocks.removeOfferRecord(data.rideId).catch(() => {});
 
         // Clear pickup proximity sent
         const proximityKey = `${data.rideId}_${driverId}`;
@@ -5784,16 +6202,22 @@ app.prepare().then(() => {
           // (removed verbose log)
           // original: console.log(`Connected drivers now: ${Array.from(connectedDrivers.keys()).join(', ')}`);
 
-          // Remove stale entry from the Redis geospatial index
-          if (redisPubClient) {
-            redisPubClient.zrem('driver:locations', String(driverId)).catch(() => {});
-          }
+          // حفظ فوري لآخر موقع + إزالة من Redis (GEO + meta) + إزالة من الذاكرة
+          liveLocations.markDriverOffline(driverId).catch(() => {});
 
           const clearedRideIds = [];
           if (global.activeOffers?.size) {
             for (const [rideId, activeDriverId] of global.activeOffers.entries()) {
               if (activeDriverId === driverId) {
                 global.activeOffers.delete(rideId);
+                const disconnectOfferToken = global.activeOfferTokens?.get(rideId);
+                if (disconnectOfferToken) {
+                  global.activeOfferTokens.delete(rideId);
+                  offerLocks.releaseOffer(rideId, activeDriverId, disconnectOfferToken).catch(() => {});
+                } else {
+                  offerLocks.releaseOffer(rideId, activeDriverId).catch(() => {});
+                }
+                offerLocks.removeOfferRecord(rideId).catch(() => {});
                 clearedRideIds.push(rideId);
               }
             }
@@ -5878,18 +6302,22 @@ app.prepare().then(() => {
     driverStatusMonitor.start();
 
     // Check for existing new rides on server start
-    setTimeout(() => {
-      if (global.checkForNewRides) {
-        global.checkForNewRides();
-      }
-    }, 2000); // Wait 2 seconds for database connection
+    if (process.env.DISABLE_AUTO_DISPATCHER !== '1') {
+      setTimeout(() => {
+        if (global.checkForNewRides) {
+          global.checkForNewRides();
+        }
+      }, 2000); // Wait 2 seconds for database connection
 
-    // Check for new rides every 12 seconds
-    setInterval(() => {
-      if (global.checkForNewRides) {
-        global.checkForNewRides();
-      }
-    }, 12000);
+      // Check for new rides every 12 seconds
+      setInterval(() => {
+        if (global.checkForNewRides) {
+          global.checkForNewRides();
+        }
+      }, 12000);
+    } else {
+      console.log('[Dispatch] DISABLE_AUTO_DISPATCHER=1 — periodic auto-dispatch disabled (test mode)');
+    }
 
     // Check ongoing rides distances every 30 seconds
     setInterval(() => {
@@ -5962,4 +6390,38 @@ app.prepare().then(() => {
       checkShiftViolations();
     }, 3600000);
   });
+
+  // ===========================================================================
+  // الإغلاق الآمن: حفظ آخر المواقع الحية في MySQL قبل إنهاء العملية
+  // حتى لا نفقد آخر موقع مهم عند إعادة تشغيل الخادم.
+  // ===========================================================================
+  function safeKeysEqual(a, b) {
+    const crypto = require('crypto');
+    const bufA = Buffer.from(String(a));
+    const bufB = Buffer.from(String(b));
+    if (bufA.length !== bufB.length) {
+      // إخفاء فرق الطول: قارن هاش الطولين بزمن ثابت
+      const hash = (buf) => crypto.createHash('sha256').update(buf).digest();
+      return crypto.timingSafeEqual(hash(bufA), hash(bufB));
+    }
+    return crypto.timingSafeEqual(bufA, bufB);
+  }
+  let shuttingDown = false;
+  async function shutdownFlush(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Shutdown] ${signal} received — flushing live locations to MySQL...`);
+    try {
+      const timeout = setTimeout(() => process.exit(1), 15000);
+      const flushed = await liveLocations.flushAllDrivers();
+      clearTimeout(timeout);
+      console.log(`[Shutdown] Flushed ${flushed} live locations.`);
+      process.exit(0);
+    } catch (error) {
+      console.error('[Shutdown] Flush failed:', error.message);
+      process.exit(1);
+    }
+  }
+  process.on('SIGINT', () => shutdownFlush('SIGINT'));
+  process.on('SIGTERM', () => shutdownFlush('SIGTERM'));
 });

@@ -47,6 +47,8 @@
     "confirm_booking": "Bekræft booking",
     "creating_booking": "Opretter booking...",
     "estimated_price": "Estimeret pris",
+    "base_price": "Basispris",
+    "traffic_surcharge": "Trafiktillæg",
     "select_addresses": "Vælg både afhentnings- og afleveringsadresser for at se afstand og estimeret pris.",
     "map_click": "Klik på kortet for at vælge afhentnings- eller afleveringssted",
     "location_shown": "Din placering vist",

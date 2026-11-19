@@ -2,17 +2,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import useSWR, { mutate } from 'swr';
-// Load Google Maps API dynamically
-if (typeof window !== 'undefined') {
-  const existingScript = document.querySelector('script[src*="maps.googleapis.com"]');
-  if (!existingScript) {
-    const script = document.createElement('script');
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY}&libraries=places&language=da`;
-    script.async = true;
-    script.defer = true;
-    document.head.appendChild(script);
-  }
-}
+import 'leaflet/dist/leaflet.css';
+import { loadLeaflet, circleIcon, pinIcon, carImageIcon, fetchOsrmRoute, reverseGeocode, addAutoThemeTiles, addLocateButton, routePolyline } from '@/lib/leaflet-map';
 import AddressAutocomplete, { Suggestion } from '@/components/address-autocomplete';
 import dkMessages from '@/messages/dk.json';
 import enMessages from '@/messages/en.json';
@@ -137,7 +128,7 @@ export default function BookClient(){
   const [when, setWhen] = useState(() => normalizeScheduledLocalInput());
 
   // Quote state
-  const [quote, setQuote] = useState<{price:number; distanceKm:number; durationMin:number; originalPrice?:number; discountAmount?:number}|null>(null);
+  const [quote, setQuote] = useState<{price:number; distanceKm:number; durationMin:number; originalPrice?:number; discountAmount?:number; basePrice?:number; trafficSurcharge?:number}|null>(null);
   const [qErr, setQErr] = useState<string|null>(null);
   const [qLoading, setQLoading] = useState(false);
   const qTimer = useRef<any>(null);
@@ -147,6 +138,7 @@ export default function BookClient(){
   // Map state
   const [mapInstance, setMapInstance] = useState<any>(null);
   const mapRef = useRef<any>(null);
+  const markersLayerRef = useRef<any>(null);
 
   // Geolocation state
   const [currentLocation, setCurrentLocation] = useState<{lat: number; lng: number} | null>(null);
@@ -308,109 +300,80 @@ export default function BookClient(){
     return toLocalDateTimeInputValue(minAllowed);
   }, [whenType, publicSettings?.minScheduledLeadMinutes]);
 
-    // Initialize Google Maps
+    // Initialize Leaflet map
     const initializeMap = async () => {
       if (typeof window === 'undefined') return null;
- 
+
       // If we've already created a map instance, reuse it
       if (mapRef.current) {
-        const google = (window as any).google;
-        return { map: mapRef.current, google };
+        return { map: mapRef.current };
       }
- 
-      // Wait for Google Maps API to load
-      if (!(window as any).google) {
-        await new Promise((resolve, reject) => {
-          const checkGoogle = () => {
-            if ((window as any).google) {
-              resolve(null);
-            } else {
-              setTimeout(checkGoogle, 100);
-            }
-          };
-          checkGoogle();
-        });
-      }
- 
-      const google = (window as any).google;
- 
-      // After Google Maps is loaded, check again if a map was already created
+
+      const L = await loadLeaflet();
+
+      // After Leaflet is loaded, check again if a map was already created
       if (mapRef.current) {
-        return { map: mapRef.current, google };
+        return { map: mapRef.current };
       }
- 
+
       const mapDiv = document.getElementById('trip-map');
       if (!mapDiv) return null;
- 
+
       // Create the map only once for this container
-      const map = new google.maps.Map(mapDiv, {
-        center: { lat: 55.6761, lng: 12.5683 }, // Default to Copenhagen
+      const map = L.map(mapDiv, {
+        center: [55.6761, 12.5683], // Default to Copenhagen
         zoom: 12,
-        mapTypeControl: false,
-        streetViewControl: false,
-        fullscreenControl: false
+        zoomControl: true
       });
+
+      addAutoThemeTiles(L, map);
+
       mapRef.current = map;
- 
+
+      // "My location" button — uses the page's existing geolocation flow
+      addLocateButton(L, map, () => {
+        getCurrentLocation();
+      });
+
       // Add click handler for location selection
-      map.addListener('click', async (e: any) => {
-        const lat = e.latLng.lat();
-        const lng = e.latLng.lng();
- 
-        // Reverse geocode the clicked location using Google Geocoding API
-        try {
-          const geocoder = new (google as any).maps.Geocoder();
-          const response = await new Promise<any[]>((resolve, reject) => {
-            geocoder.geocode({ location: { lat, lng }, language: 'da' }, (results: any, status: any) => {
-              if (status === (google as any).maps.GeocoderStatus.OK && results && results[0]) {
-                resolve(results);
-              } else {
-                reject(new Error('Geocoding failed'));
-              }
-            });
-          });
- 
-          const result = response[0];
-          let address = result.formatted_address;
- 
-          if (address) {
-            // Clean up the address, remove country if it's Denmark
-            address = address.replace(/, Denmark$/, '').trim();
- 
-            const suggestion: Suggestion = {
-              id: null,
-              text: address,
-              lat: lat,
-              lon: lng,
-              postcode: null, // Google doesn't provide structured postcode easily
-              city: null // Google doesn't provide structured city easily
-            };
- 
-            // Determine if this should be pickup or dropoff based on current state
-            if (!pickupSel) {
-              setPickupSel(suggestion);
-              setPickup(address);
-            } else if (showStop && !stopSel) {
-              setStopSel(suggestion);
-              setStop(address);
-            } else if (!dropoffSel) {
-              setDropoffSel(suggestion);
-              setDropoff(address);
-            } else {
-              // Both are set, ask user or default to pickup
-              setPickupSel(suggestion);
-              setPickup(address);
-            }
+      map.on('click', async (e: any) => {
+        const lat = e.latlng.lat;
+        const lng = e.latlng.lng;
+
+        // Reverse geocode the clicked location via our own API
+        const result = await reverseGeocode(lat, lng);
+
+        if (result && result.address) {
+          const suggestion: Suggestion = {
+            id: null,
+            text: result.address,
+            lat: lat,
+            lon: lng,
+            postcode: result.postcode,
+            city: result.city
+          };
+
+          // Determine if this should be pickup or dropoff based on current state
+          if (!pickupSel) {
+            setPickupSel(suggestion);
+            setPickup(result.address);
+          } else if (showStop && !stopSel) {
+            setStopSel(suggestion);
+            setStop(result.address);
+          } else if (!dropoffSel) {
+            setDropoffSel(suggestion);
+            setDropoff(result.address);
           } else {
-            alert('Unable to determine address for this location. Please enter address manually.');
+            // Both are set, ask user or default to pickup
+            setPickupSel(suggestion);
+            setPickup(result.address);
           }
-        } catch (error) {
-          console.warn('Reverse geocoding failed for map click:', error);
+        } else {
           alert('Unable to determine address for this location. Please enter address manually.');
         }
       });
- 
-      return { map, google };
+
+      return { map };
     };
  
   // Initialize base map once so the map container is always populated
@@ -444,200 +407,104 @@ export default function BookClient(){
         setMapInstance(initialized);
       }
 
-      const { map, google } = instance;
+      const { map } = instance;
+      const L = await loadLeaflet();
 
       const hasPickup = !!(pickupSel && pickupSel.lat && pickupSel.lon);
       const hasDropoff = !!(dropoffSel && dropoffSel.lat && dropoffSel.lon);
       const hasStop = !!(stopSel && stopSel.lat && stopSel.lon);
 
       // Clear existing markers and polylines
-      // Note: Google Maps handles this automatically when we recreate them
+      if (markersLayerRef.current) {
+        markersLayerRef.current.remove();
+      }
+      markersLayerRef.current = L.layerGroup().addTo(map);
 
-      const bounds = new (google as any).maps.LatLngBounds();
+      const bounds = L.latLngBounds([]);
       const markers: any[] = [];
 
       // Add current location marker (blue) if available
       if (currentLocation) {
-        const currentLocationMarker = new (google as any).maps.Marker({
-          position: { lat: currentLocation.lat, lng: currentLocation.lng },
-          map,
-          icon: {
-            path: (google as any).maps.SymbolPath.CIRCLE,
-            scale: 8,
-            fillColor: '#3b82f6',
-            fillOpacity: 1,
-            strokeColor: '#ffffff',
-            strokeWeight: 2
-          }
-        });
-        const infoWindow = new (google as any).maps.InfoWindow({
-          content: '<strong>Your Location</strong><br><em>Click map to select pickup/dropoff</em>'
-        });
-        currentLocationMarker.addListener('click', () => infoWindow.open(map, currentLocationMarker));
+        const currentLocationMarker = L.marker([currentLocation.lat, currentLocation.lng], {
+          icon: circleIcon(L, '#3b82f6', 16)
+        }).addTo(markersLayerRef.current);
+        currentLocationMarker.bindPopup('<strong>Your Location</strong><br><em>Click map to select pickup/dropoff</em>');
         markers.push(currentLocationMarker);
-        bounds.extend(currentLocationMarker.getPosition());
+        bounds.extend([currentLocation.lat, currentLocation.lng]);
       }
 
-      // Add pickup marker (green) if available
-      if (hasPickup && pickupSel) {
-        const pickupMarker = new (google as any).maps.Marker({
-          position: { lat: pickupSel.lat, lng: pickupSel.lon },
-          map,
-          icon: {
-            path: (google as any).maps.SymbolPath.CIRCLE,
-            scale: 6,
-            fillColor: '#22c55e',
-            fillOpacity: 1,
-            strokeColor: '#ffffff',
-            strokeWeight: 2
-          }
-        });
-        const infoWindow = new (google as any).maps.InfoWindow({
-          content: `<strong>Pickup:</strong><br>${pickupSel.text}`
-        });
-        pickupMarker.addListener('click', () => infoWindow.open(map, pickupMarker));
+      // Add pickup marker (green pin) if available
+      if (pickupSel && pickupSel.lat != null && pickupSel.lon != null) {
+        const pickupMarker = L.marker([pickupSel.lat, pickupSel.lon], {
+          icon: pinIcon(L, '#22c55e', 30)
+        }).addTo(markersLayerRef.current);
+        pickupMarker.bindPopup(`<strong>Pickup:</strong><br>${pickupSel.text}`);
         markers.push(pickupMarker);
-        bounds.extend(pickupMarker.getPosition());
+        bounds.extend([pickupSel.lat, pickupSel.lon]);
       }
 
-      // Add stop marker (amber) if available
-      if (hasStop && stopSel) {
-        const stopMarker = new (google as any).maps.Marker({
-          position: { lat: stopSel.lat, lng: stopSel.lon },
-          map,
-          icon: {
-            path: (google as any).maps.SymbolPath.CIRCLE,
-            scale: 6,
-            fillColor: '#f59e0b',
-            fillOpacity: 1,
-            strokeColor: '#ffffff',
-            strokeWeight: 2
-          }
-        });
-        const infoWindow = new (google as any).maps.InfoWindow({
-          content: `<strong>Stop:</strong><br>${stopSel.text}`
-        });
-        stopMarker.addListener('click', () => infoWindow.open(map, stopMarker));
+      // Add stop marker (amber pin) if available
+      if (stopSel && stopSel.lat != null && stopSel.lon != null) {
+        const stopMarker = L.marker([stopSel.lat, stopSel.lon], {
+          icon: pinIcon(L, '#f59e0b', 30)
+        }).addTo(markersLayerRef.current);
+        stopMarker.bindPopup(`<strong>Stop:</strong><br>${stopSel.text}`);
         markers.push(stopMarker);
-        bounds.extend(stopMarker.getPosition());
+        bounds.extend([stopSel.lat, stopSel.lon]);
       }
 
-      // Add dropoff marker (red) if available
-      if (hasDropoff && dropoffSel) {
-        const dropoffMarker = new (google as any).maps.Marker({
-          position: { lat: dropoffSel.lat, lng: dropoffSel.lon },
-          map,
-          icon: {
-            path: (google as any).maps.SymbolPath.CIRCLE,
-            scale: 6,
-            fillColor: '#ef4444',
-            fillOpacity: 1,
-            strokeColor: '#ffffff',
-            strokeWeight: 2
-          }
-        });
-        const infoWindow = new (google as any).maps.InfoWindow({
-          content: `<strong>Destination:</strong><br>${dropoffSel.text}`
-        });
-        dropoffMarker.addListener('click', () => infoWindow.open(map, dropoffMarker));
+      // Add dropoff marker (red pin) if available
+      if (dropoffSel && dropoffSel.lat != null && dropoffSel.lon != null) {
+        const dropoffMarker = L.marker([dropoffSel.lat, dropoffSel.lon], {
+          icon: pinIcon(L, '#ef4444', 30)
+        }).addTo(markersLayerRef.current);
+        dropoffMarker.bindPopup(`<strong>Destination:</strong><br>${dropoffSel.text}`);
         markers.push(dropoffMarker);
-        bounds.extend(dropoffMarker.getPosition());
+        bounds.extend([dropoffSel.lat, dropoffSel.lon]);
       }
 
-      // Add available vehicle markers (cars)
+      // Add available vehicle markers (car images)
       if (availableVehicles.length > 0) {
         availableVehicles.forEach(vehicle => {
           if (vehicle.lastLat && vehicle.lastLon) {
-            const vehicleMarker = new (google as any).maps.Marker({
-              position: { lat: vehicle.lastLat, lng: vehicle.lastLon },
-              map,
-              icon: {
-                url: `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="24" height="24" fill="white" stroke="black" stroke-width="2" rx="6"/><g transform="translate(4,4) scale(0.6667)"><path d="M5 11l1.5-4.5h11L19 11v8a1 1 0 0 1-1 1h-1a1 1 0 0 1-1-1v-1H8v1a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8zM6.5 9l-.5 2h11l-.5-2h-10zM7 13a1 1 0 1 0 0 2 1 1 0 0 0 0-2zm10 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2z" fill="black"/></g></svg>`)}`,
-                scaledSize: new (google as any).maps.Size(24, 24),
-                anchor: new (google as any).maps.Point(12, 12)
-              }
-            });
+            const vehicleMarker = L.marker([vehicle.lastLat, vehicle.lastLon], {
+              icon: carImageIcon(L, 'online', 45)
+            }).addTo(markersLayerRef.current);
             const statusText = vehicle.isBusy ? 'Busy' : 'Available';
-            const infoWindow = new (google as any).maps.InfoWindow({
-              content: `<strong>${vehicle.make} ${vehicle.model}</strong><br>License: ${vehicle.regNumber}<br>Status: ${statusText}`
-            });
-            vehicleMarker.addListener('click', () => infoWindow.open(map, vehicleMarker));
+            vehicleMarker.bindPopup(`<strong>${vehicle.make} ${vehicle.model}</strong><br>License: ${vehicle.regNumber}<br>Status: ${statusText}`);
           }
         });
       }
 
       // Adjust map view based on available markers
       if (markers.length === 1) {
-        map.setCenter(markers[0].getPosition());
-        map.setZoom(14);
+        const pos = markers[0].getLatLng();
+        map.setView(pos, 14);
       } else if (markers.length >= 2) {
-        map.fitBounds(bounds);
-        // Don't zoom in too much
-        const listener = (google as any).maps.event.addListener(map, 'idle', () => {
-          if (map.getZoom() > 15) map.setZoom(15);
-          (google as any).maps.event.removeListener(listener);
-        });
+        map.fitBounds(bounds, { padding: [30, 30], maxZoom: 15 });
       } else if (!hasPickup && !hasDropoff) {
         // No locations selected, center on current location if available, otherwise default
         if (currentLocation) {
-          map.setCenter({ lat: currentLocation.lat, lng: currentLocation.lng });
-          map.setZoom(14);
+          map.setView([currentLocation.lat, currentLocation.lng], 14);
         } else {
-          map.setCenter({ lat: 55.6761, lng: 12.5683 });
-          map.setZoom(12);
+          map.setView([55.6761, 12.5683], 12);
         }
       }
 
       // If both pickup and dropoff are available, draw route between them
-      if (hasPickup && hasDropoff && pickupSel && dropoffSel) {
-        // Use Google Directions API
-        const directionsService = new (google as any).maps.DirectionsService();
-        const directionsRenderer = new (google as any).maps.DirectionsRenderer({
-          map,
-          suppressMarkers: true, // We already have our own markers
-          polylineOptions: {
-            strokeColor: '#3b82f6',
-            strokeWeight: 4,
-            strokeOpacity: 0.8
-          }
-        });
-
-        const request: any = {
-          origin: { lat: pickupSel.lat, lng: pickupSel.lon },
-          destination: { lat: dropoffSel.lat, lng: dropoffSel.lon },
-          travelMode: (google as any).maps.TravelMode.DRIVING
-        };
-
-        if (hasStop && stopSel) {
-          request.waypoints = [
-            { location: { lat: stopSel.lat, lng: stopSel.lon }, stopover: true }
-          ];
+      if (pickupSel && dropoffSel && pickupSel.lat != null && pickupSel.lon != null && dropoffSel.lat != null && dropoffSel.lon != null) {
+        const routePoints: { lat: number; lng: number }[] = [{ lat: pickupSel.lat, lng: pickupSel.lon }];
+        if (stopSel && stopSel.lat != null && stopSel.lon != null) {
+          routePoints.push({ lat: stopSel.lat, lng: stopSel.lon });
         }
+        routePoints.push({ lat: dropoffSel.lat, lng: dropoffSel.lon });
 
-        directionsService.route(request, (result: any, status: any) => {
-          if (status === (google as any).maps.DirectionsStatus.OK) {
-            directionsRenderer.setDirections(result);
-          } else {
-            console.warn('Directions request failed:', status);
-            // Fallback to straight line
-            const polyline = new (google as any).maps.Polyline({
-              path: hasStop && stopSel
-                ? [
-                    { lat: pickupSel.lat, lng: pickupSel.lon },
-                    { lat: stopSel.lat, lng: stopSel.lon },
-                    { lat: dropoffSel.lat, lng: dropoffSel.lon }
-                  ]
-                : [
-                    { lat: pickupSel.lat, lng: pickupSel.lon },
-                    { lat: dropoffSel.lat, lng: dropoffSel.lon }
-                  ],
-              strokeColor: '#3b82f6',
-              strokeWeight: 4,
-              strokeOpacity: 0.8,
-              map
-            });
-          }
-        });
+        const route = await fetchOsrmRoute(routePoints);
+        const path = route
+          ? route.coordinates.map(([lat, lng]) => [lat, lng] as [number, number])
+          : routePoints.map(p => [p.lat, p.lng] as [number, number]);
+
+        routePolyline(L, path).addTo(markersLayerRef.current);
       }
     } catch (error) {
       console.error('Error updating map:', error);
@@ -696,60 +563,24 @@ export default function BookClient(){
       setCurrentLocation(location);
       setLocationPermission('granted');
 
-      // Reverse geocode to get address using Google Geocoding API
+      // Reverse geocode to get address via our own API
       try {
-        if ((window as any).google) {
-          const google = (window as any).google;
-          const geocoder = new google.maps.Geocoder();
+        const result = await reverseGeocode(latitude, longitude);
 
-          const response = await new Promise<any[]>((resolve, reject) => {
-            geocoder.geocode({ location: { lat: latitude, lng: longitude }, language: 'da' }, (results: any, status: any) => {
-              if (status === google.maps.GeocoderStatus.OK && results && results[0]) {
-                resolve(results);
-              } else {
-                reject(new Error('Geocoding failed'));
-              }
-            });
-          });
+        if (result && result.address) {
+          const suggestion: Suggestion = {
+            id: null,
+            text: result.address,
+            lat: latitude,
+            lon: longitude,
+            postcode: result.postcode,
+            city: result.city
+          };
 
-          const result = response[0];
-          let address = result.formatted_address;
-
-          if (address) {
-            // Clean up the address, remove country if it's Denmark
-            address = address.replace(/, Denmark$/, '').trim();
-
-            // Extract postcode and city
-            let postcode = null;
-            let city = null;
-            if (result.address_components) {
-              for (const component of result.address_components) {
-                if (component.types.includes('postal_code')) {
-                  postcode = component.long_name;
-                }
-                if (component.types.includes('locality') || component.types.includes('administrative_area_level_2')) {
-                  city = component.long_name;
-                }
-              }
-            }
-
-            // Set as pickup location
-            const suggestion: Suggestion = {
-              id: result.place_id || null,
-              text: address,
-              lat: latitude,
-              lon: longitude,
-              postcode,
-              city
-            };
-
-            setPickupSel(suggestion);
-            setPickup(address);
-          } else {
-            alert('Unable to determine address for your location. Please enter address manually.');
-          }
+          setPickupSel(suggestion);
+          setPickup(result.address);
         } else {
-          alert('Google Maps not loaded. Please enter address manually.');
+          alert('Unable to determine address for your location. Please enter address manually.');
         }
       } catch (geocodeError) {
         console.warn('Reverse geocoding failed:', geocodeError);
@@ -810,7 +641,9 @@ export default function BookClient(){
           distanceKm: j.distanceKm,
           durationMin: j.durationMin,
           originalPrice: j.originalPrice,
-          discountAmount: j.discountAmount
+          discountAmount: j.discountAmount,
+          basePrice: j.basePrice,
+          trafficSurcharge: j.trafficSurcharge || 0
         });
       }catch(e:any){
         setQuote(null);
@@ -935,12 +768,20 @@ export default function BookClient(){
         const { vehicles: filteredAvailableVehicles, compatibleTypes: availableCompatibleTypes, exactType: availableExactType } = getVehiclesByPriority(availableVehicles);
         const { vehicles: filteredBusyVehicles, compatibleTypes: busyCompatibleTypes, exactType: busyExactType } = getVehiclesByPriority(busyVehicles, true);
 
+        // Position freshness guard: ignore vehicles whose last location update
+        // is stale (otherwise the ETA is computed from an outdated position)
+        const isPositionFresh = (vehicle: any) => {
+          if (!vehicle.lastLocationUpdate) return false;
+          const ts = new Date(vehicle.lastLocationUpdate).getTime();
+          return Number.isFinite(ts) && Date.now() - ts <= 10 * 60 * 1000;
+        };
+
         // Find top 3 closest vehicles using real routing
         const findClosestVehicles = async (vehicleList: any[], isBusy: boolean = false, limit: number = 3) => {
           const vehiclesWithTimes: { vehicle: any; time: number }[] = [];
 
           for (const vehicle of vehicleList) {
-            if (vehicle.lastLat && vehicle.lastLon && pickupSel.lat && pickupSel.lon) {
+            if (vehicle.lastLat && vehicle.lastLon && pickupSel.lat && pickupSel.lon && isPositionFresh(vehicle)) {
               try {
                 // Call route API for real driving time
                 const routeResponse = await fetch(`/api/route?startLat=${vehicle.lastLat}&startLon=${vehicle.lastLon}&endLat=${pickupSel.lat}&endLon=${pickupSel.lon}`);
@@ -1005,7 +846,7 @@ export default function BookClient(){
           const targetLon = dropoffSel?.lon || pickupSel.lon;
 
           for (const vehicle of remainingVehicles) {
-            if (vehicle.lastLat && vehicle.lastLon && targetLat && targetLon) {
+            if (vehicle.lastLat && vehicle.lastLon && targetLat && targetLon && isPositionFresh(vehicle)) {
               try {
                 const routeResponse = await fetch(`/api/route?startLat=${vehicle.lastLat}&startLon=${vehicle.lastLon}&endLat=${targetLat}&endLon=${targetLon}`);
                 if (routeResponse.ok) {
@@ -1266,6 +1107,11 @@ export default function BookClient(){
                     </span>
                   )}
                 </div>
+                {(quote.trafficSurcharge ?? 0) > 0 && (
+                  <div className="text-[11px] text-slate-500">
+                    {t('book.base_price')}: {formatDKK(quote.basePrice ?? 0)} + {t('book.traffic_surcharge')}: {formatDKK(quote.trafficSurcharge ?? 0)}
+                  </div>
+                )}
               </div>
               <div className="hidden sm:flex flex-col text-xs text-slate-600">
                 <span className="inline-flex items-center gap-1">
@@ -1775,6 +1621,11 @@ export default function BookClient(){
                     ) : (
                       <div className="text-3xl md:text-4xl font-extrabold text-slate-900">
                         {quote ? formatDKK(quote.price) : formatDKK(0)}
+                      </div>
+                    )}
+                    {quote && (quote.trafficSurcharge ?? 0) > 0 && (
+                      <div className="text-[11px] text-slate-500 mt-1">
+                        {t('book.base_price')}: {formatDKK(quote.basePrice ?? 0)} + {t('book.traffic_surcharge')}: {formatDKK(quote.trafficSurcharge ?? 0)}
                       </div>
                     )}
                   </div>

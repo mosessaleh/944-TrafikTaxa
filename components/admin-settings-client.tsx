@@ -68,12 +68,6 @@ export default function AdminSettingsClient() {
     const payload: any = Object.fromEntries(fd.entries());
 
     [
-      'dayBase',
-      'dayPerKm',
-      'dayPerMin',
-      'nightBase',
-      'nightPerKm',
-      'nightPerMin',
       'scheduledCancellationFee1',
       'scheduledCancellationFee2',
       'scheduledCancellationFee3',
@@ -245,52 +239,6 @@ export default function AdminSettingsClient() {
                     <Phone className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={15} />
                     <input name="contactPhone" defaultValue={s.contactPhone || ''} className={`${inputClass} pl-9`} />
                   </div>
-                </Field>
-              </div>
-            </SettingsSection>
-
-            <SettingsSection
-              id="pricing"
-              title={t('admin.settings.pricing')}
-              icon={<DollarSign size={18} />}
-              action={<SectionBadge icon={<SlidersHorizontal size={13} />} text={t('admin.settings.dayNightTariffs')} />}
-              help={tuple('admin.settings.help.pricing')}
-              impactLabel={t('admin.settings.impact')}
-              helpOpen={openHelp === 'pricing'}
-              onHelpToggle={() => setOpenHelp(openHelp === 'pricing' ? null : 'pricing')}
-            >
-              <div className="grid gap-6 xl:grid-cols-2">
-                <TariffGroup title={t('admin.settings.dayTariff')}>
-                  <Field label={t('admin.settings.startFare')}>
-                    <MoneyInput name="dayBase" defaultValue={s.dayBase} />
-                  </Field>
-                  <Field label={t('admin.settings.perKm')}>
-                    <MoneyInput name="dayPerKm" defaultValue={s.dayPerKm} />
-                  </Field>
-                  <Field label={t('admin.settings.perMin')}>
-                    <MoneyInput name="dayPerMin" defaultValue={s.dayPerMin} />
-                  </Field>
-                </TariffGroup>
-
-                <TariffGroup title={t('admin.settings.nightTariff')}>
-                  <Field label={t('admin.settings.startFare')}>
-                    <MoneyInput name="nightBase" defaultValue={s.nightBase} />
-                  </Field>
-                  <Field label={t('admin.settings.perKm')}>
-                    <MoneyInput name="nightPerKm" defaultValue={s.nightPerKm} />
-                  </Field>
-                  <Field label={t('admin.settings.perMin')}>
-                    <MoneyInput name="nightPerMin" defaultValue={s.nightPerMin} />
-                  </Field>
-                </TariffGroup>
-              </div>
-
-              <div className="mt-5 grid gap-4 md:grid-cols-2">
-                <Field label={t('admin.settings.workStart')}>
-                  <input name="workStart" defaultValue={s.workStart} className={inputClass} />
-                </Field>
-                <Field label={t('admin.settings.workEnd')}>
-                  <input name="workEnd" defaultValue={s.workEnd} className={inputClass} />
                 </Field>
               </div>
             </SettingsSection>

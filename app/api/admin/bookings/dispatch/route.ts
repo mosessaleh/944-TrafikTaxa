@@ -8,8 +8,16 @@ import { sendWAText } from '@/lib/wa-client';
 import { logWAError } from '@/lib/wa-logger';
 import { normalizeLang } from '@/lib/lang';
 import { waDriverAssigned } from '@/lib/customer-i18n';
+import {
+  tryAcquireOfferLock,
+  releaseOfferLock,
+  updateDriverRideContext,
+  invalidateRideContextCache,
+  emitDriverTrackingSnapshot
+} from '@/lib/location-flush';
 
 const { connectedDrivers } = require('@/lib/connected-drivers');
+const { checkScheduledRideTimeConflict } = require('@/lib/driver-schedule');
 
 const DispatchSchema = z.discriminatedUnion('mode', [
   z.object({
@@ -67,6 +75,7 @@ function clearImmediateOffer(rideId: number, exceptDriverId?: number) {
   }
 
   activeOffers.delete(rideId);
+  releaseOfferLock(rideId, currentDriverId);
 }
 
 function clearScheduledOfferState(rideId: number) {
@@ -114,6 +123,7 @@ export async function POST(req: NextRequest) {
         dropoffAddress: true,
         price: true,
         distanceKm: true,
+        durationMin: true,
         riderName: true,
         startLatLon: true,
         stopLatLon: true,
@@ -229,13 +239,63 @@ export async function POST(req: NextRequest) {
       clearImmediateOffer(ride.id);
       clearScheduledOfferState(ride.id);
 
-      const updatedRide = await prisma.ride.update({
-        where: { id: ride.id },
+      // 1) منع إعادة الإسناد غير المقصودة: إن كانت الرحلة معينة لسائق آخر
+      //    يجب فك الإسناد أولاً (UNASSIGN) ثم الإسناد الجديد.
+      if (ride.driverId && ride.driverId !== driver.id) {
+        return NextResponse.json(
+          { ok: false, error: `Ride already assigned to driver #${ride.driverId} — unassign it first` },
+          { status: 409 }
+        );
+      }
+
+      // 2) فحص التعارض الزمني مع رحلات السائق الحالية/القادمة (غير المنتهية)
+      //    — يحافظ على إمكانية امتلاك عدة حجوزات مستقبلية غير متعارضة.
+      let conflictCheck: any = { ok: true };
+      try {
+        conflictCheck = await checkScheduledRideTimeConflict(prisma, driver.id, {
+          pickupTime: ride.pickupTime ? new Date(ride.pickupTime) : null,
+          durationMin: ride.durationMin,
+          distanceKm: ride.distanceKm,
+          excludeRideId: ride.id
+        });
+      } catch (error) {
+        console.error('[dispatch] scheduled time conflict check failed:', error);
+      }
+      if (!conflictCheck?.ok) {
+        const conflictingId = conflictCheck?.conflictingRideId;
+        return NextResponse.json(
+          {
+            ok: false,
+            error: `Time conflict with the driver's existing ride${conflictingId ? ` #${conflictingId}` : ''}`
+          },
+          { status: 409 }
+        );
+      }
+
+      // 3) إسناد ذري مشروط: يمنع تجاوز حالة الرحلة أو الإسناد المزدوج
+      //    الناتج عن طلبين متزامنين (يسمح بإعادة إسناد نفس السائق).
+      const assignResult = await prisma.ride.updateMany({
+        where: {
+          id: ride.id,
+          status: 'CONFIRMED',
+          scheduled: true,
+          OR: [{ driverId: null }, { driverId: driver.id }]
+        },
         data: {
           driverId: driver.id,
           car: driver.car || ride.car || null,
-          driverQueue: Array.from(new Set([driver.id, ...normalizeDriverQueue(ride.driverQueue)])),
-        },
+          driverQueue: Array.from(new Set([driver.id, ...normalizeDriverQueue(ride.driverQueue)]))
+        }
+      });
+      if (assignResult.count !== 1) {
+        return NextResponse.json(
+          { ok: false, error: 'Ride state changed concurrently — refresh and retry' },
+          { status: 409 }
+        );
+      }
+
+      const updatedRide = await prisma.ride.findUnique({
+        where: { id: ride.id },
         select: {
           id: true,
           status: true,
@@ -257,6 +317,10 @@ export async function POST(req: NextRequest) {
         },
       });
 
+      if (!updatedRide) {
+        return NextResponse.json({ ok: false, error: 'Ride not found after assignment' }, { status: 409 });
+      }
+
       const io = getSocketServer();
       if (io) {
         io.to(`driver_${driver.id}`).emit('scheduledOfferResult', {
@@ -266,6 +330,11 @@ export async function POST(req: NextRequest) {
           rideData: buildRidePayload(updatedRide),
         });
       }
+
+      // مزامنة فورية لسياق السائق (لا انتظار TTL) — الرحلة المجدولة مسجلة
+      // في driverQueue وتظهر في قائمة الرحلات القادمة
+      invalidateRideContextCache(updatedRide.id);
+      updateDriverRideContext(driver.id, driver.currentRideId ?? null);
 
       try {
         await sendPushToDriver(
@@ -341,6 +410,31 @@ export async function POST(req: NextRequest) {
 
     clearImmediateOffer(ride.id, driver.id);
     clearScheduledOfferState(ride.id);
+
+    // قفل العرض (سائق + رحلة) عبر Redis لمنع عرضين متعارضين في اللحظة نفسها
+    // حتى لو ورد طلبان متزامنان من لوحة الإدارة أو من نسختين من الخادم.
+    const lock = await tryAcquireOfferLock(ride.id, driver.id);
+    if (lock && !lock.ok) {
+      if (lock.reason === 'redis_unavailable') {
+        return NextResponse.json(
+          { ok: false, error: 'Dispatch temporarily unavailable (offer lock service down) — active rides are not affected' },
+          { status: 503 }
+        );
+      }
+      const message =
+        lock.reason === 'driver_has_pending_offer'
+          ? 'Driver already has a pending ride offer'
+          : 'This ride already has an active driver offer';
+      return NextResponse.json({ ok: false, error: message }, { status: 409 });
+    }
+
+    // تخزين token محاولة العرض للتحرير الآمن لاحقاً
+    if (lock?.token) {
+      const tokens = (global as any).activeOfferTokens;
+      if (tokens instanceof Map) {
+        tokens.set(ride.id, lock.token);
+      }
+    }
 
     const rideOfferData = {
       type: 'newRide',

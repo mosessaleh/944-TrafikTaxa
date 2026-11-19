@@ -3,6 +3,7 @@ import { verify, TokenExpiredError, JsonWebTokenError, NotBeforeError } from 'js
 import { checkTokenBlacklist, getAuthSecret } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { trackIpChange, getClientIp } from '@/lib/session-manager';
+import { flushDriverLocationNow } from '@/lib/location-flush';
 
 const {
   getDriverScheduleSnapshot,
@@ -202,6 +203,11 @@ export async function POST(request: NextRequest) {
       data: updateData,
       select: { isOnline: true, isBusy: true, currentRideId: true, rideAccepted: true, bannedUntil: true },
     });
+
+    // عند الخروج من الخدمة: حفظ فوري لآخر موقع حي (حدث مهم)
+    if (updateData.isOnline === false) {
+      await flushDriverLocationNow(driverId);
+    }
 
     // Send real-time update via Socket.IO
     if ((global as any).io) {

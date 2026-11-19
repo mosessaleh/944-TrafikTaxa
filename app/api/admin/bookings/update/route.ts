@@ -7,6 +7,7 @@ import { chargeSavedPaymentMethod, applyCancellationPayment } from '@/lib/paymen
 import { getSocketServer } from '@/lib/socket-server';
 import { normalizeLang } from '@/lib/lang';
 import { emailRideStatus } from '@/lib/customer-i18n';
+import { flushDriverLocationNow, invalidateRideContextCache, releaseOfferLock } from '@/lib/location-flush';
 
 const Schema = z.object({ id: z.number().int(), action: z.enum(['CONFIRM','DISPATCH','START','COMPLETE','CANCEL','MARK_PAID','PROCESS','CONFIRM_BOOKING','REFUNDING','REFUNDED','DELIVERED','UNASSIGN']) });
 
@@ -21,6 +22,9 @@ async function clearAssignedDriver(rideId: number, driverId: number | null | und
       where: { id: driverId, currentRideId: rideId },
       data: { currentRideId: null, isBusy: false, rideAccepted: 0 }
     });
+    // حدث مهم: حفظ فوري لآخر موقع حي للسائق + إبطال كاش سياق الرحلة
+    invalidateRideContextCache(rideId);
+    await flushDriverLocationNow(driverId);
   } catch (e) {
     console.warn('[admin] failed to clear driver assignment', e);
   }
@@ -108,6 +112,9 @@ export async function POST(req: NextRequest){
 
         await clearAssignedDriver(id, rideWithPayment.driverId);
 
+        // حدث مهم (انتهاء الرحلة): إبطال كاش سياق الرحلة
+        invalidateRideContextCache(id);
+
         // Step 4: Create invoice
         const invoiceNumber = `TUR-${id.toString().padStart(6, '0')}`;
         console.log(`📄 Creating invoice ${invoiceNumber} for ride ${id}`);
@@ -194,7 +201,9 @@ export async function POST(req: NextRequest){
 
         const activeOffers = (global as any).activeOffers;
         if (activeOffers instanceof Map) {
+          const activeOfferDriverId = activeOffers.get(id);
           activeOffers.delete(id);
+          releaseOfferLock(id, activeOfferDriverId);
         }
 
         const scheduledOffers = (global as any).scheduledOffers;
@@ -374,7 +383,11 @@ export async function POST(req: NextRequest){
         }
 
         const activeOffers = (global as any).activeOffers;
-        if (activeOffers instanceof Map) activeOffers.delete(id);
+        if (activeOffers instanceof Map) {
+          const activeOfferDriverId = activeOffers.get(id);
+          activeOffers.delete(id);
+          releaseOfferLock(id, activeOfferDriverId);
+        }
         const scheduledOffers = (global as any).scheduledOffers;
         if (scheduledOffers instanceof Map) {
           const offerState = scheduledOffers.get(id);

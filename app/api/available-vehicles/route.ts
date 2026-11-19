@@ -4,6 +4,7 @@ import { calculateDistance, getDistanceAndDuration } from '@/lib/distance';
 import { computePrice } from '@/lib/price';
 import { getUserFromCookie } from '@/lib/auth';
 import { getInternalApiKey } from '@/lib/internal-api';
+import { getLiveLocationsController } from '@/lib/location-flush';
 
 interface VehicleWithStatus {
   id: number;
@@ -28,6 +29,21 @@ interface OnlineDriver {
 }
 
 const INTERNAL_BASE_URL = 'http://localhost:3000';
+
+// يستبدل مواقع MySQL (التي تُحفظ دورياً) بالمواقع الحية عند توفرها
+// حتى تبقى خريطة العميل محدثة لحظياً دون لمس قاعدة البيانات.
+async function hydrateWithLiveLocations(rows: any[], liveMap: Map<number, { lat: number; lng: number; ts: number }>, driverByRegNumber: Map<string, number>) {
+  for (const row of rows) {
+    const driverId = driverByRegNumber.get(row.regNumber);
+    const live = driverId != null ? liveMap.get(driverId) : undefined;
+    if (live) {
+      row.lastLat = live.lat;
+      row.lastLon = live.lng;
+      row.lastLocationUpdate = new Date(live.ts);
+    }
+  }
+  return rows;
+}
 
 export async function GET(request: Request) {
   try {
@@ -108,12 +124,32 @@ export async function GET(request: Request) {
               .map((vehicleId: any) => vehicleMap.get(Number(vehicleId)))
               .filter(Boolean);
 
+            // سائقو المركبات المختارة دفعة واحدة (بدل استعلام لكل مركبة)
+            const regNumbers = orderedVehicles.map((v: any) => v.regNumber);
+            const vehicleDrivers = await (prisma as any).comDriver.findMany({
+              where: { car: { in: regNumbers } },
+              select: { id: true, car: true, currentRideId: true }
+            });
+            const driverByCar = new Map<string, any>();
+            for (const d of vehicleDrivers) driverByCar.set(d.car, d);
+
+            // المواقع الحية للسائقين (ذاكرة العملية + Redis) — فورية وحديثة
+            const liveLocations = getLiveLocationsController();
+            const driverLiveMap = liveLocations
+              ? await liveLocations.getLiveLocations(vehicleDrivers.map((d: any) => d.id))
+              : new Map<number, any>();
+
             // Add driver information and busy status
             const vehiclesWithStatus = await Promise.all(orderedVehicles.map(async (vehicle: any) => {
-              const driver = await prisma.comDriver.findFirst({
-                where: { car: vehicle.regNumber },
-                select: { currentRideId: true }
-              });
+              const driver = driverByCar.get(vehicle.regNumber);
+
+              // موقع حي فوري بدلاً من آخر حفظ دوري في MySQL
+              const live = driver ? driverLiveMap.get(driver.id) : undefined;
+              if (live) {
+                vehicle.lastLat = live.lat;
+                vehicle.lastLon = live.lng;
+                vehicle.lastLocationUpdate = new Date(live.ts);
+              }
 
               // Calculate ETA from pickup location using Google Maps API
               let etaMinutes = 0;
@@ -250,10 +286,26 @@ export async function GET(request: Request) {
       return NextResponse.json({ ok: true, vehicles: [] });
     }
 
+    // المواقع الحية للسائقين المتصلين (ذاكرة العملية + Redis) لخريطة حديثة
+    const liveLocations = getLiveLocationsController();
+    const liveByDriverId = liveLocations
+      ? await liveLocations.getLiveLocations(onlineDrivers.map((d: OnlineDriver) => d.id))
+      : new Map<number, any>();
+    const driverByCar = new Map<string, OnlineDriver>();
+    for (const d of onlineDrivers) driverByCar.set(d.car, d);
+
     // Add busy status and basic ETA calculation
     const vehiclesWithStatus: VehicleWithStatus[] = vehicles.map((vehicle: any) => {
-      const driver = onlineDrivers.find((d: OnlineDriver) => d.car === vehicle.regNumber);
+      const driver = driverByCar.get(vehicle.regNumber);
       const isBusy = driver ? driver.currentRideId !== null : false;
+
+      // موقع حي فوري بدلاً من آخر حفظ دوري في MySQL
+      const live = driver ? liveByDriverId.get(driver.id) : undefined;
+      if (live) {
+        vehicle.lastLat = live.lat;
+        vehicle.lastLon = live.lng;
+        vehicle.lastLocationUpdate = new Date(live.ts);
+      }
 
       // Calculate basic ETA if pickup location is provided (even without strategy)
       let etaMinutes = 0;

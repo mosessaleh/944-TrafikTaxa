@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { computePrice } from '@/lib/price';
-import { safeEstimateDistance } from '@/lib/geocode-safe';
+import { safeEstimateDistanceFinal } from '@/lib/geocode-safe';
 
 interface CalculatePriceRequest {
   pickupLat: number;
@@ -23,11 +23,10 @@ export async function POST(request: NextRequest) {
       }, { status: 400 });
     }
 
-    // Get precise distance and duration using Google Distance Matrix with traffic.
-    // For scheduled rides the future pickup time is passed so Google returns its
-    // predicted traffic; for immediate rides it resolves to live traffic ("now").
+    // Get precise distance and duration using the SAME engine as booking creation:
+    // OSRM normally, Google live/predicted traffic during peak hours.
     const departureTime = pickupTime ? new Date(pickupTime) : new Date();
-    const result = await safeEstimateDistance(
+    const result = await safeEstimateDistanceFinal(
       { lat: pickupLat, lon: pickupLon },
       { lat: dropoffLat, lon: dropoffLon },
       departureTime

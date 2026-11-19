@@ -1,6 +1,8 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import 'leaflet/dist/leaflet.css';
+import { loadLeaflet, addAutoThemeTiles, carImageIcon } from '@/lib/leaflet-map';
 
 interface Vehicle {
   id: number;
@@ -25,54 +27,32 @@ export default function AdminMapPage() {
   const vehicleMarkersRef = useRef<Map<number, any>>(new Map());
   const previousLocationsRef = useRef<Map<string, {lat: number, lon: number}>>(new Map());
 
-  // Initialize Google Maps
+  // Initialize Leaflet map
   useEffect(() => {
     const initializeMap = async () => {
       if (typeof window === 'undefined' || mapInstance) return;
 
-      // Load Google Maps API if not already loaded
-      if (!(window as any).google) {
-        // Load Google Maps API with callback
-        (window as any).initGoogleMapsAdmin = () => {
-          // Google Maps loaded callback
-        };
+      try {
+        const L = await loadLeaflet();
 
-        const script = document.createElement('script');
-        script.src = `https://maps.googleapis.com/maps/api/js?key=${process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY}&libraries=places&language=da&callback=initGoogleMapsAdmin`;
-        script.async = true;
-        script.defer = true;
-        document.head.appendChild(script);
+        // Check if map container already has a map
+        const mapContainer = document.getElementById('admin-map');
+        if (!mapContainer) return;
 
-        // Wait for Google Maps API to load
-        await new Promise((resolve, reject) => {
-          const checkGoogle = () => {
-            if ((window as any).google) {
-              resolve(null);
-            } else {
-              setTimeout(checkGoogle, 100);
-            }
-          };
-          checkGoogle();
+        // Create map centered on Denmark
+        const map = L.map(mapContainer, {
+          center: [56.2639, 9.5018], // Denmark center
+          zoom: 7,
+          zoomControl: true
         });
+
+        addAutoThemeTiles(L, map);
+
+        mapRef.current = map;
+        setMapInstance(map);
+      } catch (err) {
+        console.error('admin-map: failed to create map', err);
       }
-
-      const google = (window as any).google;
-
-      // Check if map container already has a map
-      const mapContainer = document.getElementById('admin-map');
-      if (!mapContainer) return;
-
-      // Create map centered on Denmark
-      const map = new google.maps.Map(mapContainer, {
-        center: { lat: 56.2639, lng: 9.5018 }, // Denmark center
-        zoom: 7,
-        mapTypeControl: false,
-        streetViewControl: false,
-        fullscreenControl: false
-      });
-      mapRef.current = map;
-
-      setMapInstance(map);
     };
 
     initializeMap();
@@ -100,83 +80,64 @@ export default function AdminMapPage() {
   useEffect(() => {
     if (!mapInstance) return;
 
-    const google = (window as any).google;
+    let cancelled = false;
+    let L: any = null;
 
-    // Clear existing markers
-    vehicleMarkersRef.current.forEach(marker => {
-      marker.setMap(null);
-    });
-    vehicleMarkersRef.current.clear();
+    const render = async () => {
+      L = await loadLeaflet();
+      if (cancelled || !mapRef.current) return;
 
-    // Track first vehicle movement
-    const firstVehicle = vehicles.find(v => v.lastLat && v.lastLon);
-    if (firstVehicle) {
-      const prevLocation = previousLocationsRef.current.get(firstVehicle.regNumber);
-      if (prevLocation) {
-        // Movement tracking logic can be kept for future use
-      }
-      previousLocationsRef.current.set(firstVehicle.regNumber, {
-        lat: firstVehicle.lastLat!,
-        lon: firstVehicle.lastLon!
+      // Clear existing markers
+      vehicleMarkersRef.current.forEach(marker => {
+        marker.remove();
       });
-    }
+      vehicleMarkersRef.current.clear();
 
-    // Add new markers
-    vehicles.forEach(vehicle => {
-      if (vehicle.lastLat && vehicle.lastLon) {
-        let markerColor: string;
-        let iconSize: number;
-        let containerSize: number;
-
-        if (vehicle.isOnline) {
-          if (vehicle.isBusy) {
-            // Online but busy - yellow
-            markerColor = '#eab308';
-            iconSize = 16;
-            containerSize = 24;
-          } else {
-            // Online and available - green
-            markerColor = '#22c55e';
-            iconSize = 16;
-            containerSize = 24;
-          }
-        } else {
-          // Offline - red
-          markerColor = '#ef4444';
-          iconSize = 12;
-          containerSize = 18;
+      // Track first vehicle movement
+      const firstVehicle = vehicles.find(v => v.lastLat && v.lastLon);
+      if (firstVehicle) {
+        const prevLocation = previousLocationsRef.current.get(firstVehicle.regNumber);
+        if (prevLocation) {
+          // Movement tracking logic can be kept for future use
         }
-
-        const marker = new google.maps.Marker({
-          position: { lat: vehicle.lastLat, lng: vehicle.lastLon },
-          map: mapInstance,
-          icon: {
-            url: `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`<svg width="${containerSize}" height="${containerSize}" viewBox="0 0 ${containerSize} ${containerSize}" xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="${containerSize}" height="${containerSize}" fill="white" stroke="black" stroke-width="2" rx="6"/><g transform="translate(${containerSize/2 - iconSize/2}, ${containerSize/2 - iconSize/2})"><svg width="${iconSize}" height="${iconSize}" viewBox="0 0 24 24"><path d="M5 11l1.5-4.5h11L19 11v8a1 1 0 0 1-1 1h-1a1 1 0 0 1-1-1v-1H8v1a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8zM6.5 9l-.5 2h11l-.5-2h-10zM7 13a1 1 0 1 0 0 2 1 1 0 0 0 0-2zm10 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2z" fill="${markerColor}"/></svg></g></svg>`)}`,
-            scaledSize: new google.maps.Size(containerSize, containerSize),
-            anchor: new google.maps.Point(containerSize / 2, containerSize / 2)
-          }
+        previousLocationsRef.current.set(firstVehicle.regNumber, {
+          lat: firstVehicle.lastLat!,
+          lon: firstVehicle.lastLon!
         });
+      }
 
-        // Add info window
-        const statusText = vehicle.isBusy ? 'Busy' : 'Available';
-        const onlineText = vehicle.isOnline ? 'Online' : 'Offline';
-        const infoWindow = new google.maps.InfoWindow({
-          content: `
+      // Add new markers (fixed uniform size; zooming is done via the map's zoom buttons)
+      const MARKER_SIZE = 67;
+      vehicles.forEach(vehicle => {
+        if (vehicle.lastLat && vehicle.lastLon) {
+          const status = !vehicle.isOnline ? 'offline' : vehicle.isBusy ? 'busy' : 'online';
+
+          const statusText = vehicle.isBusy ? 'Busy' : 'Available';
+          const onlineText = vehicle.isOnline ? 'Online' : 'Offline';
+
+          const marker = L.marker([vehicle.lastLat, vehicle.lastLon], {
+            icon: carImageIcon(L, status as 'online' | 'busy' | 'offline', MARKER_SIZE),
+            title: `${vehicle.make} ${vehicle.model} - ${vehicle.regNumber}`
+          }).addTo(mapRef.current);
+
+          marker.bindPopup(`
             <strong>${vehicle.make} ${vehicle.model}</strong><br>
             License: ${vehicle.regNumber}<br>
             Status: ${statusText}<br>
             Connection: ${onlineText}<br>
             Type: ${vehicle.vehicleType}
-          `
-        });
+          `);
 
-        marker.addListener('click', () => {
-          infoWindow.open(mapInstance, marker);
-        });
+          vehicleMarkersRef.current.set(vehicle.id, marker);
+        }
+      });
+    };
 
-        vehicleMarkersRef.current.set(vehicle.id, marker);
-      }
-    });
+    render();
+
+    return () => {
+      cancelled = true;
+    };
   }, [vehicles, mapInstance]);
 
   // Polling for real-time updates
@@ -209,20 +170,9 @@ export default function AdminMapPage() {
     if (vehicle && vehicle.lastLat && vehicle.lastLon) {
       const marker = vehicleMarkersRef.current.get(vehicle.id);
       if (marker) {
-        // Open info window and zoom to vehicle
-        const google = (window as any).google;
-        const infoWindow = new google.maps.InfoWindow({
-          content: `
-            <strong>${vehicle.make} ${vehicle.model}</strong><br>
-            License: ${vehicle.regNumber}<br>
-            Status: ${vehicle.isBusy ? 'Busy' : 'Available'}<br>
-            Connection: ${vehicle.isOnline ? 'Online' : 'Offline'}<br>
-            Type: ${vehicle.vehicleType}
-          `
-        });
-        infoWindow.open(mapInstance, marker);
-        mapInstance.setCenter({ lat: vehicle.lastLat, lng: vehicle.lastLon });
-        mapInstance.setZoom(15);
+        // Open popup and zoom to vehicle
+        marker.openPopup();
+        mapRef.current.setView([vehicle.lastLat, vehicle.lastLon], 15);
       }
     } else {
       alert('Vehicle not found or no location data');
@@ -278,6 +228,22 @@ export default function AdminMapPage() {
             id="admin-map"
             className="h-[600px] w-full rounded-b-lg"
           ></div>
+          {/* Map legend overlay */}
+          <div className="absolute bottom-4 left-4 z-[1000] bg-white/95 backdrop-blur rounded-lg shadow-md border border-gray-200 px-3 py-2 flex flex-col gap-1.5">
+            <span className="text-xs font-semibold text-gray-700">Legend</span>
+            <div className="flex items-center gap-2 text-xs text-gray-700">
+              <img src="/map-icons/car-online.png" alt="Available" className="w-5 h-5 object-contain" />
+              <span>Available</span>
+            </div>
+            <div className="flex items-center gap-2 text-xs text-gray-700">
+              <img src="/map-icons/car-busy.png" alt="Busy" className="w-5 h-5 object-contain" />
+              <span>Busy</span>
+            </div>
+            <div className="flex items-center gap-2 text-xs text-gray-700">
+              <img src="/map-icons/car-offline.jpg" alt="Offline" className="w-5 h-5 object-contain" />
+              <span>Offline</span>
+            </div>
+          </div>
           {loading && (
             <div className="absolute inset-0 flex items-center justify-center bg-white bg-opacity-75 rounded-b-lg">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-500"></div>

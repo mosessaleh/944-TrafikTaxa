@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireDriverByJWT } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { flushDriverLocationNow } from '@/lib/location-flush';
 
 const {
   invalidateDriverScheduleCache,
@@ -134,6 +135,9 @@ export async function POST(request: NextRequest) {
       where: { id: driver.id },
       data: { isOnline: false }
     });
+
+    // حدث مهم (الخروج من الخدمة): حفظ فوري لآخر موقع حي
+    await flushDriverLocationNow(driver.id);
 
     invalidateDriverScheduleCache(driver.id);
 

@@ -8,6 +8,7 @@ import { sendPushToUser } from '@/lib/notification-service';
 import { getAuthSecret } from '@/lib/auth';
 import { normalizeLang } from '@/lib/lang';
 import { pushRideCompletedCard, pushRideCompletedCash, pushRideCompletedInvoice } from '@/lib/customer-i18n';
+import { flushDriverLocationNow, invalidateRideContextCache } from '@/lib/location-flush';
 
 const JWT_SECRET = getAuthSecret();
 
@@ -87,6 +88,10 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
         isBusy: false,
       },
     });
+
+    // حدث مهم (انتهاء الرحلة): حفظ فوري لآخر موقع حي للسائق
+    invalidateRideContextCache(rideId);
+    await flushDriverLocationNow(driver.id);
 
     // Notify passenger of ride completion
     const io = getSocketServer();

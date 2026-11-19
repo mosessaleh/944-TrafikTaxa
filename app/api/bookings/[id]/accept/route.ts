@@ -5,6 +5,14 @@ import { sendPushToUser } from '@/lib/notification-service';
 import { requireDriverByJWT } from '@/lib/auth';
 import { resolveUserLanguage } from '@/lib/lang';
 import { pushRideAccepted } from '@/lib/customer-i18n';
+import {
+  flushDriverLocationNow,
+  invalidateRideContextCache,
+  updateDriverRideContext,
+  emitDriverTrackingSnapshot,
+  releaseOfferLock,
+  removeOfferRecord
+} from '@/lib/location-flush';
 
 const AcceptRideSchema = z.object({
   driverId: z.number().int().positive('Invalid driver ID').optional(),
@@ -61,28 +69,45 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
       return NextResponse.json({ ok: false, error: 'Driver is not assigned to this ride' }, { status: 403 });
     }
 
-    // Assign ride to driver
+    // Assign ride to driver — إسناد ذري بشروط updateMany يمنع الإسناد المزدوج
+    // المتزامن (قبولان متوازيان أو قبول + إسناد من لوحة الإدارة)
     console.log(`[ACCEPT] Updating booking ${rideId} status to ONGOING for driver ${driverId} acceptance`);
-    await prisma.ride.update({
-      where: { id: rideId },
-      data: {
-        driverId: driverId,
-        car: driver.car, // Add car plate number
-        status: 'ONGOING',
-        acceptedAt: new Date()
+    await prisma.$transaction(async (tx: any) => {
+      const rideClaim = await tx.ride.updateMany({
+        where: { id: rideId, status: 'CONFIRMED', driverId: null },
+        data: {
+          driverId: driverId,
+          car: driver.car, // Add car plate number
+          status: 'ONGOING',
+          acceptedAt: new Date()
+        }
+      });
+      if (rideClaim.count !== 1) {
+        throw new Error('RIDE_NOT_AVAILABLE');
+      }
+
+      const driverClaim = await tx.comDriver.updateMany({
+        where: { id: driverId, currentRideId: rideId },
+        data: {
+          currentRideId: rideId, // Ensure currentRideId is set
+          rideAccepted: 1, // Accepted
+          isBusy: true
+        }
+      });
+      if (driverClaim.count !== 1) {
+        throw new Error('DRIVER_NOT_AVAILABLE');
       }
     });
     console.log(`[ACCEPT] Booking ${rideId} status updated to ONGOING, driverId: ${driverId}, car: ${driver.car}`);
 
-    // Update driver status
-    await prisma.comDriver.update({
-      where: { id: driverId },
-      data: {
-        currentRideId: rideId, // Ensure currentRideId is set
-        rideAccepted: 1, // Accepted
-        isBusy: true
-      }
-    });
+    // حدث مهم (بدء الرحلة): حفظ فوري لآخر موقع حي للسائق + مزامنة السياق
+    // فوراً + بث لقطة تتبع للعميل دون انتظار تحديث GPS التالي
+    invalidateRideContextCache(rideId);
+    updateDriverRideContext(driverId, rideId);
+    await flushDriverLocationNow(driverId);
+    releaseOfferLock(rideId, driverId);
+    removeOfferRecord(rideId);
+    emitDriverTrackingSnapshot(rideId, driverId);
 
     // Send push notification to user in their own language
     const lang = await resolveUserLanguage(ride.userId);
@@ -97,6 +122,12 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     });
 
   } catch (e: any) {
+    if (e?.message === 'RIDE_NOT_AVAILABLE') {
+      return NextResponse.json({ ok: false, error: 'Ride is no longer available' }, { status: 409 });
+    }
+    if (e?.message === 'DRIVER_NOT_AVAILABLE') {
+      return NextResponse.json({ ok: false, error: 'Driver assignment changed' }, { status: 409 });
+    }
     console.error('Error accepting ride:', e);
     return NextResponse.json({ ok: false, error: e?.message || 'Invalid request' }, { status: 400 });
   }

@@ -77,15 +77,16 @@ class CacheManagerClass {
     return cached ? cached.result : null;
   }
 
-  // Price Calculation Cache
+  // Price Calculation Cache (rate-aware: day/night must not share entries)
   static setPriceCache(
     distance: number,
     duration: number,
     vehicleTypeId: number,
     price: number,
-    isScheduled: boolean = false
+    isScheduled: boolean = false,
+    rateKey: string = ''
   ): void {
-    const key = `price:${distance.toFixed(2)}:${duration}:${vehicleTypeId}:${isScheduled ? 'scheduled' : 'immediate'}`;
+    const key = `price:${distance.toFixed(2)}:${duration}:${vehicleTypeId}:${isScheduled ? 'scheduled' : 'immediate'}:${rateKey}`;
     priceCache.set(key, { price, timestamp: Date.now() });
   }
 
@@ -93,9 +94,10 @@ class CacheManagerClass {
     distance: number,
     duration: number,
     vehicleTypeId: number,
-    isScheduled: boolean = false
+    isScheduled: boolean = false,
+    rateKey: string = ''
   ): number | null {
-    const key = `price:${distance.toFixed(2)}:${duration}:${vehicleTypeId}:${isScheduled ? 'scheduled' : 'immediate'}`;
+    const key = `price:${distance.toFixed(2)}:${duration}:${vehicleTypeId}:${isScheduled ? 'scheduled' : 'immediate'}:${rateKey}`;
     const cached = priceCache.get(key) as PriceCacheEntry | undefined;
     return cached ? cached.price : null;
   }
@@ -110,6 +112,49 @@ class CacheManagerClass {
     const key = `dist:${originLat.toFixed(4)}:${originLng.toFixed(4)}:${destLat.toFixed(4)}:${destLng.toFixed(4)}`;
     const cached = distanceCache.get(key) as DistanceCacheEntry | undefined;
     return cached ? { distance: cached.distance, duration: cached.duration } : null;
+  }
+
+  // Redis-backed distance cache (L1 memory + L2 Redis) — shared across processes
+  // and survives restarts. Used by driver-matching in the booking page.
+  // NOTE: Redis is loaded lazily with webpackIgnore so ioredis never enters
+  // the client bundle (this module is also imported by client components).
+  static async getDistanceCacheAsync(originLat: number, originLng: number, destLat: number, destLng: number): Promise<{ distance: number; duration: number } | null> {
+    const key = `dist:${originLat.toFixed(4)}:${originLng.toFixed(4)}:${destLat.toFixed(4)}:${destLng.toFixed(4)}`;
+    const mem = distanceCache.get(key) as DistanceCacheEntry | undefined;
+    if (mem) return { distance: mem.distance, duration: mem.duration };
+    try {
+      const redisMod = await import(/* webpackIgnore: true */ './redis');
+      await redisMod.initRedis();
+      const redis = redisMod.getRedis();
+      if (redis) {
+        const raw = await redis.get(`distc:${key}`);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Number.isFinite(parsed?.distance) && Number.isFinite(parsed?.duration)) {
+            const value = { distance: parsed.distance, duration: parsed.duration };
+            distanceCache.set(key, { ...value, timestamp: Date.now() });
+            return value;
+          }
+        }
+      }
+    } catch {
+      // Redis unavailable — fall through to null (recompute)
+    }
+    return null;
+  }
+
+  static async setDistanceCacheAsync(originLat: number, originLng: number, destLat: number, destLng: number, distance: number, duration: number): Promise<void> {
+    const key = `dist:${originLat.toFixed(4)}:${originLng.toFixed(4)}:${destLat.toFixed(4)}:${destLng.toFixed(4)}`;
+    distanceCache.set(key, { distance, duration, timestamp: Date.now() });
+    try {
+      const redisMod = await import(/* webpackIgnore: true */ './redis');
+      const redis = redisMod.getRedis();
+      if (redis) {
+        await redis.set(`distc:${key}`, JSON.stringify({ distance, duration }), 'EX', 60 * 60 * 24);
+      }
+    } catch {
+      // ignore — memory cache already set
+    }
   }
 
   // Cache Statistics

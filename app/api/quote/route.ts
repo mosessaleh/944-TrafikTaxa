@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { safeEstimateDistance } from '@/lib/geocode-safe';
+import { safeEstimateDistance, safeEstimateDistanceFinal } from '@/lib/geocode-safe';
 import { computePriceWithDetails } from '@/lib/price';
 import { clientIpKey, limitOrThrow } from '@/lib/rate-limit';
 import { prisma } from '@/lib/db';
@@ -39,29 +39,37 @@ export async function POST(req: Request){
   try{
     const parsed = Schema.parse(await req.json());
     const hasStop = Boolean(parsed.stopAddress);
+
+    // Same routing engine as booking creation so the displayed price
+    // always matches the charged price (peak hours include live traffic).
+    const at = new Date(parsed.when);
+
+    const legs = hasStop
+      ? [
+          { a: { address: parsed.pickupAddress, lat: parsed.pickupLat || null, lon: parsed.pickupLon || null }, b: { address: parsed.stopAddress as string, lat: parsed.stopLat || null, lon: parsed.stopLon || null } },
+          { a: { address: parsed.stopAddress as string, lat: parsed.stopLat || null, lon: parsed.stopLon || null }, b: { address: parsed.dropoffAddress, lat: parsed.dropoffLat || null, lon: parsed.dropoffLon || null } }
+        ]
+      : [
+          { a: { address: parsed.pickupAddress, lat: parsed.pickupLat || null, lon: parsed.pickupLon || null }, b: { address: parsed.dropoffAddress, lat: parsed.dropoffLat || null, lon: parsed.dropoffLon || null } }
+        ];
+
+    // Final estimate (same engine as booking creation)
     let distanceKm = 0;
     let durationMin = 0;
-
-    if (hasStop) {
-      const firstLeg = await safeEstimateDistance(
-        { address: parsed.pickupAddress, lat: parsed.pickupLat || null, lon: parsed.pickupLon || null },
-        { address: parsed.stopAddress as string, lat: parsed.stopLat || null, lon: parsed.stopLon || null }
-      );
-      const secondLeg = await safeEstimateDistance(
-        { address: parsed.stopAddress as string, lat: parsed.stopLat || null, lon: parsed.stopLon || null },
-        { address: parsed.dropoffAddress, lat: parsed.dropoffLat || null, lon: parsed.dropoffLon || null }
-      );
-      distanceKm = firstLeg.distanceKm + secondLeg.distanceKm;
-      durationMin = firstLeg.durationMin + secondLeg.durationMin;
-    } else {
-      const result = await safeEstimateDistance(
-        { address: parsed.pickupAddress, lat: parsed.pickupLat || null, lon: parsed.pickupLon || null },
-        { address: parsed.dropoffAddress, lat: parsed.dropoffLat || null, lon: parsed.dropoffLon || null }
-      );
-      distanceKm = result.distanceKm;
-      durationMin = result.durationMin;
+    for (const leg of legs) {
+      const r = await safeEstimateDistanceFinal(leg.a, leg.b, at);
+      distanceKm += r.distanceKm;
+      durationMin += r.durationMin;
     }
-    const at = new Date(parsed.when);
+
+    // Base estimate WITHOUT traffic (OSRM) — for the price breakdown
+    let baseDistanceKm = 0;
+    let baseDurationMin = 0;
+    for (const leg of legs) {
+      const r = await safeEstimateDistance(leg.a, leg.b, at);
+      baseDistanceKm += r.distanceKm;
+      baseDurationMin += r.durationMin;
+    }
     const isScheduled = Boolean(parsed.scheduled);
 
     // SAFE: static query, no user input
@@ -91,6 +99,7 @@ export async function POST(req: Request){
     }
 
     const priceDetails = await computePriceWithDetails(distanceKm, durationMin, at, parsed.vehicleTypeId, { isScheduled });
+    const basePriceDetails = await computePriceWithDetails(baseDistanceKm, baseDurationMin, at, parsed.vehicleTypeId, { isScheduled });
 
     if (isScheduled) {
       const settings = await prisma.settings.findUnique({ where: { id: 1 } });
@@ -111,7 +120,9 @@ export async function POST(req: Request){
       durationMin,
       price: priceDetails.finalPrice,
       originalPrice: priceDetails.originalPrice,
-      discountAmount: priceDetails.discountAmount
+      discountAmount: priceDetails.discountAmount,
+      basePrice: basePriceDetails.finalPrice,
+      trafficSurcharge: Math.max(0, Math.round(priceDetails.finalPrice - basePriceDetails.finalPrice))
     });
   }catch(e:any){
     return NextResponse.json({ ok:false, error:'Invalid request or addresses could not be geocoded.' }, { status:400 });

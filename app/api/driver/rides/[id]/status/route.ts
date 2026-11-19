@@ -9,6 +9,7 @@ import { notifyCustomerPickedUp, notifyCustomerCompleted } from '@/lib/whatsapp-
 import { sendWAButtons } from '@/lib/wa-client';
 import { sendRatingButtons } from '@/lib/wa-rating';
 import { normalizeLang } from '@/lib/lang';
+import { flushDriverLocationNow, invalidateRideContextCache } from '@/lib/location-flush';
 
 const JWT_SECRET = getAuthSecret();
 
@@ -136,6 +137,10 @@ export async function PUT(req: NextRequest, { params }: { params: { id: string }
       where: { id: rideId },
       data: updateData,
     });
+
+    // حدث مهم: حفظ فوري لآخر موقع حي للسائق في MySQL + إبطال كاش سياق الرحلة
+    invalidateRideContextCache(rideId);
+    await flushDriverLocationNow(driver.id);
 
     if (status === 'PICKED_UP' || status === 'COMPLETED') {
       const proximityMap = (global as any).pickupProximitySent as Map<string, any> | undefined;

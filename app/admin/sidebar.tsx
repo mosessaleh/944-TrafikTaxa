@@ -12,6 +12,7 @@ import {
   Car,
   CreditCard,
   Settings,
+  DollarSign,
   Bitcoin,
   AlertTriangle,
   Trash2,
@@ -112,6 +113,7 @@ export default function AdminSidebar({ role }: { role: AppRole }) {
         </button>
 
         <div className={`overflow-hidden transition-all duration-300 ease-in-out ${systemExpanded ? 'max-h-[40vh] opacity-100 overflow-y-auto pr-1' : 'max-h-0 opacity-0'}`}>
+          <PermissionLink role={role} permission="settings.read" href={getAdminPath('/pricing')} icon={<DollarSign size={18} />} label="Pricing" />
           <PermissionLink role={role} permission="settings.read" href={getAdminPath('/settings')} icon={<Settings size={18} />} label="Settings" />
           <PermissionLink role={role} permission="messages.read" href={getAdminPath('/whatsapp')} icon={<MessageCircle size={18} />} label="WhatsApp" />
           <PermissionLink role={role} permission="audit.read" href={getAdminPath('/audit')} icon={<ScrollText size={18} />} label="Audit Log" />

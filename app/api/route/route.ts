@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 
-// Route planning API using Google Directions API
+// Route planning API — free OSRM engine primary, Google Directions as fallback.
 export async function GET(req: Request) {
   try {
     const url = new URL(req.url);
@@ -16,6 +16,38 @@ export async function GET(req: Request) {
       }, { status: 400 });
     }
 
+    // Try OSRM first (free)
+    try {
+      const osrmBase = (process.env.OSRM_SERVER_URL || 'https://router.project-osrm.org').replace(/\/+$/, '');
+      const osrmUrl = `${osrmBase}/route/v1/driving/${startLon},${startLat};${endLon},${endLat}?overview=full&geometries=geojson&alternatives=false`;
+      const response = await fetch(osrmUrl, {
+        signal: AbortSignal.timeout(7000),
+        headers: { 'User-Agent': '944trafik/1.0' }
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        const route = data?.routes?.[0];
+        const coords = route?.geometry?.coordinates;
+        if (data.code === 'Ok' && Array.isArray(coords) && coords.length >= 2) {
+          return NextResponse.json({
+            ok: true,
+            route: {
+              geometry: {
+                type: 'LineString',
+                coordinates: coords // [lng, lat] from OSRM
+              },
+              distance: Number(route.distance) || 0, // meters
+              duration: Number(route.duration) || 0 // seconds
+            }
+          });
+        }
+      }
+    } catch (osrmError) {
+      console.warn('OSRM route request failed:', osrmError);
+    }
+
+    // Fallback to Google Directions (paid — used only when OSRM is unavailable)
     const apiKey = process.env.GOOGLE_MAPS_API_KEY;
     const directionsUrl = `https://maps.googleapis.com/maps/api/directions/json?origin=${startLat},${startLon}&destination=${endLat},${endLon}&mode=driving&key=${apiKey}`;
 

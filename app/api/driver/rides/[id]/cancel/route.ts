@@ -5,6 +5,7 @@ import { validateDriverApiOrigin } from '@/lib/security-headers';
 import { getSocketServer } from '@/lib/socket-server';
 import { applyCancellationPayment } from '@/lib/payment-processor';
 import { calculateDistance } from '@/lib/distance';
+import { flushDriverLocationNow, invalidateRideContextCache, releaseOfferLock } from '@/lib/location-flush';
 
 const CAR_PROBLEM_PENALTY_MINUTES = 60;
 const FORCED_TO_GO_RATING_PENALTY = 0.2;
@@ -211,6 +212,10 @@ async function handleEarlyCancel(
   // Clean up in-memory dispatch state
   cleanupDispatchState(rideId);
 
+  // حدث مهم (إلغاء قبل الالتقاط): حفظ فوري لآخر موقع حي للسائق
+  invalidateRideContextCache(rideId);
+  await flushDriverLocationNow(driver.id);
+
   const io = getSocketServer();
   if (io) {
     io.to(`driver_${driver.id}`).emit('driverStatusUpdate', {
@@ -309,6 +314,10 @@ async function handleLateCancel(
 
   cleanupDispatchState(rideId);
 
+  // حدث مهم (إلغاء متأخر): حفظ فوري لآخر موقع حي للسائق
+  invalidateRideContextCache(rideId);
+  await flushDriverLocationNow(driver.id);
+
   const appliedFee =
     ride.paymentMethod === 'card' || ride.paymentMethod === 'invoice'
       ? DRIVER_LATE_CANCEL_FEE_DKK
@@ -358,7 +367,11 @@ function cleanupDispatchState(rideId: number) {
       if (String(key).startsWith(`${rideId}_`)) proximityMap.delete(key);
     }
   }
-  if ((global as any).activeOffers instanceof Map) (global as any).activeOffers.delete(rideId);
+  if ((global as any).activeOffers instanceof Map) {
+    const offerDriverId = (global as any).activeOffers.get(rideId);
+    (global as any).activeOffers.delete(rideId);
+    releaseOfferLock(rideId, offerDriverId);
+  }
   if ((global as any).scheduledOffers instanceof Map) {
     const offerState = (global as any).scheduledOffers.get(rideId);
     if (offerState) {

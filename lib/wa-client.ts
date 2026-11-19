@@ -171,6 +171,25 @@ export async function sendWAText(to: string, text: string, skipQueue = false): P
   return skipQueue ? send() : enqueueWa(send);
 }
 
+// Location request message: the customer gets a "Share location" button
+// (iOS shares instantly, Android opens the location picker).
+export async function sendWALocationRequest(to: string, body: string): Promise<boolean> {
+  const phone = validatePhone(to);
+  if (!phone) return false;
+  const send = async () => {
+    const ok = await waFetch('messages', {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: phone,
+      type: 'location_request_message',
+      location_request_message: { body },
+    });
+    logMessage({ phone, direction: 'outbound', type: 'interactive', content: `[location_request] ${body}`, status: ok ? 'sent' : 'failed', errorMessage: ok ? undefined : 'send failed' });
+    return ok;
+  };
+  return enqueueWa(send);
+}
+
 export async function sendWAButtons(
   to: string,
   bodyText: string,
@@ -308,6 +327,10 @@ export async function sendWAFlow(
       interactive,
     });
     logMessage({ phone, direction: 'outbound', type: 'interactive', content: `[flow:${options?.flowId || flowName}] ${bodyText}`, status: ok ? 'sent' : 'failed', errorMessage: ok ? undefined : 'send failed' });
+    if (!ok) {
+      const fallbackOk = await sendWAText(phone, bodyText, true);
+      return fallbackOk;
+    }
     return ok;
   };
   return enqueueWa(send);

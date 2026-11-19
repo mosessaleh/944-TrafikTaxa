@@ -6,6 +6,7 @@ import { clientIpKey, limitCSRFValidationFailures } from '@/lib/rate-limit';
 import { sendEmail } from '@/lib/email';
 import { getSocketServer } from '@/lib/socket-server';
 import { applyCancellationPayment } from '@/lib/payment-processor';
+import { releaseOfferLock } from '@/lib/location-flush';
 import { sendPushToDriver } from '@/lib/notification-service';
 import { sendWAText } from '@/lib/wa-client';
 import { resolveUserLanguage } from '@/lib/lang';
@@ -274,6 +275,7 @@ export async function POST(
         rideId: bookingId
       });
       (global as any).activeOffers.delete(bookingId);
+      releaseOfferLock(bookingId, driverId);
     }
 
     if (typeof (global as any).checkForNewRides === 'function') {

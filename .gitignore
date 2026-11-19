@@ -44,6 +44,11 @@ public/uploads/
 
 # TypeScript incremental build info
 *.tsbuildinfo
+
+# Local address database (regenerable via npm run sync:addresses)
+/data/addresses.sqlite
+/data/addresses.sqlite.tmp
+/data/denmark-latest.osm.pbf
  
 # Documentation with sensitive details
 docs/API_DOCUMENTATION.md

@@ -2,6 +2,8 @@
 import { Suspense, useEffect, useRef, useState, useCallback } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import io, { Socket } from "socket.io-client";
+import "leaflet/dist/leaflet.css";
+import { loadLeaflet, personIcon, pinIcon, fetchOsrmRoute, addAutoThemeTiles, routePolyline, createCarMarker, computeBearing } from "@/lib/leaflet-map";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -140,11 +142,12 @@ function WaitingForDriverContent() {
   const driverMarkerRef = useRef<any>(null);
   const passengerMarkerRef = useRef<any>(null);
   const stopMarkerRef = useRef<any>(null);
-  const routeRendererRef = useRef<any>(null);
+  const routeLineRef = useRef<any>(null);
   const socketRef = useRef<Socket | null>(null);
   const bookingRef = useRef<BookingData | null>(null);
   const driverRef = useRef<DriverData | null>(null);
   const driverLocationRef = useRef<LatLng | null>(null);
+  const previousDriverLocRef = useRef<LatLng | null>(null);
   const etaRef = useRef<any>(null);
   const mapInitPromiseRef = useRef<Promise<void> | null>(null);
   const hasFitBoundsRef = useRef(false);
@@ -161,151 +164,101 @@ function WaitingForDriverContent() {
   }, []);
 
   // -------------------------------------------------------------------------
-  // Google Maps
+  // Leaflet map (OpenStreetMap tiles)
   // -------------------------------------------------------------------------
   const ensureMap = useCallback((): Promise<void> => {
     if (mapInitPromiseRef.current) return mapInitPromiseRef.current;
 
-    mapInitPromiseRef.current = new Promise<void>((resolve) => {
-      const apiKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY;
+    mapInitPromiseRef.current = new Promise<void>(async (resolve) => {
       const container = document.getElementById("waiting-map");
-      if (!apiKey || !container) {
+      if (!container) {
         setMapError(true);
         resolve();
         return;
       }
-
-      const onReady = () => {
-        const google = (window as any).google;
-        if (!google?.maps || mapRef.current) {
+      try {
+        const L = await loadLeaflet();
+        if (mapRef.current) {
           resolve();
           return;
         }
-        try {
-          const map = new google.maps.Map(container, {
-            center: { lat: 56.2639, lng: 9.5018 },
-            zoom: 7,
-            mapTypeControl: false,
-            streetViewControl: false,
-            fullscreenControl: false,
-          });
-          mapRef.current = map;
-        } catch (err) {
-          console.error("waiting-for-driver: failed to create map", err);
-          setMapError(true);
-        }
-        resolve();
-      };
-
-      if ((window as any).google?.maps) {
-        onReady();
-      } else {
-        const script = document.createElement("script");
-        script.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}&libraries=places&language=da`;
-        script.async = true;
-        script.onload = () => onReady();
-        script.onerror = () => {
-          console.error("waiting-for-driver: failed to load Google Maps");
-          setMapError(true);
-          resolve();
-        };
-        document.head.appendChild(script);
+        const map = L.map(container, {
+          center: [56.2639, 9.5018],
+          zoom: 7,
+          zoomControl: true,
+        });
+        addAutoThemeTiles(L, map);
+        mapRef.current = map;
+      } catch (err) {
+        console.error("waiting-for-driver: failed to create map", err);
+        setMapError(true);
       }
+      resolve();
     });
 
     return mapInitPromiseRef.current;
   }, []);
-  const drawRoute = useCallback((from: LatLng) => {
-    const google = (window as any).google;
+
+  const drawRoute = useCallback(async (from: LatLng, bearing?: number | null) => {
+    const L = await loadLeaflet();
     const map = mapRef.current;
     const b = bookingRef.current;
-    if (!google?.maps || !map) return;
+    if (!map) return;
 
     const pickup = toLatLng(b?.startLatLon as any);
     if (!pickup) return;
 
     const stop = toLatLng(b?.stopLatLon as any);
 
-    // Draw driver marker
+    // Draw driver marker (car image with rotation + zoom-based scaling)
     if (!driverMarkerRef.current) {
-      driverMarkerRef.current = new google.maps.Marker({
-        position: from,
-        map,
-        icon: {
-          url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(
-            `<svg width="40" height="40" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg"><circle cx="20" cy="20" r="18" fill="white" stroke="black" stroke-width="2"/><path d="M8 15l4-8h16l4 8v12a2 2 0 0 1-2 2h-2a2 2 0 0 1-2-2v-2H12v2a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V15z" fill="#22c55e"/><circle cx="12" cy="22" r="2" fill="white"/><circle cx="28" cy="22" r="2" fill="white"/></svg>`
-          ),
-          scaledSize: new google.maps.Size(40, 40),
-          anchor: new google.maps.Point(20, 20),
-        },
+      driverMarkerRef.current = createCarMarker(L, map, from, {
+        status: "online",
+        baseSize: 67,
         title: "Driver",
       });
     } else {
       driverMarkerRef.current.setPosition(from);
     }
+    if (typeof bearing === "number") {
+      driverMarkerRef.current.setRotation(bearing);
+    }
 
     // Draw pickup marker
     if (!passengerMarkerRef.current) {
-      passengerMarkerRef.current = new google.maps.Marker({
-        position: pickup,
-        map,
-        icon: {
-          url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(
-            `<svg width="30" height="30" viewBox="0 0 30 30" xmlns="http://www.w3.org/2000/svg"><circle cx="15" cy="15" r="14" fill="white" stroke="black" stroke-width="2"/><circle cx="15" cy="10" r="4" fill="#3b82f6"/><path d="M8 25c0-5 7-8 7-8s7 3 7 8" fill="#3b82f6"/></svg>`
-          ),
-          scaledSize: new google.maps.Size(30, 30),
-          anchor: new google.maps.Point(15, 15),
-        },
+      passengerMarkerRef.current = L.marker([pickup.lat, pickup.lng], {
+        icon: personIcon(L, "#3b82f6", 30),
         title: "Pickup location",
-      });
+      }).addTo(map);
     }
 
     // Draw stop marker
     if (stop && !stopMarkerRef.current) {
-      stopMarkerRef.current = new google.maps.Marker({
-        position: stop,
-        map,
-        icon: {
-          url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(
-            `<svg width="28" height="28" viewBox="0 0 28 28" xmlns="http://www.w3.org/2000/svg"><circle cx="14" cy="14" r="13" fill="white" stroke="black" stroke-width="2"/><circle cx="14" cy="14" r="5" fill="#f59e0b"/></svg>`
-          ),
-          scaledSize: new google.maps.Size(28, 28),
-          anchor: new google.maps.Point(14, 14),
-        },
+      stopMarkerRef.current = L.marker([stop.lat, stop.lng], {
+        icon: pinIcon(L, "#f59e0b", 30),
         title: "Stop location",
-      });
+      }).addTo(map);
     }
 
     // Draw route (driver -> pickup, via stop if present)
-    if (!routeRendererRef.current) {
-      routeRendererRef.current = new google.maps.DirectionsRenderer({
-        map,
-        suppressMarkers: true,
-        polylineOptions: { strokeColor: "#3b82f6", strokeWeight: 4 },
-      });
+    const routePoints: LatLng[] = [from];
+    if (stop) routePoints.push(stop);
+    routePoints.push(pickup);
+
+    const route = await fetchOsrmRoute(routePoints);
+    const path = route
+      ? route.coordinates.map(([lat, lng]) => [lat, lng] as [number, number])
+      : routePoints.map((p) => [p.lat, p.lng] as [number, number]);
+
+    if (routeLineRef.current) {
+      routeLineRef.current.remove();
     }
-
-    const directionsService = new google.maps.DirectionsService();
-    const request: any = {
-      origin: from,
-      destination: pickup,
-      travelMode: google.maps.TravelMode.DRIVING,
-    };
-    if (stop) request.waypoints = [{ location: stop, stopover: true }];
-
-    directionsService.route(request, (result: any, dirStatus: any) => {
-      if (dirStatus === google.maps.DirectionsStatus.OK && routeRendererRef.current) {
-        routeRendererRef.current.setDirections(result);
-      }
-    });
+    routeLineRef.current = routePolyline(L, path).addTo(map);
 
     // Fit bounds only on the first draw so live updates don't keep re-zooming the map.
     if (!hasFitBoundsRef.current) {
-      const bounds = new google.maps.LatLngBounds();
-      bounds.extend(from);
-      bounds.extend(pickup);
-      if (stop) bounds.extend(stop);
-      map.fitBounds(bounds);
+      const points: [number, number][] = routePoints.map((p) => [p.lat, p.lng]);
+      map.fitBounds(L.latLngBounds(points), { padding: [30, 30] });
       hasFitBoundsRef.current = true;
     }
   }, []);
@@ -314,7 +267,13 @@ function WaitingForDriverContent() {
     const loc = driverLocationRef.current;
     if (!loc) return;
     await ensureMap();
-    drawRoute(loc);
+    // Rotate the taxi according to its actual movement direction
+    const prev = previousDriverLocRef.current;
+    const bearing = prev && (Math.abs(prev.lat - loc.lat) > 1e-5 || Math.abs(prev.lng - loc.lng) > 1e-5)
+      ? computeBearing(prev, loc)
+      : null;
+    previousDriverLocRef.current = loc;
+    drawRoute(loc, bearing);
   }, [ensureMap, drawRoute]);
 
   // -------------------------------------------------------------------------

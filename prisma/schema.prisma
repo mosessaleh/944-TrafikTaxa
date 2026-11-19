@@ -720,3 +720,23 @@ model WhatsAppMessage {
   @@index([rideId])
 }
 
+
+// =====================
+// Special surge pricing (أوقات ذروة خاصة بأسعار مخصصة)
+// =====================
+
+model SpecialPricing {
+  id        Int      @id @default(autoincrement())
+  date      DateTime @db.Date
+  fromTime  String                   // HH:mm (Europe/Copenhagen)
+  endDate   DateTime? @db.Date
+  toTime    String                   // HH:mm (Europe/Copenhagen)
+  basePrice Float    @default(0)     // سعر البدء
+  perKm     Float    @default(0)     // سعر الكيلومتر
+  perMin    Float    @default(0)     // سعر الدقيقة
+  note      String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([date])
+}

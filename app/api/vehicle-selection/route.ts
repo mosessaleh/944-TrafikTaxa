@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { calculateDistance, getDistanceAndDuration } from '@/lib/distance';
 import { computePrice } from '@/lib/price';
 import { isInternalApiKeyValid } from '@/lib/internal-api';
+import { getLiveLocationsController } from '@/lib/location-flush';
 import Holidays from 'date-holidays';
 
 interface VehicleSelectionRequest {
@@ -192,6 +193,7 @@ export async function POST(request: NextRequest) {
 
     const excludedSet = new Set((excludedDriverIds || []).map((id) => Number(id)));
     const connectedDrivers = (global as any).connectedDrivers || new Map();
+    const liveLocations = getLiveLocationsController();
     let useDatabaseFallback = false;
 
     const connectedEntries = (Array.from(connectedDrivers.entries()) as [string, any][])
@@ -201,30 +203,53 @@ export async function POST(request: NextRequest) {
       }))
       .filter(({ driverId }) => Number.isFinite(driverId) && !excludedSet.has(driverId));
 
-    let availableDrivers: RawDriver[] = connectedEntries
-      .filter(({ driverData }) =>
+    // الموقع يُؤخذ من الاتصال المباشر إذا كان حديثاً (LOCATION_FRESH_MS)
+    // وإلا يُعامل كموقع مفقود ويُجلب من المصادر الحية/MySQL لاحقاً.
+    const liveLocationsByDriver = liveLocations
+      ? await liveLocations.getLiveLocations(connectedEntries.map((e) => e.driverId))
+      : new Map<number, { lat: number; lng: number; ts: number; vehicleTypeId?: number | null }>();
+
+    let availableDrivers: RawDriver[] = [];
+    const missingLiveLocation: { driverId: number; socketId: string | null; vehicleTypeId: number | null }[] = [];
+
+    for (const { driverId, driverData } of connectedEntries) {
+      const live = liveLocationsByDriver.get(driverId);
+      if (
+        live &&
+        Number.isFinite(live.lat) &&
+        Number.isFinite(live.lng) &&
+        (liveLocations ? liveLocations.isLocationFresh(live.ts) : true)
+      ) {
+        availableDrivers.push({
+          driverId,
+          location: { lat: live.lat, lng: live.lng },
+          socketId: driverData.socketId || null,
+          vehicleTypeId: Number(live.vehicleTypeId || driverData.vehicleTypeId || 0) || null,
+        });
+        continue;
+      }
+
+      if (
         driverData?.location &&
         typeof driverData.location.lat === 'number' &&
-        typeof driverData.location.lng === 'number'
-      )
-      .map(({ driverId, driverData }) => ({
-        driverId,
-        location: driverData.location,
-        socketId: driverData.socketId || null,
-        vehicleTypeId: Number(driverData.vehicleTypeId || 0) || null,
-      }));
+        typeof driverData.location.lng === 'number' &&
+        (liveLocations ? liveLocations.isLocationFresh(driverData.lastUpdate) : true)
+      ) {
+        availableDrivers.push({
+          driverId,
+          location: driverData.location,
+          socketId: driverData.socketId || null,
+          vehicleTypeId: Number(driverData.vehicleTypeId || 0) || null,
+        });
+        continue;
+      }
 
-    const missingLiveLocation = connectedEntries
-      .filter(({ driverData }) =>
-        !driverData?.location ||
-        typeof driverData.location.lat !== 'number' ||
-        typeof driverData.location.lng !== 'number'
-      )
-      .map(({ driverId, driverData }) => ({
+      missingLiveLocation.push({
         driverId,
         socketId: driverData?.socketId || null,
         vehicleTypeId: Number(driverData?.vehicleTypeId || 0) || null,
-      }));
+      });
+    }
 
     if (missingLiveLocation.length > 0) {
       try {

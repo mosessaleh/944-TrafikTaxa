@@ -47,6 +47,8 @@
     "confirm_booking": "Confirm booking",
     "creating_booking": "Creating booking...",
     "estimated_price": "Estimated price",
+    "base_price": "Base price",
+    "traffic_surcharge": "Traffic surcharge",
     "select_addresses": "Select both pickup and destination addresses to see distance and estimated price.",
     "map_click": "Click on the map to select pickup or dropoff location",
     "location_shown": "Your location shown",

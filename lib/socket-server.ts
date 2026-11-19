@@ -1,11 +1,15 @@
 import { Server } from 'socket.io';
 
-let io: Server | null = null;
+// يُخزَّن على globalThis حتى تشارك مسارات API المجمعة (webpack bundles)
+// نفس نسخة الخادم مع عملية server.js — خلاف ذلك يعيد getSocketServer()
+// قيمة null داخل مسارات API رغم تشغيل الخادم.
+const g = globalThis as any;
+const GLOBAL_KEY = '__944trafik_socket_io__';
 
 export const setSocketServer = (socketServer: Server) => {
-  io = socketServer;
+  g[GLOBAL_KEY] = socketServer;
 };
 
 export const getSocketServer = (): Server | null => {
-  return io;
+  return g[GLOBAL_KEY] || null;
 };

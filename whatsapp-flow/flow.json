@@ -14,22 +14,38 @@
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
-          {
-            "type": "TextInput",
-            "name": "passenger_name",
-            "label": "Passenger name",
-            "input-type": "text",
-            "required": true,
-            "init-value": "${data.passenger_name}"
-          },
-          {
-            "type": "TextInput",
-            "name": "pickup",
-            "label": "Pickup address",
-            "input-type": "text",
-            "required": true,
-            "helper-text": "Street, number, postal code and city"
-          },
+     {
+      "type": "TextInput",
+      "name": "passenger_name",
+      "label": "Passenger name",
+      "input-type": "text",
+      "required": true,
+      "init-value": "${data.passenger_name}"
+     },
+     {
+      "type": "RadioButtonsGroup",
+      "name": "pickup_method",
+      "label": "How do you want to set the pickup?",
+      "required": true,
+      "data-source": [
+       {
+        "id": "type_address",
+        "title": "✍️ I will type the address"
+       },
+       {
+        "id": "send_location",
+        "title": "📍 I do not know it — send my location"
+       }
+      ]
+     },
+     {
+      "type": "TextInput",
+      "name": "pickup",
+      "label": "Pickup address",
+      "input-type": "text",
+      "required": false,
+      "helper-text": "Street, number, postal code and city"
+     },
           {
             "type": "TextInput",
             "name": "dropoff",
@@ -103,6 +119,7 @@
               "name": "complete",
               "payload": {
                 "passenger_name": "${form.passenger_name}",
+                "pickup_method": "${form.pickup_method}",
                 "pickup": "${form.pickup}",
                 "dropoff": "${form.dropoff}",
                 "stop": "${form.stop}",
