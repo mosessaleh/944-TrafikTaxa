@@ -1643,29 +1643,17 @@ async function resolveVehicleType(input: string, opts?: { passengerCount?: strin
 }
 
 async function findAirportAddress(userLang = 'ar'): Promise<{ address: string; lat: number; lon: number } | null> {
-  // Copenhagen Airport (default for Denmark)
+  // Deterministic curated terminal point — identical to the main website's
+  // curated landmark. (Previously Google Places was queried first and returned
+  // the aerodrome point on the airport's south side, adding ~6 km to every
+  // airport ride and making WhatsApp prices differ from the website.)
   const airports: Record<string, { address: string; lat: number; lon: number }> = {
-    cph: { address: 'Copenhagen Airport, Lufthavnsboulevarden 6, 2770 Kastrup, Denmark', lat: 55.6180, lon: 12.6508 },
+    cph: { address: 'Københavns Lufthavn (Terminal 3), 2770 Kastrup, Denmark', lat: 55.6177, lon: 12.649 },
     aar: { address: 'Aarhus Airport, Ny Lufthavnsvej 24, 8560 Kolind, Denmark', lat: 56.3042, lon: 10.6193 },
-    aal: { address: 'Aalborg Airport, Ny Lufthavnsvej 100, 9400 Nørresundby, Denmark', lat: 57.0930, lon: 9.8494 },
+    aal: { address: 'Aalborg Airport, Ny Lufthavnsvej 100, 9400 Nørresundby, Denmark', lat: 57.093, lon: 9.8494 },
     bll: { address: 'Billund Airport, Passagerterminalen 10, 7190 Billund, Denmark', lat: 55.7403, lon: 9.1518 },
   };
 
-  // Try Google Places first for "airport near user"
-  const apiKey = process.env.GOOGLE_MAPS_API_KEY;
-  if (apiKey) {
-    try {
-      const url = `https://maps.googleapis.com/maps/api/place/textsearch/json?query=lufthavn+denmark&region=dk&key=${apiKey}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
-      const data = await res.json();
-      if (data.status === 'OK' && data.results?.[0]) {
-        const r = data.results[0];
-        return { address: r.formatted_address || r.name, lat: r.geometry.location.lat, lon: r.geometry.location.lng };
-      }
-    } catch {}
-  }
-
-  // Fallback to CPH
   return airports.cph;
 }
 
