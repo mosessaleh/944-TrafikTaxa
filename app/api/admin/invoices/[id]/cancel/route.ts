@@ -155,16 +155,8 @@ export async function POST(
           },
         });
 
-        // Also update the related ride status
-        await tx.ride.update({
-          where: { id: invoice.rideId },
-          data: {
-            status: 'CANCELED',
-            explanation: 'Invoice cancelled by admin',
-            paymentStatus: 'CANCELED'
-          },
-        });
-
+        // إلغاء الفاتورة مستند مالي فقط: لا يغيّر الحالة التشغيلية للرحلة
+        // (COMPLETED وغيرها تبقى كما هي) ولا يكتب فوق حالة دفع الرحلة.
         return updatedInvoice;
       });
 

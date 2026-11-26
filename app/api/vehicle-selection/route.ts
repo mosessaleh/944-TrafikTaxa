@@ -423,14 +423,24 @@ export async function POST(request: NextRequest) {
         }
       },
       _sum: {
-        price: true
+        price: true,
+        finalPriceOre: true
       },
       _count: {
         _all: true
       }
     });
 
-    const incomeMap = new Map(incomeGroups.map((g: any) => [g.driverId, Number(g._sum.price || 0)]));
+    const incomeMap = new Map(
+      incomeGroups.map((g: any) => {
+        const finalOre = Number(g._sum.finalPriceOre);
+        const value =
+          Number.isFinite(finalOre) && finalOre > 0
+            ? Math.round(finalOre) / 100
+            : Number(g._sum.price || 0);
+        return [g.driverId, value];
+      })
+    );
     const completedMap = new Map(incomeGroups.map((g: any) => [g.driverId, Number(g._count._all || 0)]));
 
     const candidates: CandidateDriver[] = [];

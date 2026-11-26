@@ -20,7 +20,8 @@ export async function createPaymentIntent(
   amount: number,
   currency: string = 'dkk',
   metadata?: Record<string, string>,
-  idempotencyKey?: string
+  idempotencyKey?: string,
+  options?: { captureMethod?: 'manual' | 'automatic' }
 ) {
   const stripe = getStripe();
 
@@ -28,6 +29,9 @@ export async function createPaymentIntent(
     amount: Math.round(amount * 100), // Convert to smallest currency unit (øre for DKK)
     currency,
     metadata,
+    // قاعدة العمل: حجز المبلغ عند الحجز (Authorization) والتحصيل بعد اكتمال
+    // الرحلة (Manual Capture) — لا تحصيل عند تأكيد الحجز.
+    capture_method: options?.captureMethod === 'automatic' ? 'automatic' : 'manual',
     automatic_payment_methods: {
       enabled: true,
     },
@@ -35,11 +39,23 @@ export async function createPaymentIntent(
 
   // Enable idempotency so repeated client calls for the same booking/invoice
   // cannot create multiple different PaymentIntents with different amounts.
-  const options: Stripe.RequestOptions | undefined = idempotencyKey
+  const requestOptions: Stripe.RequestOptions | undefined = idempotencyKey
     ? { idempotencyKey }
     : undefined;
 
-  return await stripe.paymentIntents.create(params, options);
+  return await stripe.paymentIntents.create(params, requestOptions);
+}
+
+/** إلغاء تفويض غير محصّل (تحرير المبلغ المحجوز على البطاقة) — best-effort. */
+export async function releaseAuthorization(paymentIntentId: string) {
+  const stripe = getStripe();
+  try {
+    return await stripe.paymentIntents.cancel(paymentIntentId);
+  } catch (error: any) {
+    // تم التحصيل/الإلغاء مسبقاً أو انتهت صلاحيته — لا اعتبار لفشل الإلغاء
+    console.warn('[Stripe] release authorization failed (ignored):', error?.message);
+    return null;
+  }
 }
 
 export async function confirmPaymentIntent(paymentIntentId: string) {
@@ -64,6 +80,12 @@ export async function createCheckoutSession(params: {
 
   return await stripe.checkout.sessions.create({
     payment_method_types: ['card'],
+    // قاعدة العمل: Authorization عند الحجز — التحصيل (Capture) بعد اكتمال
+    // الرحلة عبر عامل التسوية، وليس عند إتمام الدفع في صفحة Stripe.
+    payment_intent_data: {
+      capture_method: 'manual',
+      metadata,
+    },
     line_items: [
       {
         price_data: {
@@ -93,10 +115,18 @@ export async function createWhatsAppPaymentSession(params: {
 }): Promise<{ url: string; sessionId: string }> {
   const { bookingId, amount, userId, userPhone, baseUrl } = params;
 
+  // توكن مقيد النطاق مرتبط بالحجز نفسه — يصل مع إعادة التوجيه من Stripe
+  // ويُشترط في confirm-whatsapp حتى لا يُؤكَّد الدفع بلا مصادقة.
+  const { signToken } = await import('@/lib/auth');
+  const confirmToken = signToken(
+    { type: 'user', id: userId, bookingId, scope: 'wa_payment' },
+    { expiresIn: '24h' }
+  );
+
   const session = await createCheckoutSession({
     amount,
     currency: 'dkk',
-    successUrl: `${baseUrl}/booking-confirmed?id=${bookingId}&session_id={CHECKOUT_SESSION_ID}`,
+    successUrl: `${baseUrl}/booking-confirmed?id=${bookingId}&session_id={CHECKOUT_SESSION_ID}&token=${encodeURIComponent(confirmToken)}`,
     cancelUrl: `${baseUrl}/booking-cancelled?id=${bookingId}`,
     metadata: {
       bookingId: String(bookingId),

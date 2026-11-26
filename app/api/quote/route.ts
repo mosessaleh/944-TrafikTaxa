@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { safeEstimateDistance, safeEstimateDistanceFinal } from '@/lib/geocode-safe';
+import { safeEstimateDistance, safeEstimateDistanceFinal, resolveVerifiedLocation } from '@/lib/geocode-safe';
 import { computePriceWithDetails } from '@/lib/price';
 import { clientIpKey, limitOrThrow } from '@/lib/rate-limit';
 import { prisma } from '@/lib/db';
+import { signPriceQuote, PRICE_LOCK_TTL_SEC } from '@/lib/price-lock';
 
 const Schema = z.object({
   pickupAddress: z.string().min(1),
@@ -17,7 +18,9 @@ const Schema = z.object({
   stopLon: z.number().optional().nullable(),
   dropoffLat: z.number().optional().nullable(),
   dropoffLon: z.number().optional().nullable(),
-  vehicleTypeId: z.number().int().optional(),
+  // نوع المركبة إلزامي: quote بلا مضاعف مركبة يُظهر سعراً لا يطابق الحجز
+  // (الحجز يفرضه دائماً) — منع تضليل العميل بسعر قاعدة بلا نوع السيارة.
+  vehicleTypeId: z.number().int(),
   scheduled: z.boolean().optional()
 });
 
@@ -44,13 +47,33 @@ export async function POST(req: Request){
     // always matches the charged price (peak hours include live traffic).
     const at = new Date(parsed.when);
 
+    // مواقع مُتحقق منها: إحداثيات العميل تُقبل فقط إذا كانت متسقة مع
+    // ترميز العنوان الخادمي — منع خفض السعر بإحداثيات مزيفة.
+    const pickupLoc = await resolveVerifiedLocation({
+      address: parsed.pickupAddress,
+      lat: parsed.pickupLat ?? null,
+      lon: parsed.pickupLon ?? null
+    });
+    const dropoffLoc = await resolveVerifiedLocation({
+      address: parsed.dropoffAddress,
+      lat: parsed.dropoffLat ?? null,
+      lon: parsed.dropoffLon ?? null
+    });
+    const stopLoc = hasStop
+      ? await resolveVerifiedLocation({
+          address: parsed.stopAddress as string,
+          lat: parsed.stopLat ?? null,
+          lon: parsed.stopLon ?? null
+        })
+      : null;
+
     const legs = hasStop
       ? [
-          { a: { address: parsed.pickupAddress, lat: parsed.pickupLat || null, lon: parsed.pickupLon || null }, b: { address: parsed.stopAddress as string, lat: parsed.stopLat || null, lon: parsed.stopLon || null } },
-          { a: { address: parsed.stopAddress as string, lat: parsed.stopLat || null, lon: parsed.stopLon || null }, b: { address: parsed.dropoffAddress, lat: parsed.dropoffLat || null, lon: parsed.dropoffLon || null } }
+          { a: { address: parsed.pickupAddress, lat: pickupLoc.lat, lon: pickupLoc.lon }, b: { address: parsed.stopAddress as string, lat: stopLoc!.lat, lon: stopLoc!.lon } },
+          { a: { address: parsed.stopAddress as string, lat: stopLoc!.lat, lon: stopLoc!.lon }, b: { address: parsed.dropoffAddress, lat: dropoffLoc.lat, lon: dropoffLoc.lon } }
         ]
       : [
-          { a: { address: parsed.pickupAddress, lat: parsed.pickupLat || null, lon: parsed.pickupLon || null }, b: { address: parsed.dropoffAddress, lat: parsed.dropoffLat || null, lon: parsed.dropoffLon || null } }
+          { a: { address: parsed.pickupAddress, lat: pickupLoc.lat, lon: pickupLoc.lon }, b: { address: parsed.dropoffAddress, lat: dropoffLoc.lat, lon: dropoffLoc.lon } }
         ];
 
     // Final estimate (same engine as booking creation)
@@ -114,6 +137,26 @@ export async function POST(req: Request){
       }
     }
 
+    // قفل سعر موقّع خادمياً: الحجز خلال الصلاحية يعتمد هذه القيم دون إعادة
+    // حساب (توفير استدعاءات المسافة/التسعير المدفوعة في الذروة)
+    const quoteToken = signPriceQuote({
+      distanceKm,
+      durationMin,
+      price: priceDetails.finalPrice,
+      vehicleTypeId: parsed.vehicleTypeId,
+      isScheduled,
+      pickupTime: at.toISOString(),
+      pickupAddress: parsed.pickupAddress,
+      dropoffAddress: parsed.dropoffAddress,
+      stopAddress: parsed.stopAddress || null,
+      pickupLat: pickupLoc.lat,
+      pickupLon: pickupLoc.lon,
+      dropoffLat: dropoffLoc.lat,
+      dropoffLon: dropoffLoc.lon,
+      stopLat: stopLoc?.lat ?? null,
+      stopLon: stopLoc?.lon ?? null,
+    });
+
     return NextResponse.json({
       ok: true,
       distanceKm,
@@ -122,7 +165,9 @@ export async function POST(req: Request){
       originalPrice: priceDetails.originalPrice,
       discountAmount: priceDetails.discountAmount,
       basePrice: basePriceDetails.finalPrice,
-      trafficSurcharge: Math.max(0, Math.round(priceDetails.finalPrice - basePriceDetails.finalPrice))
+      trafficSurcharge: Math.max(0, Math.round(priceDetails.finalPrice - basePriceDetails.finalPrice)),
+      quoteToken,
+      quoteExpiresInSec: PRICE_LOCK_TTL_SEC
     });
   }catch(e:any){
     return NextResponse.json({ ok:false, error:'Invalid request or addresses could not be geocoded.' }, { status:400 });

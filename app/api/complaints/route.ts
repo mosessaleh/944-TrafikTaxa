@@ -256,21 +256,53 @@ export async function POST(request: NextRequest) {
       },
     });
 
-    // Send notification to admin (async, don't wait)
-    const adminEmail = process.env.ADMIN_EMAIL || process.env.CONTACT_EMAIL;
-    if (adminEmail) {
+    // إشعارات الشكوى: بريد لجميع المدراء الموثقين (وليس فقط متغير البيئة —
+    // كان الإشعار يضيع بصمت في البيئات بلا ADMIN_EMAIL) + إشعار داخل اللوحة.
+    const escapeHtml = (value: string) =>
+      value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    const safeComplaint = escapeHtml(String(validatedData.complaint || '').slice(0, 2000));
+    const safeName = escapeHtml(`${(user as any).firstName} ${(user as any).lastName}`.slice(0, 120));
+    const safeEmail = escapeHtml(String((user as any).email || '').slice(0, 200));
+
+    const admins = await (prisma as any).user.findMany({
+      where: { role: { in: ['ADMIN', 'SUPER_ADMIN'] }, emailVerified: true },
+      select: { id: true, email: true },
+    });
+
+    // إشعار داخل اللوحة لكل مدير (يظهر فوراً حتى بلا بريد)
+    const { createNotification } = await import('@/lib/notification-service');
+    for (const admin of admins) {
+      createNotification(admin.id, {
+        type: 'complaint',
+        title: `New complaint on ride #${validatedData.rideId}`,
+        body: `${safeName}: ${safeComplaint.slice(0, 200)}`,
+      }).catch(() => {});
+    }
+
+    const adminTargets = admins.map((a: any) => a.email).filter(Boolean);
+    const envAdmin = process.env.ADMIN_EMAIL || process.env.CONTACT_EMAIL;
+    if (envAdmin && !adminTargets.includes(envAdmin)) adminTargets.push(envAdmin);
+
+    if (adminTargets.length) {
       import('@/lib/email').then(({ sendEmail }) =>
-        sendEmail(
-          adminEmail,
-          `New Customer Complaint - Booking #${validatedData.rideId}`,
-          `<p>A new complaint has been submitted:</p>
-          <ul>
-            <li><strong>Customer:</strong> ${(user as any).firstName} ${(user as any).lastName} (${(user as any).email})</li>
-            <li><strong>Booking ID:</strong> ${validatedData.rideId}</li>
-            <li><strong>Complaint:</strong> ${validatedData.complaint}</li>
-          </ul>
-          <p>Please review this complaint in the admin panel.</p>`
-        )
+        Promise.all(adminTargets.map((to: string) =>
+          sendEmail(
+            to,
+            `New Customer Complaint - Booking #${validatedData.rideId}`,
+            `<p>A new complaint has been submitted:</p>
+            <ul>
+              <li><strong>Customer:</strong> ${safeName} (${safeEmail})</li>
+              <li><strong>Booking ID:</strong> ${validatedData.rideId}</li>
+              <li><strong>Complaint:</strong> ${safeComplaint}</li>
+            </ul>
+            <p>Please review this complaint in the admin panel.</p>`
+          ).catch(() => {})
+        ))
       ).catch((error) => {
         console.error('[API] Failed to send admin notification:', error);
       });

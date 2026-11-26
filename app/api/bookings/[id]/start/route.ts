@@ -58,14 +58,18 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
       return NextResponse.json({ ok: false, error: 'Ride is not in a state that can be started' }, { status: 400 });
     }
 
-    // Update ride status to IN_PROGRESS
-    await prisma.ride.update({
-      where: { id: rideId },
+    // Update ride status to IN_PROGRESS — شرط ذري (لا سباق مع pickup/إلغاء)
+    const claimed = await prisma.ride.updateMany({
+      where: { id: rideId, status: 'ONGOING', driverId: driver.id },
       data: {
         status: 'IN_PROGRESS',
         pickedAt: new Date()
       }
     });
+
+    if (claimed.count !== 1) {
+      return NextResponse.json({ ok: false, error: 'Ride state changed - cannot start' }, { status: 400 });
+    }
 
     // Send push notification to user in their own language
     const lang = await resolveUserLanguage(ride.userId);

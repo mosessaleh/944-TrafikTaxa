@@ -1,11 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requirePermission } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { processCompletedTripPayments, retryFailedPayments, chargeSavedPaymentMethod } from '@/lib/payment-processor';
+import { settlePendingSettlements, settleSingleRide, retryFailedSettlements } from '@/lib/ride-settlement';
 
 /**
- * POST /api/admin/process-payments - Manually trigger payment processing
- * This can be called by cron jobs or admin interface
+ * POST /api/admin/process-payments — معالجة إدارية فوق نظام التسوية المركزي
+ * ----------------------------------------------------------------------------
+ * لا يوجد هنا أي تحصيل مباشر: كل العمليات تمر عبر RideSettlement بنفس
+ * مفتاح Idempotency الثابت — إعادة المعالجة لا تكرر التحصيل ولا الفاتورة.
+ *   action = 'process'         → معالجة كل المهام المستحقة (نفس العامل)
+ *   action = 'retry'           → إعادة محاولة المهام الفاشلة القابلة للإعادة
+ *   action = 'process_single'  → تسوية رحلة واحدة (مع ضمان وجود المهمة)
  */
 export async function POST(request: NextRequest) {
   try {
@@ -16,42 +21,34 @@ export async function POST(request: NextRequest) {
 
     let results;
 
-    if (action === 'retry') {
-      // Retry failed payments
-      results = await retryFailedPayments();
-    } else if (action === 'process_single' && rideId) {
-      // Process single ride payment
-      const ride = await prisma.ride.findUnique({
-        where: { id: parseInt(rideId) },
-        include: { savedPaymentMethod: true, user: true }
-      });
-
-      if (!ride) {
-        return NextResponse.json({ error: 'Ride not found' }, { status: 404 });
-      }
-
-      // Attach the payment method to the ride object as expected by chargeSavedPaymentMethod
-      const rideWithPaymentMethod = {
-        ...ride,
-        userpaymentmethod: ride.savedPaymentMethod
-      };
-
-      if (!ride) {
-        return NextResponse.json({ error: 'Ride not found' }, { status: 404 });
-      }
-
-      const paymentResult = await chargeSavedPaymentMethod(rideWithPaymentMethod);
-
+    if (action === 'process_single' && rideId) {
+      const single = await settleSingleRide(parseInt(String(rideId)));
       results = {
-        processed: 1,
-        successful: paymentResult.success ? 1 : 0,
-        failed: paymentResult.success ? 0 : 1,
-        errors: paymentResult.success ? [] : [paymentResult.error || 'Payment failed'],
-        transactionId: paymentResult.transactionId
+        processed: single.ok ? 1 : 1,
+        successful: single.ok ? 1 : 0,
+        failed: single.ok ? 0 : 1,
+        errors: single.ok ? [] : [single.error || 'Settlement failed'],
+        settlementStatus: single.settlementStatus,
+      };
+    } else if (action === 'retry') {
+      const retried = await retryFailedSettlements();
+      const sweep = await settlePendingSettlements();
+      results = {
+        processed: sweep.processed,
+        successful: sweep.succeeded,
+        failed: sweep.failed,
+        retried: retried.retried,
+        errors: [],
       };
     } else {
-      // Process completed trip payments
-      results = await processCompletedTripPayments();
+      // 'process' — معالجة المهام المستحقة (متضمنة الرحلات القديمة عبر ensure)
+      const sweep = await settlePendingSettlements();
+      results = {
+        processed: sweep.processed,
+        successful: sweep.succeeded,
+        failed: sweep.failed,
+        errors: [],
+      };
     }
 
     return NextResponse.json({
@@ -74,32 +71,26 @@ export async function POST(request: NextRequest) {
 }
 
 /**
- * GET /api/admin/process-payments - Get payment processing status
+ * GET /api/admin/process-payments — حالة التسويات المركزية
  */
 export async function GET(request: NextRequest) {
   try {
     await requirePermission('payments.read');
 
-    // Get statistics about pending payments
-    const pendingPayments = await (prisma as any).ride.count({
-      where: {
-        status: 'COMPLETED',
-        paymentStatus: 'PENDING_PAYMENT'
-      }
+    // إحصائيات من نظام التسوية المركزي (مصدر الحقيقة للتحصيل)
+    const pendingSettlements = await (prisma as any).rideSettlement.count({
+      where: { status: { in: ['PENDING', 'PROCESSING'] } }
     });
-
-    const failedPayments = await (prisma as any).ride.count({
-      where: {
-        paymentStatus: 'PAYMENT_FAILED'
-      }
+    const failedSettlements = await (prisma as any).rideSettlement.count({
+      where: { status: 'FAILED' }
     });
 
     return NextResponse.json({
       success: true,
       stats: {
-        pendingPayments,
-        failedPayments,
-        totalUnpaid: pendingPayments + failedPayments
+        pendingPayments: pendingSettlements,
+        failedPayments: failedSettlements,
+        totalUnpaid: pendingSettlements + failedSettlements
       },
       timestamp: new Date().toISOString()
     });

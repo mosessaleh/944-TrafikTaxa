@@ -158,8 +158,7 @@ export default function TripMap({ startLat, startLon, endLat, endLon, className 
       )}
       <div
         ref={mapRef}
-        className="w-full h-48 rounded-lg border border-slate-200"
-        style={{ minHeight: '192px' }}
+        className="w-full h-48 min-h-48 rounded-lg border border-slate-200"
       />
       <div className="flex items-center justify-center gap-4 mt-2 text-xs text-slate-600">
         <div className="flex items-center gap-1">

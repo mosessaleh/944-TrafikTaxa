@@ -1,5 +1,5 @@
 import { prisma } from './db';
-import { stripe } from './stripe';
+import { stripe, releaseAuthorization } from './stripe';
 import { decryptPaymentToken } from './crypto';
 import { computePrice } from '@/lib/price';
 
@@ -17,6 +17,12 @@ export interface PaymentResult {
   refundId?: string;
   refundedAmountDkk?: number;
   canceledAuthorization?: boolean;
+  // فارق غير محصَّل عندما يكون المبلغ النهائي أعلى من التفويض (بالـøre)
+  shortfallOre?: number;
+  // المبلغ المحصَّل فعلياً في Capture (amount_received بالـøre)
+  capturedOre?: number;
+  // كود آلي لتصنيف الفشل (AUTH_EXPIRED / AUTH_CANCELED ...)
+  code?: string;
   additionalChargeAmountDkk?: number;
 }
 
@@ -39,10 +45,13 @@ export async function processCompletedTripPayments(): Promise<{
   const now = new Date();
 
   try {
-    // Find completed rides that haven't been paid yet or need retry
+    // المسار القديم (إداري يدوي/كروب) يعمل الآن فقط للرحلات القديمة التي
+    // لا تملك مهمة تسوية Outbox — الرحلات الجديدة تُحصَّل عبر ride-settlement
+    // بمفتاح Idempotency ثابت، ولا يجوز تحصيلها من مسارين.
     const completedUnpaidTrips = await (prisma as any).ride.findMany({
       where: {
         status: 'COMPLETED',
+        RideSettlement: { is: null },
         OR: [
           { paymentStatus: 'PENDING_PAYMENT' },
           { paymentStatus: 'UNPAID' },
@@ -231,10 +240,52 @@ export async function authorizeCardPayment(booking: any, paymentMethod: any): Pr
   }
 }
 
+export interface ChargeOptions {
+  // مفتاح Idempotency ثابت لكل عملية مالية — لا يُنشأ مفتاح جديد عند إعادة
+  // المحاولة لنفس العملية (يمنع تحصيلاً مزدوجاً عند تعطل الخادم بين نجاح
+  // Stripe وفشل تحديث MySQL).
+  idempotencyKey?: string;
+}
+
+// =============================================================================
+// خطة التقاط التفويض (Authorization → Capture) — دالة نقية قابلة للاختبار
+// =============================================================================
+
+export type StripeCapturePlan =
+  | { action: 'no_op'; reason: 'already_captured' | 'nothing_to_capture' }
+  | { action: 'capture_full'; captureOre: number }
+  | { action: 'capture_partial'; captureOre: number; releaseOre: number }
+  | { action: 'capture_with_shortfall'; captureOre: number; shortfallOre: number };
+
+/**
+ * يقرر كيف يُحصَّل تفويض موجود:
+ *   - المبلغ النهائي == التفويض → Capture كامل.
+ *   - المبلغ النهائي < التفويض → Partial Capture + تحرير الباقي.
+ *   - المبلغ النهائي > التفويض → Capture كامل للتفويض + فارق غير محصَّل
+ *     (يُسجَّل كالتزام إضافي موثق — لا تحصيل غير مصرح).
+ * المبالغ بالـøre (أعداد صحيحة — بلا أخطاء فاصلة عشرية).
+ */
+export function planStripeCapture(
+  authorizedAmountOre: number,
+  finalAmountOre: number
+): StripeCapturePlan {
+  const authorized = Math.max(0, Math.round(authorizedAmountOre));
+  const final = Math.max(0, Math.round(finalAmountOre));
+
+  if (authorized <= 0) return { action: 'no_op', reason: 'nothing_to_capture' };
+  if (final <= 0) return { action: 'no_op', reason: 'nothing_to_capture' };
+
+  if (final === authorized) return { action: 'capture_full', captureOre: authorized };
+  if (final < authorized) {
+    return { action: 'capture_partial', captureOre: final, releaseOre: authorized - final };
+  }
+  return { action: 'capture_with_shortfall', captureOre: authorized, shortfallOre: final - authorized };
+}
+
 /**
  * Charge a saved payment method for a completed trip
  */
-export async function chargeSavedPaymentMethod(trip: any): Promise<PaymentResult> {
+export async function chargeSavedPaymentMethod(trip: any, options?: ChargeOptions): Promise<PaymentResult> {
   console.log(`💳 chargeSavedPaymentMethod called for trip ${trip.id}`);
   console.log(`Trip data:`, {
     savedPaymentMethodId: trip.savedPaymentMethodId,
@@ -261,7 +312,7 @@ export async function chargeSavedPaymentMethod(trip: any): Promise<PaymentResult
   try {
     switch (paymentMethod.provider) {
       case 'stripe':
-        return await chargeStripePaymentMethod(trip, paymentMethod);
+        return await chargeStripePaymentMethod(trip, paymentMethod, options);
 
       case 'paypal':
         return await chargePayPalPaymentMethod(trip, paymentMethod);
@@ -284,74 +335,257 @@ export async function chargeSavedPaymentMethod(trip: any): Promise<PaymentResult
 }
 
 /**
+ * يحوّل مرجع دفع قد يكون Checkout Session (cs_) إلى معرف PaymentIntent (pi_):
+ *   - cs_ → جلب الجلسة من Stripe وإرجاع payment_intent المرتبط بها (قد يكون
+ *     null إذا لم يكمل العميل الدفع بعد) — لا يُمرَّر cs_ لأي PaymentIntent API.
+ *   - pi_ → المرجع نفسه.
+ *   - أي شكل آخر (PayPal/Revolut/يدوي) → null (غير Stripe).
+ */
+export async function resolvePaymentIntentRef(
+  paymentRef: string | null | undefined,
+  stripeClient: any
+): Promise<{ intentId: string | null; session: any | null; retrieveFailed: boolean }> {
+  if (!paymentRef) return { intentId: null, session: null, retrieveFailed: false };
+  if (paymentRef.startsWith('pi_')) return { intentId: paymentRef, session: null, retrieveFailed: false };
+  if (paymentRef.startsWith('cs_')) {
+    try {
+      const session = await stripeClient.checkout.sessions.retrieve(paymentRef);
+      return { intentId: session?.payment_intent || null, session, retrieveFailed: false };
+    } catch (error: any) {
+      console.warn(`[Payment] Could not resolve checkout session ${paymentRef}:`, error?.message);
+      return { intentId: null, session: null, retrieveFailed: true };
+    }
+  }
+  return { intentId: null, session: null, retrieveFailed: false };
+}
+
+/**
+ * استرداد مبلغ محصَّل فعلاً عند الإلغاء (captured - fee) بمفتاح Idempotency
+ * ثابت لكل رحلة — لا Refund مكرر عند إعادة المحاولة.
+ */
+async function refundCapturedForCancellation(
+  stripeClient: any,
+  rideId: number,
+  intentId: string,
+  capturedDkk: number,
+  feeDkk: number
+): Promise<PaymentResult> {
+  const refundDkk = Math.max(0, Math.round((capturedDkk - feeDkk) * 100) / 100);
+  if (refundDkk <= 0) {
+    return { success: true, transactionId: intentId, refundedAmountDkk: 0 };
+  }
+  try {
+    const refund = await stripeClient.refunds.create(
+      { payment_intent: intentId, amount: Math.round(refundDkk * 100) },
+      { idempotencyKey: `ride-${rideId}-cancel-refund` }
+    );
+    return {
+      success: true,
+      transactionId: intentId,
+      refundId: refund.id,
+      refundedAmountDkk: refundDkk
+    };
+  } catch (error: any) {
+    return { success: false, error: `Refund failed: ${error?.message || 'unknown error'}` };
+  }
+}
+
+/**
  * Charge a fixed cancellation fee with proper authorization cancel/refund handling.
  * `feeDkk` is the cancellation fee amount in DKK (0 = full refund, no fee).
+ *
+ * المسار مدفوع بالحالة الفعلية لدى Stripe (retrieve) وليس بالحالة المحلية:
+ *   - cs_ بلا PI → إنهاء صلاحية الجلسة (منع إتمام دفع غير مرغوب بعد الإلغاء)
+ *   - requires_capture → إلغاء التفويض (تحرير المبلغ) ثم رسوم الإلغاء إن وجدت
+ *   - succeeded → استرداد (المحصَّل − الرسوم) بمفتاح Idempotency ثابت
+ *   - canceled → التفويض أُلغي مسبقاً (نتيجة الإلغاء نفسها)
+ *   - unexpected_state → إعادة استرجاع الحالة والتصرف وفقها — لا افتراض
+ *   - تعذر الاستعلام → فشل قابل لإعادة المحاولة — لا تحصيل تخميني
  */
 export async function chargeCancellationFee(trip: any, feeDkk: number = 0): Promise<PaymentResult> {
   const stripeClient = stripe();
-  const paymentRef = trip.paymentRef;
   const paymentMethod = trip.savedPaymentMethod;
+  const rawRef = trip.paymentRef;
 
   const fee = Math.max(0, Math.round(feeDkk));
-  const paidAmountDkk = Math.max(0, Math.round(trip.price || 0));
-  const refundAmountDkk = Math.max(0, paidAmountDkk - fee);
 
-  console.log(`💳 chargeCancellationFee called for trip ${trip.id}`, {
-    paymentStatus: trip.paymentStatus,
-    paymentRef,
+  const { intentId, session, retrieveFailed } = await resolvePaymentIntentRef(rawRef, stripeClient);
+
+  // جلسة Checkout لم تكتمل (لا PI بعد): إنهاء صلاحيتها يمنع إتمام دفع
+  // غير مرغوب بعد إلغاء الحجز — ولا يُعتبر إنهاؤها ناجحاً إلا بعد التحقق
+  // من الحالة الفعلية للجلسة لدى Stripe.
+  if (rawRef?.startsWith('cs_') && !intentId) {
+    // تعذر جلب الجلسة أصلاً → لا يمكن التحقق من حالة الدفع → فشل قابل لإعادة المحاولة
+    if (retrieveFailed || !session) {
+      return {
+        success: false,
+        code: 'SESSION_RETRIEVE_FAILED',
+        error: 'Could not verify checkout session state — will retry'
+      };
+    }
+
+    const sessionStatus = String(session.status || '');
+    if (sessionStatus === 'open') {
+      let expired = false;
+      try {
+        await stripeClient.checkout.sessions.expire(rawRef);
+        expired = true;
+      } catch (expireError: any) {
+        console.warn(`[Cancel] Could not expire checkout session ${rawRef}:`, expireError?.message);
+      }
+      // التحقق الفعلي: الجلسة لا تعتبر منتهية إلا إذا أكدتها Stripe
+      if (!expired) {
+        let verified: any = null;
+        try {
+          verified = await stripeClient.checkout.sessions.retrieve(rawRef);
+        } catch (verifyError: any) {
+          console.warn(`[Cancel] Could not verify session ${rawRef} after expire:`, verifyError?.message);
+        }
+        if (!verified || verified.status === 'open') {
+          return {
+            success: false,
+            code: 'SESSION_EXPIRE_FAILED',
+            error: 'Checkout session still open — will retry'
+          };
+        }
+        // الجلسة انتهت/اكتملت أثناء المحاولة — النتيجة الفعلية معتمدة
+      }
+    } else if (sessionStatus === 'complete') {
+      // العميل أكمل الدفع ولم يظهر PI بعد — حالة عابرة يُعيد فحصها
+      // Webhook لاحقاً؛ لا نجاح متوهَّم هنا
+      return {
+        success: false,
+        code: 'SESSION_COMPLETE_NO_INTENT',
+        error: 'Checkout session completed but no Payment Intent yet — will retry'
+      };
+    } else if (sessionStatus !== 'expired') {
+      // حالة غير متوقعة — لا نجاح دون تحقق
+      return {
+        success: false,
+        code: 'SESSION_UNEXPECTED_STATE',
+        error: `Checkout session in unexpected state: ${sessionStatus}`
+      };
+    }
+
+    if (fee > 0) {
+      return await chargeCancellationAmount(trip, paymentMethod, fee);
+    }
+    return { success: true, transactionId: rawRef };
+  }
+
+  // لا مرجع Stripe صالح (PayPal/Revolut/يدوي) — السلوك السابق كما هو
+  if (!intentId) {
+    if (fee > 0) {
+      return await chargeCancellationAmount(trip, paymentMethod, fee);
+    }
+    return { success: true, transactionId: rawRef };
+  }
+
+  console.log(`💳 chargeCancellationFee for trip ${trip.id}`, {
+    intentId,
     fee,
-    paidAmountDkk,
-    refundAmountDkk
   });
 
-  // 1) Authorization was held but never captured -> cancel it, then charge the fee if any.
-  if (paymentRef && (trip.paymentStatus === 'AUTHORIZED' || trip.paymentStatus === 'PENDING_PAYMENT')) {
+  let intent: any = null;
+  try {
+    intent = await stripeClient.paymentIntents.retrieve(intentId);
+  } catch (retrieveError: any) {
+    console.error(`[Cancel] Could not retrieve PaymentIntent ${intentId}:`, retrieveError?.message);
+    return {
+      success: false,
+      code: 'AUTH_RETRIEVE_FAILED',
+      error: 'Could not verify payment state — will retry'
+    };
+  }
+
+  // 1) المبلغ محصَّل فعلاً → استرداد (المحصَّل − الرسوم) — لا مساس برسوم بلا أساس
+  if (intent.status === 'succeeded') {
+    const capturedDkk = (Number(intent.amount_received ?? intent.amount ?? 0)) / 100;
+    return await refundCapturedForCancellation(stripeClient, trip.id, intentId, capturedDkk, fee);
+  }
+
+  // 2) تفويض نشط (أو قيد المعالجة) → إلغاؤه، ثم رسوم الإلغاء إن وُجدت
+  if (intent.status === 'requires_capture' || intent.status === 'processing') {
+    let cancelOutcome: 'canceled' | 'succeeded' | null = null;
     try {
-      await stripeClient.paymentIntents.cancel(paymentRef);
-      console.log(`✅ Authorization canceled for trip ${trip.id}: ${paymentRef}`);
-
-      if (fee > 0) {
-        return await chargeCancellationAmount(trip, paymentMethod, fee);
-      }
-      return { success: true, transactionId: paymentRef, canceledAuthorization: true };
-    } catch (error: any) {
-      const message = error?.message || 'Unknown error';
-      console.error(`❌ Failed to cancel authorization for trip ${trip.id}:`, message);
-      return { success: false, error: `Failed to cancel authorization: ${message}` };
-    }
-  }
-
-  // 2) Payment already captured -> refund the difference (customer keeps the fee).
-  if (paymentRef && trip.paymentStatus === 'PAID') {
-    if (refundAmountDkk > 0) {
-      try {
-        const refund = await stripeClient.refunds.create({
-          payment_intent: paymentRef,
-          amount: Math.round(refundAmountDkk * 100)
-        });
-
-        console.log(`✅ Refunded ${refundAmountDkk} DKK for trip ${trip.id}: ${refund.id}`);
+      await stripeClient.paymentIntents.cancel(intentId);
+      cancelOutcome = 'canceled';
+    } catch (cancelError: any) {
+      if (cancelError?.code === 'payment_intent_unexpected_state') {
+        // لا افتراض: التحقق من الحالة الفعلية بعد رفض الإلغاء
+        let current: any = null;
+        try {
+          current = await stripeClient.paymentIntents.retrieve(intentId);
+        } catch (recheckError: any) {
+          return {
+            success: false,
+            code: 'AUTH_RETRIEVE_FAILED',
+            error: 'Could not verify payment state after cancel conflict — will retry'
+          };
+        }
+        if (current?.status === 'canceled') {
+          cancelOutcome = 'canceled';
+        } else if (current?.status === 'succeeded') {
+          cancelOutcome = 'succeeded';
+        } else if (current?.status === 'requires_capture') {
+          // سباق مع عملية أخرى — إعادة محاولة إلغاء واحدة
+          try {
+            await stripeClient.paymentIntents.cancel(intentId);
+            cancelOutcome = 'canceled';
+          } catch (retryError: any) {
+            return {
+              success: false,
+              code: 'AUTH_UNEXPECTED_STATE',
+              error: `Failed to cancel authorization: ${retryError?.message || 'unknown error'}`
+            };
+          }
+        } else {
+          return {
+            success: false,
+            code: 'AUTH_UNSUPPORTED_STATE',
+            error: `Payment Intent in unexpected state: ${current?.status}`
+          };
+        }
+      } else {
         return {
-          success: true,
-          transactionId: paymentRef,
-          refundId: refund.id,
-          refundedAmountDkk: refundAmountDkk
+          success: false,
+          error: `Failed to cancel authorization: ${cancelError?.message || 'unknown error'}`
         };
-      } catch (error: any) {
-        const message = error?.message || 'Unknown error';
-        console.error(`❌ Refund failed for trip ${trip.id}:`, message);
-        return { success: false, error: `Refund failed: ${message}` };
       }
     }
-    return { success: true, transactionId: paymentRef };
+
+    // حُصِّل المبلغ أثناء السباق (Capture فاز بالإلغاء) → استرداد وفق القاعدة
+    if (cancelOutcome === 'succeeded') {
+      let current: any = null;
+      try {
+        current = await stripeClient.paymentIntents.retrieve(intentId);
+      } catch {
+        return { success: false, code: 'AUTH_RETRIEVE_FAILED', error: 'Could not verify captured amount — will retry' };
+      }
+      const capturedDkk = (Number(current.amount_received ?? current.amount ?? 0)) / 100;
+      return await refundCapturedForCancellation(stripeClient, trip.id, intentId, capturedDkk, fee);
+    }
+
+    if (fee > 0) {
+      return await chargeCancellationAmount(trip, paymentMethod, fee);
+    }
+    return { success: true, transactionId: intentId, canceledAuthorization: true };
   }
 
-  // 3) No captured/authorized payment -> charge the fee directly if any.
-  if (fee > 0) {
-    return await chargeCancellationAmount(trip, paymentMethod, fee);
+  // 3) التفويض أُلغي مسبقاً (إعادة طلب بعد انهيار جزئي) — النتيجة نفسها
+  if (intent.status === 'canceled') {
+    if (fee > 0) {
+      return await chargeCancellationAmount(trip, paymentMethod, fee);
+    }
+    return { success: true, transactionId: intentId, canceledAuthorization: true };
   }
 
-  return { success: true, transactionId: paymentRef };
+  // requires_payment_method / requires_action / حالات أخرى: لا نجاح دون تحقق
+  return {
+    success: false,
+    code: 'AUTH_UNSUPPORTED_STATE',
+    error: `Payment Intent in unexpected state: ${intent.status}`
+  };
 }
 
 /**
@@ -383,17 +617,21 @@ async function chargeCancellationAmount(trip: any, paymentMethod: any, amountDkk
   }
 
   try {
-    const paymentIntent = await stripeClient.paymentIntents.create({
-      amount: Math.round(amountDkk * 100),
-      currency: 'dkk',
-      payment_method: paymentMethodToken,
-      customer: user.stripeCustomerId,
-      confirm: true,
-      automatic_payment_methods: {
-        enabled: true,
-        allow_redirects: 'never'
-      }
-    });
+    const paymentIntent = await stripeClient.paymentIntents.create(
+      {
+        amount: Math.round(amountDkk * 100),
+        currency: 'dkk',
+        payment_method: paymentMethodToken,
+        customer: user.stripeCustomerId,
+        confirm: true,
+        automatic_payment_methods: {
+          enabled: true,
+          allow_redirects: 'never'
+        }
+      },
+      // مفتاح Idempotency ثابت لكل رحلة: لا رسوم إلغاء مكررة عند إعادة المحاولة
+      { idempotencyKey: `ride-${trip.id}-cancel-fee` }
+    );
 
     if (paymentIntent.status === 'succeeded') {
       return {
@@ -452,6 +690,15 @@ export async function applyCancellationPayment(
 
   if (method === 'card') {
     if (!ride.paymentRef) {
+      // لا تفويض/تحصيل سابق — إن وُجدت رسوم وبطاقة محفوظة تُحصَّل الرسوم
+      // مباشرة بمفتاح Idempotency ثابت (لا تُهمل الرسوم بصمت).
+      if (fee > 0 && ride.savedPaymentMethod) {
+        const feeResult = await chargeCancellationAmount(ride, ride.savedPaymentMethod, fee);
+        if (!feeResult.success) {
+          return { success: false, refunded: false, chargedFeeDkk: 0, error: feeResult.error };
+        }
+        return { success: true, refunded: false, chargedFeeDkk: fee };
+      }
       return { success: true, refunded: false, chargedFeeDkk: 0 };
     }
     const result = await chargeCancellationFee({ ...ride }, fee);
@@ -479,18 +726,26 @@ export async function applyCancellationPayment(
     }
 
     if (fee > 0) {
-      await prisma.invoice.create({
-        data: {
-          invoiceNumber: `CANCEL-${ride.id}-${Date.now()}`,
-          userId: ride.userId,
-          rideId: ride.id,
-          dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-          paymentStatus: 'UNPAID',
-          status: 1,
-          paymentMethod: 'invoice',
-          paymentAmount: fee
-        }
+      // رقم فاتورة حتمي لكل رحلة + فحص وجود مسبق: إعادة المحاولة لا تُنشئ
+      // فاتورتي رسوم مكررتين (Idempotent).
+      const feeInvoiceNumber = `CANCEL-${ride.id}`;
+      const existingFeeInvoice = await prisma.invoice.findFirst({
+        where: { invoiceNumber: feeInvoiceNumber }
       });
+      if (!existingFeeInvoice) {
+        await prisma.invoice.create({
+          data: {
+            invoiceNumber: feeInvoiceNumber,
+            userId: ride.userId,
+            rideId: ride.id,
+            dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+            paymentStatus: 'UNPAID',
+            status: 1,
+            paymentMethod: 'invoice',
+            paymentAmount: fee
+          }
+        });
+      }
     }
 
     return { success: true, refunded: activeInvoices.length > 0, chargedFeeDkk: fee };
@@ -500,20 +755,197 @@ export async function applyCancellationPayment(
 }
 
 /**
+ * المبلغ المعتمد للتحصيل بالـøre: السعر النهائي (finalPrice/finalPriceOre)
+ * أولاً — لا يُعاد حساب السعر وقت التحصيل — ثم سعر الرحلة الكامل بالكرون،
+ * والحساب القديم يبقى فقط كمسار ارتجاعي للصفوف القديمة بلا سعر.
+ */
+export async function resolveChargeAmountOre(trip: any): Promise<number> {
+  const agreedDkk =
+    typeof trip.finalPrice === 'number' && Number.isFinite(trip.finalPrice) && trip.finalPrice >= 0
+      ? trip.finalPrice
+      : typeof trip.finalPriceOre === 'number' && trip.finalPriceOre >= 0
+        ? trip.finalPriceOre / 100
+        : null;
+
+  let safeAmountDkk: number;
+  if (agreedDkk !== null) {
+    safeAmountDkk = Math.round(agreedDkk * 100) / 100;
+  } else if (typeof trip.price === 'number' && Number.isFinite(trip.price) && trip.price >= 0) {
+    safeAmountDkk = Math.round(trip.price);
+  } else {
+    const recalculatedPrice = await computePrice(
+      trip.distanceKm || 0,
+      trip.durationMin || 0,
+      new Date(),
+      trip.vehicleTypeId,
+    );
+    safeAmountDkk = Math.max(0, Math.round(recalculatedPrice));
+  }
+  return Math.round(safeAmountDkk * 100);
+}
+
+/**
+ * تحصيل تفويض قائم مرتبط بالرحلة (Authorization عند الحجز → Capture بعد
+ * اكتمال الرحلة) — يعمل حتى بدون بطاقة محفوظة (بطاقة جديدة بلا حفظ)،
+ * ويتحقق من ربط العملية بالرحلة قبل التنفيذ:
+ *   - succeeded → محصَّل مسبقاً (تعافٍ من انهيار) — لا Capture ثانٍ.
+ *   - requires_capture → Capture وفق الخطة (كامل/جزئي/بفارق).
+ *   - canceled → التفويض أُلغي/انتهت صلاحيته — لا تحصيل غير مصرح.
+ *   - تعذر الاستعلام → فشل قابل لإعادة المحاولة (لا تحصيل تخميني).
+ * المبلغ المسجل محلياً = المبلغ المحصَّل فعلياً (amount_received)، وليس
+ * مبلغ التفويض الأصلي — مهم في Partial Capture.
+ */
+export async function captureAuthorizedPaymentIntent(
+  trip: any,
+  options?: ChargeOptions
+): Promise<PaymentResult> {
+  const amountOre = await resolveChargeAmountOre(trip);
+  const rawRef = trip.paymentRef;
+
+  if (!rawRef) {
+    return { success: false, code: 'NO_AUTHORIZATION', error: 'No authorization to capture' };
+  }
+  if (amountOre <= 0) {
+    return { success: false, error: 'Invalid capture amount' };
+  }
+
+  let stripeClient: any = null;
+  try {
+    stripeClient = stripe();
+  } catch (stripeInitError: any) {
+    // Stripe غير متاح (بيئة اختبار/تهيئة ناقصة) — فشل قابل لإعادة المحاولة
+    return {
+      success: false,
+      code: 'AUTH_RETRIEVE_FAILED',
+      error: 'Could not verify authorization state — will retry',
+    };
+  }
+
+  // مرجع Checkout Session (cs_) يُحوَّل إلى PaymentIntent الفعلي (pi_):
+  // لا يُمرَّر cs_ لأي PaymentIntent API، وجلسة لم تكتمل بلا تفويض
+  // تعني عدم وجود ما يُحصَّل.
+  const resolved = await resolvePaymentIntentRef(rawRef, stripeClient);
+  if (resolved.retrieveFailed) {
+    return {
+      success: false,
+      code: 'AUTH_RETRIEVE_FAILED',
+      error: 'Could not resolve payment reference — will retry',
+    };
+  }
+  const paymentIntentId = resolved.intentId;
+  if (!paymentIntentId) {
+    return { success: false, code: 'NO_AUTHORIZATION', error: 'No authorization to capture' };
+  }
+
+  // التحقق من الربط: إن وُجد ربط موثوق لغير هذه الرحلة → رفض التحصيل
+  try {
+    const binding = await (prisma as any).cardPayment.findUnique({
+      where: { paymentIntentId },
+      select: { rideId: true },
+    });
+    if (binding?.rideId && Number(binding.rideId) !== Number(trip.id)) {
+      console.error(`[Capture] Payment Intent ${paymentIntentId} is bound to ride ${binding.rideId}, not ${trip.id}`);
+      return { success: false, code: 'AUTH_BOUND_TO_OTHER', error: 'Authorization is bound to another booking' };
+    }
+  } catch (bindingError: any) {
+    console.warn('[Capture] binding check failed (proceeding with Stripe state check):', bindingError?.message);
+  }
+
+  let existingIntent: any = null;
+  try {
+    existingIntent = await stripeClient.paymentIntents.retrieve(paymentIntentId);
+  } catch (retrieveError: any) {
+    console.log(`⚠️ Could not retrieve Payment Intent ${paymentIntentId}: ${retrieveError.message}`);
+  }
+
+  if (!existingIntent) {
+    return {
+      success: false,
+      code: 'AUTH_RETRIEVE_FAILED',
+      error: 'Could not verify authorization state — will retry',
+    };
+  }
+
+  if (existingIntent.status === 'succeeded') {
+    // انهيار سابق بعد Capture ناجح — تأكيد الحالة محلياً بلا Capture ثانٍ،
+    // وتسجيل المبلغ المحصَّل فعلياً (amount_received).
+    await updateTripPaymentSuccess(trip.id, {
+      transactionId: existingIntent.id,
+      provider: 'stripe',
+      amount: (existingIntent.amount_received ?? existingIntent.amount) / 100,
+    });
+    return { success: true, transactionId: existingIntent.id };
+  }
+
+  if (existingIntent.status === 'requires_capture') {
+    const plan = planStripeCapture(existingIntent.amount, amountOre);
+
+    if (plan.action === 'no_op') {
+      return { success: false, error: 'Nothing to capture', code: 'NOTHING_TO_CAPTURE' };
+    }
+
+    const captureRequest: any = {};
+    if (plan.action === 'capture_partial') {
+      captureRequest.amount_to_capture = plan.captureOre;
+    }
+
+    const captured = await stripeClient.paymentIntents.capture(
+      paymentIntentId,
+      captureRequest,
+      options?.idempotencyKey ? { idempotencyKey: `${options.idempotencyKey}_capture` } : undefined
+    );
+
+    if (captured.status === 'succeeded') {
+      // المبلغ المحصَّل فعلياً (amount_received) — ليس مبلغ التفويض الأصلي
+      await updateTripPaymentSuccess(trip.id, {
+        transactionId: captured.id,
+        provider: 'stripe',
+        amount: (captured.amount_received ?? captured.amount) / 100,
+      });
+
+      // Partial Capture: في Manual Capture للبطاقات يبقى الباقي محجوزاً
+      // حتى يُلغى الـPaymentIntent — الإلغاء هنا يحرر الباقي فقط ولا يمس
+      // الجزء المحصَّل، ولا يُستدعى إطلاقاً عند Capture كامل.
+      if (plan.action === 'capture_partial' && plan.releaseOre > 0) {
+        await releaseAuthorization(paymentIntentId);
+      }
+
+      return {
+        success: true,
+        transactionId: captured.id,
+        capturedOre: captured.amount_received ?? captured.amount,
+        ...(plan.action === 'capture_with_shortfall' ? { shortfallOre: plan.shortfallOre } : {}),
+      };
+    }
+
+    return {
+      success: false,
+      error: `Capture failed: ${captured.last_payment_error?.message || captured.status}`,
+    };
+  }
+
+  if (existingIntent.status === 'canceled') {
+    return {
+      success: false,
+      code: 'AUTH_EXPIRED',
+      error: 'Payment authorization was canceled or expired',
+    };
+  }
+
+  return {
+    success: false,
+    code: 'AUTH_UNSUPPORTED_STATE',
+    error: `Payment Intent in unexpected state: ${existingIntent.status}`,
+  };
+}
+
+/**
  * Charge using Stripe saved payment method
  */
-async function chargeStripePaymentMethod(trip: any, paymentMethod: any): Promise<PaymentResult> {
+async function chargeStripePaymentMethod(trip: any, paymentMethod: any, options?: ChargeOptions): Promise<PaymentResult> {
   const stripeClient = stripe();
   const paymentMethodToken = decryptPaymentToken(paymentMethod.token);
-  // Recalculate price to prevent tampering
-  const recalculatedPrice = await computePrice(
-    trip.distanceKm || 0,
-    trip.durationMin || 0,
-    new Date(),
-    trip.vehicleTypeId,
-  );
-  const safeAmountDkk = Math.max(0, Math.round(recalculatedPrice));
-  const amountOre = Math.round(safeAmountDkk * 100);
+  const amountOre = await resolveChargeAmountOre(trip);
 
   console.log(`🔄 Processing Stripe payment for trip ${trip.id}, paymentMethod:`, {
     id: paymentMethod.id,
@@ -531,34 +963,9 @@ async function chargeStripePaymentMethod(trip: any, paymentMethod: any): Promise
       };
     }
 
-    // Check if we have a stored Payment Intent ID for capture
-    if (trip.paymentRef && amountOre > 0) {
-      console.log(`🔄 Attempting to capture existing Payment Intent: ${trip.paymentRef}`);
-
-      try {
-        // Capture the existing authorized payment
-        const capturedPaymentIntent = await stripeClient.paymentIntents.capture(trip.paymentRef, {
-          amount_to_capture: amountOre
-        });
-
-        if (capturedPaymentIntent.status === 'succeeded') {
-          // Update trip payment status
-          await updateTripPaymentSuccess(trip.id, {
-            transactionId: capturedPaymentIntent.id,
-            provider: 'stripe',
-            amount: safeAmountDkk
-          });
-
-          return {
-            success: true,
-            transactionId: capturedPaymentIntent.id
-          };
-        } else {
-          console.log(`⚠️ Capture failed with status: ${capturedPaymentIntent.status}, falling back to new payment intent`);
-        }
-      } catch (captureError: any) {
-        console.log(`⚠️ Capture exception: ${captureError.message}, falling back to new payment intent`);
-      }
+    // تفويض قائم مرتبط بالرحلة → تحصيله مباشرة (بلا عملية جديدة)
+    if (trip.paymentRef) {
+      return await captureAuthorizedPaymentIntent(trip, options);
     }
 
     // Fallback: Create new payment intent
@@ -598,14 +1005,14 @@ async function chargeStripePaymentMethod(trip: any, paymentMethod: any): Promise
         enabled: true,
         allow_redirects: 'never' // Prevent redirect-based payment methods
       }
-    });
+    }, options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : undefined);
 
     if (paymentIntent.status === 'succeeded') {
       // Update trip payment status
       await updateTripPaymentSuccess(trip.id, {
         transactionId: paymentIntent.id,
         provider: 'stripe',
-        amount: safeAmountDkk
+        amount: (paymentIntent.amount_received ?? paymentIntent.amount) / 100,
       });
 
       return {
@@ -682,13 +1089,15 @@ async function updateTripPaymentSuccess(
   // Get current ride to check existing paymentMethod
   const currentRide = await (prisma as any).ride.findUnique({
     where: { id: tripId },
-    select: { paymentMethod: true, paymentStatus: true }
+    select: { paymentMethod: true, paymentStatus: true, userId: true }
   });
 
   const updateData: any = {
     paymentStatus: 'PAID',
+    // الربط الصريح: الـPaymentIntent يُسجَّل كمرجع الدفع للرحلة — بدونه
+    // يبقى PI غير مربوط (لا استرداد ممكن لاحقاً ولا ربط في CardPayment).
+    paymentRef: paymentData.transactionId,
     explanation: `Payment collected after trip completion - Transaction: ${paymentData.transactionId}`,
-    // TODO: Add payment date and other metadata
   };
 
   // Only update paymentMethod if it's not already set (to preserve 'card', 'invoice', etc.)
@@ -696,8 +1105,14 @@ async function updateTripPaymentSuccess(
     updateData.paymentMethod = paymentData.provider;
   }
 
-  await (prisma as any).ride.update({
-    where: { id: tripId },
+  // تحديث شرطي ذري: لا كتابة فوق حالة دفع نهائية (PAID/REFUNDED/REFUNDING)
+  // ولا فوق رحلة ملغاة/مستردة — الدفع لا يفعّل رحلة ملغاة.
+  await (prisma as any).ride.updateMany({
+    where: {
+      id: tripId,
+      status: { notIn: ['CANCELED', 'REFUNDING', 'REFUNDED'] },
+      paymentStatus: { notIn: ['PAID', 'REFUNDED', 'REFUNDING'] }
+    },
     data: updateData
   });
 
@@ -706,9 +1121,15 @@ async function updateTripPaymentSuccess(
   // Record the payment in CardPayment table for card transactions
   if (paymentData.provider === 'stripe') {
     try {
-      await prisma.cardPayment.create({
-        data: {
-          userId: null, // Will be set if we have user context
+      // الربط الكامل (paymentIntentId + rideId + userId) — upsert آمن عند
+      // إعادة المحاولة بنفس المفتاح: لا سجل مكرر ولا فقدان للربط.
+      await prisma.cardPayment.upsert({
+        where: { paymentIntentId: paymentData.transactionId },
+        update: {},
+        create: {
+          paymentIntentId: paymentData.transactionId,
+          userId: currentRide?.userId != null ? String(currentRide.userId) : null,
+          rideId: tripId,
           amountDkk: paymentData.amount,
           status: 'paid'
         }
@@ -718,17 +1139,19 @@ async function updateTripPaymentSuccess(
       console.error(`❌ Failed to record card payment for ride ${tripId}:`, cardPaymentError);
     }
   }
-
-  // TODO: Create receipt/invoice record
-  // TODO: Send payment confirmation notification
 }
 
 /**
  * Update trip when payment requires action
  */
 async function updateTripPaymentRequiresAction(tripId: number, paymentIntent: any) {
-  await (prisma as any).ride.update({
-    where: { id: tripId },
+  // تحديث شرطي: لا كتابة فوق حالة دفع نهائية ولا فوق رحلة ملغاة/مستردة
+  await (prisma as any).ride.updateMany({
+    where: {
+      id: tripId,
+      status: { notIn: ['CANCELED', 'REFUNDING', 'REFUNDED'] },
+      paymentStatus: { notIn: ['PAID', 'REFUNDED', 'REFUNDING'] }
+    },
     data: {
       paymentStatus: 'REQUIRES_AUTH',
       explanation: `Payment requires customer authentication - ${paymentIntent.id}`,
@@ -747,9 +1170,14 @@ async function handlePaymentFailure(trip: any, paymentResult: PaymentResult) {
   const retryCount = (trip.paymentRetryCount || 0) + 1;
   const nextRetry = calculateNextRetryTime(retryCount);
 
-  // Update trip with failure information and retry scheduling
-  await (prisma as any).ride.update({
-    where: { id: trip.id },
+  // تحديث شرطي: لا جدولة إعادة محاولة لرحلة ملغاة/مستردة، ولا كتابة
+  // فوق حالة دفع نهائية.
+  const claimed = await (prisma as any).ride.updateMany({
+    where: {
+      id: trip.id,
+      status: { notIn: ['CANCELED', 'REFUNDING', 'REFUNDED'] },
+      paymentStatus: { notIn: ['PAID', 'REFUNDED', 'REFUNDING'] }
+    },
     data: {
       explanation: `Payment failed (attempt ${retryCount}): ${paymentResult.error}`,
       paymentRetryCount: retryCount,
@@ -759,10 +1187,16 @@ async function handlePaymentFailure(trip: any, paymentResult: PaymentResult) {
     }
   });
 
+  if (claimed.count !== 1) return;
+
   // If max retries reached, mark as permanently failed
   if (retryCount >= 5) {
-    await (prisma as any).ride.update({
-      where: { id: trip.id },
+    await (prisma as any).ride.updateMany({
+      where: {
+        id: trip.id,
+        status: { notIn: ['CANCELED', 'REFUNDING', 'REFUNDED'] },
+        paymentStatus: { notIn: ['PAID', 'REFUNDED', 'REFUNDING'] }
+      },
       data: {
         paymentStatus: 'PAYMENT_FAILED',
         explanation: `Payment permanently failed after ${retryCount} attempts: ${paymentResult.error}`
@@ -794,9 +1228,14 @@ export async function retryFailedPayments(): Promise<{
   try {
     const now = new Date();
 
-    // Find trips eligible for retry
+    // Find trips eligible for retry — الرحلات المكتملة فقط: رحلة ملغاة
+    // لا تُحصَّل أبداً حتى لو بقيت حقول إعادة المحاولة معلقة.
+    // والرحلات ذات مهمة تسوية Outbox تُستثنى: مسار واحد فقط للتحصيل
+    // (التكافؤ مع processCompletedTripPayments — لا تحصيل من مسارين).
     const eligibleForRetry = await (prisma as any).ride.findMany({
       where: {
+        status: 'COMPLETED',
+        RideSettlement: { is: null },
         OR: [
           {
             paymentStatus: 'PENDING_PAYMENT',

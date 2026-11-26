@@ -196,7 +196,8 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
   height,
   className = '',
   priority = false,
-  placeholder = 'blur',
+  // 'empty' افتراضياً: placeholder=blur يطبق أنماط خلفية inline تمنعها CSP
+  placeholder = 'empty',
   blurDataURL,
   sizes = '(max-width: 768px) 100vw, (max-width: 1200px) 50vw, 33vw',
   quality = 85,

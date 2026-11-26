@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verify, TokenExpiredError, JsonWebTokenError, NotBeforeError } from 'jsonwebtoken';
-import { checkTokenBlacklist, getAuthSecret } from '@/lib/auth';
+import { checkTokenBlacklist, getAuthSecret, isDriverActive } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { trackIpChange, getClientIp } from '@/lib/session-manager';
 import { flushDriverLocationNow } from '@/lib/location-flush';
@@ -64,6 +64,11 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
+    // سائق معطَّل أو شركته معطَّلة: لا وصول حتى لو كان التوكن غير منتهٍ
+    if (!(await isDriverActive(driverId))) {
+      return NextResponse.json({ error: 'Driver account is not active' }, { status: 403 });
+    }
+
     // Track IP change for anomaly detection
     if (decoded.jti) {
       const clientIp = getClientIp(request);
@@ -72,7 +77,7 @@ export async function GET(request: NextRequest) {
 
     const driver = await (prisma as any).comDriver.findUnique({
       where: { id: driverId },
-      select: { isOnline: true, isBusy: true, currentRideId: true, rideAccepted: true, bannedUntil: true, rating: true },
+      select: { isOnline: true, isBusy: true, currentRideId: true, rideAccepted: true, bannedUntil: true, rating: true, fiveStarCount: true },
     });
 
     if (!driver) {
@@ -119,11 +124,16 @@ export async function GET(request: NextRequest) {
         ],
       },
       _count: { _all: true },
-      _sum: { price: true },
+      _sum: { price: true, finalPriceOre: true },
     });
 
     const totalRidesToday = todayStats._count?._all ?? 0;
-    const earningsToday = todayStats._sum?.price ?? 0;
+    // الإيراد الفعلي: السعر النهائي المعتمد أولاً
+    const finalOre = Number(todayStats._sum?.finalPriceOre);
+    const earningsToday =
+      Number.isFinite(finalOre) && finalOre > 0
+        ? Math.round(finalOre) / 100
+        : todayStats._sum?.price ?? 0;
 
     const schedule = await getDriverScheduleSnapshot(prisma, driverId, new Date());
 
@@ -170,6 +180,11 @@ export async function POST(request: NextRequest) {
     const driverId = Number(decoded?.driverId ?? decoded?.id);
     if (!Number.isFinite(driverId) || driverId <= 0 || decoded?.type !== 'driver') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    // سائق معطَّل أو شركته معطَّلة: لا وصول
+    if (!(await isDriverActive(driverId))) {
+      return NextResponse.json({ error: 'Driver account is not active' }, { status: 403 });
     }
 
     // Track IP change for anomaly detection

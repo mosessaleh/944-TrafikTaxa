@@ -5,6 +5,11 @@ import { validateDriverApiOrigin } from '@/lib/security-headers';
 import { getSocketServer } from '@/lib/socket-server';
 import { applyCancellationPayment } from '@/lib/payment-processor';
 import { calculateDistance } from '@/lib/distance';
+import {
+  resolveDriverCancelType,
+  claimRideCancellation,
+  releaseDriverAndRequeueQueuedRide
+} from '@/lib/ride-cancellation';
 import { flushDriverLocationNow, invalidateRideContextCache, releaseOfferLock } from '@/lib/location-flush';
 
 const CAR_PROBLEM_PENALTY_MINUTES = 60;
@@ -12,7 +17,16 @@ const FORCED_TO_GO_RATING_PENALTY = 0.2;
 const AVG_SPEED_KMH = 30;
 const DRIVER_LATE_CANCEL_FEE_DKK = 50;
 
-type CancelType = 'early' | 'late';
+// قائمة أسباب الإلغاء المسموحة (تطابق خيارات تطبيق السائقين) — أي قيمة
+// أخرى مرفوضة، فلا يمكن اختلاق سبب لتجنب العقوبة أو تزوير السجل.
+const ALLOWED_CANCEL_REASONS = [
+  'car_problem',
+  'price_not_suitable',
+  'forced_to_go',
+  'passenger_no_show',
+  'traffic_issue',
+  'wrong_address'
+];
 
 export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const originCheck = validateDriverApiOrigin(req);
@@ -35,10 +49,10 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
     }
 
     const body = await req.json();
-    const { reason, canceledBy, cancelType } = body as { reason?: string; canceledBy?: string; cancelType?: CancelType };
+    const { reason } = body as { reason?: string };
 
-    if (!reason || !canceledBy) {
-      return NextResponse.json({ ok: false, error: 'Reason and canceledBy are required' }, { status: 400 });
+    if (!reason || !ALLOWED_CANCEL_REASONS.includes(reason)) {
+      return NextResponse.json({ ok: false, error: 'Invalid cancel reason' }, { status: 400 });
     }
 
     const ride = await prisma.ride.findUnique({
@@ -60,19 +74,25 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
 
     // Allow canceling CONFIRMED scheduled rides (driver releasing before dispatch)
     if (ride.status === 'CONFIRMED' && ride.scheduled) {
+      // مطالبة ذرية: فائز واحد فقط يحرر الرحلة — لا سباق مع الإسناد
+      const released = await prisma.ride.updateMany({
+        where: { id: rideId, status: 'CONFIRMED', driverId: driver.id, scheduled: true },
+        data: {
+          driverId: null,
+          car: null,
+          driverQueue: []
+        }
+      });
+      if (released.count === 0) {
+        return NextResponse.json({ ok: false, error: 'Ride state changed - cannot cancel' }, { status: 400 });
+      }
+
       await prisma.$transaction(async (tx) => {
-        await tx.ride.update({
-          where: { id: rideId },
-          data: {
-            driverId: null,
-            car: null,
-            driverQueue: []
-          }
-        });
         await tx.comDriver.update({
           where: { id: driver.id },
-          data: { currentRideId: null }
+          data: { currentRideId: null, isBusy: false }
         });
+        await releaseDriverAndRequeueQueuedRide(tx, driver.id);
       });
 
       const io = getSocketServer();
@@ -95,13 +115,26 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       return NextResponse.json({ ok: false, error: 'Ride cannot be canceled' }, { status: 400 });
     }
 
-    // Early cancellation: before the 5-minute pickup countdown ends (no fee, re-dispatch)
-    if (cancelType === 'early') {
-      return await handleEarlyCancel(ride, driver, reason);
+    // =========================================================================
+    // نوع الإلغاء (early/late) لا يُؤخذ من العميل — يُشتق من بيانات موثوقة
+    // على الخادم: عدّاد الالتقاط (5 دقائق) المخزّن في pickupProximitySent
+    // (countdownStart + countdownDuration + expiredAt). التطبيق يرسل القيمة
+    // نفسها المشتقة من countdownExpired، فالدلالة التجارية واحدة، ويصبح
+    // تلاعب السائق بالقيمة بلا أثر.
+    // عند غياب سجل العدّاد (إعادة تشغيل الخادم) التقدير متساهل: early —
+    // فلا رسوم على العميل بلا إثبات.
+    // =========================================================================
+    const proximityMap = (global as any).pickupProximitySent as Map<string, any> | undefined;
+    const proximityKey = `${rideId}_${driver.id}`;
+    const proximity = proximityMap?.get(proximityKey);
+
+    if (resolveDriverCancelType(proximity) === 'late') {
+      // Late cancellation: after the 5-minute countdown ends (fee applies)
+      return await handleLateCancel(ride, driver, reason);
     }
 
-    // Late cancellation: after the 5-minute countdown ends (no fee applies)
-    return await handleLateCancel(ride, driver, reason, canceledBy);
+    // Early cancellation: before the 5-minute pickup countdown ends (no fee, re-dispatch)
+    return await handleEarlyCancel(ride, driver, reason);
   } catch (e: any) {
     console.error('Cancel ride error:', e);
     const errorResponse = { ok: false, error: e?.message || 'Invalid request' };
@@ -140,6 +173,34 @@ async function handleEarlyCancel(
       const distanceKm = calculateDistance(lastLat, lastLng, pickupLat, pickupLng);
       driverDistanceMin = Math.round((distanceKm / AVG_SPEED_KMH) * 60);
     }
+  }
+
+  // =========================================================================
+  // المطالبة الذرية: فائز واحد فقط يعيد الرحلة للتوزيع — لا إحياء لرحلة
+  // ألغاها العميل/اكتملت في سباق، ولا كتابة فوق حالة أحدث.
+  // =========================================================================
+  const claimed = await prisma.ride.updateMany({
+    where: {
+      id: rideId,
+      status: { in: ['DISPATCHED', 'ONGOING'] },
+      driverId: driver.id
+    },
+    data: {
+      driverId: null,
+      car: null,
+      driverQueue: [],
+      status: 'CONFIRMED',
+      cancellationReason: reason,
+      canceledBy: 'driver',
+      explanation: 'Driver released the ride before pickup'
+    }
+  });
+
+  if (claimed.count === 0) {
+    return NextResponse.json(
+      { ok: false, error: 'Ride state changed - cannot cancel' },
+      { status: 400 }
+    );
   }
 
   await prisma.$transaction(async (tx) => {
@@ -194,19 +255,8 @@ async function handleEarlyCancel(
       });
     }
 
-    // Release the ride for re-dispatch
-    await tx.ride.update({
-      where: { id: rideId },
-      data: {
-        driverId: null,
-        car: null,
-        driverQueue: [],
-        status: 'CONFIRMED',
-        cancellationReason: reason,
-        canceledBy: 'driver',
-        explanation: 'Driver released the ride before pickup'
-      }
-    });
+    // الرحلة المكدسة (سلسلة) تعود للتوزيع بدل البقاء يتيمة
+    await releaseDriverAndRequeueQueuedRide(tx, driver.id);
   });
 
   // Clean up in-memory dispatch state
@@ -255,10 +305,27 @@ async function handleEarlyCancel(
 async function handleLateCancel(
   ride: any,
   driver: any,
-  reason: string,
-  canceledBy: string
+  reason: string
 ) {
   const rideId = ride.id;
+
+  // =========================================================================
+  // المطالبة الذرية المشتركة: فائز واحد فقط (سائق/عميل/واتسآب) — لا رسوم
+  // متضاربة ولا إحياء ولا كتابة فوق تسوية أحدث. رسوم الإلغاء (50 DKK)
+  // تُسجَّل مع المطالبة لتقرأها مسارات التسوية المتأخرة (Webhook).
+  // canceledBy يُكتب خادمياً 'driver' — لا قيمة من العميل.
+  // =========================================================================
+  const claim = await claimRideCancellation(prisma, rideId, {
+    canceledBy: 'driver',
+    cancellationReason: reason,
+    cancellationFeeOre: Math.round(DRIVER_LATE_CANCEL_FEE_DKK * 100)
+  });
+  if (!claim.claimed) {
+    return NextResponse.json(
+      { ok: false, error: 'Ride state changed - cannot cancel' },
+      { status: 400 }
+    );
+  }
 
   // The driver has already spent time waiting: apply a 50 DKK cancellation fee.
   // Only card and invoice payments are affected; meter/cash are left untouched.
@@ -286,22 +353,26 @@ async function handleLateCancel(
       }
     } catch (e) {
       console.error('[driver cancel] payment handling failed', e);
+      explanation = 'Cancellation payment handling failed';
     }
   }
 
-  await prisma.$transaction(async (tx) => {
-    await tx.ride.update({
-      where: { id: rideId },
-      data: {
-        status: 'CANCELED',
-        cancellationReason: reason,
-        canceledBy,
-        paymentStatus,
-        paymentRef,
-        explanation
-      }
-    });
+  // تحديث شرطي: لا كتابة فوق تسوية أحدث سجلها Webhook متزامن
+  await prisma.ride.updateMany({
+    where: {
+      id: rideId,
+      status: 'CANCELED',
+      canceledBy: 'driver',
+      paymentStatus: { notIn: ['PAID', 'REFUNDED', 'REFUNDING'] }
+    },
+    data: {
+      paymentStatus,
+      paymentRef: paymentRef || undefined,
+      explanation
+    }
+  });
 
+  await prisma.$transaction(async (tx) => {
     await tx.comDriver.update({
       where: { id: driver.id },
       data: {
@@ -310,6 +381,8 @@ async function handleLateCancel(
         currentRideId: null
       }
     });
+    // الرحلة المكدسة (سلسلة) تعود للتوزيع بدل البقاء يتيمة
+    await releaseDriverAndRequeueQueuedRide(tx, driver.id);
   });
 
   cleanupDispatchState(rideId);
@@ -334,7 +407,7 @@ async function handleLateCancel(
     io.to(`user_${ride.userId}`).emit('rideCancelled', {
       rideId,
       reason,
-      canceledBy,
+      canceledBy: 'driver',
       cost: appliedFee,
       message: 'The driver has cancelled the ride'
     });
@@ -380,6 +453,8 @@ function cleanupDispatchState(rideId: number) {
     }
   }
   if ((global as any).rejectedRides instanceof Map) (global as any).rejectedRides.delete(rideId);
+  (global as any).clearPendingDispatchState?.(rideId);
+  (global as any).emitScheduledUpcomingOffersUpdate?.();
 }
 
 /** Ask the dispatcher loop to pick a new driver for the released ride. */

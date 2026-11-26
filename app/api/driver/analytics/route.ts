@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verify, TokenExpiredError, JsonWebTokenError, NotBeforeError } from 'jsonwebtoken';
-import { checkTokenBlacklist, getAuthSecret } from '@/lib/auth';
+import { checkTokenBlacklist, getAuthSecret, isDriverActive } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 
 const {
@@ -52,6 +52,11 @@ export async function GET(request: NextRequest) {
       }
     }
 
+    // سائق معطَّل أو شركته معطَّلة: لا وصول
+    if (!(await isDriverActive(driverId))) {
+      return NextResponse.json({ error: 'Driver account is not active' }, { status: 403 });
+    }
+
     const { searchParams } = new URL(request.url);
     const period = searchParams.get('period') || 'month';
 
@@ -78,10 +83,21 @@ export async function GET(request: NextRequest) {
       prisma.ride.findMany({
         where: { driverId, createdAt: { gte: startDate } },
         orderBy: { createdAt: 'desc' },
+        // الفرق في سعر العداد وحالة القرار تظهر للسائق في سجل رحلاته
+        select: {
+          id: true, price: true, finalPriceOre: true, priceDifferenceOre: true,
+          meterPriceStatus: true, meterPriceDriver: true, status: true, createdAt: true,
+          pickupAddress: true, dropoffAddress: true, distanceKm: true,
+        },
       }),
       prisma.ride.findMany({
         where: { driverId, status: 'COMPLETED', createdAt: { gte: startDate } },
         orderBy: { createdAt: 'desc' },
+        select: {
+          id: true, price: true, finalPriceOre: true, priceDifferenceOre: true,
+          meterPriceStatus: true, meterPriceDriver: true, status: true, createdAt: true,
+          pickupAddress: true, dropoffAddress: true, distanceKm: true,
+        },
       }),
       (prisma as any).comDriver.findUnique({
         where: { id: driverId },
@@ -95,7 +111,14 @@ export async function GET(request: NextRequest) {
     const totalDecisions = acceptedCount + rejectedCount;
     const acceptedStreak = driver?.acceptedStreak || 0;
 
-    const totalEarnings = completedRides.reduce((sum, ride) => sum + (ride.price || 0), 0);
+    // الإيراد الفعلي: السعر النهائي المعتمد (بعد حسم العداد/النزاع) أولاً
+    const resolveRideEarnings = (ride: any) => {
+      const ore = Number(ride?.finalPriceOre);
+      if (Number.isFinite(ore) && ore > 0) return ore / 100;
+      return Number(ride?.price) || 0;
+    };
+    const totalEarnings = completedRides.reduce((sum, ride) => sum + resolveRideEarnings(ride), 0);
+    const totalEarningsRounded = Math.round(totalEarnings * 100) / 100;
     const averageRidePrice = completedRides.length > 0 ? totalEarnings / completedRides.length : 0;
     const totalDistance = completedRides.reduce((sum, ride) => sum + (ride.distanceKm || 0), 0);
     const averageDistance = completedRides.length > 0 ? totalDistance / completedRides.length : 0;
@@ -108,7 +131,7 @@ export async function GET(request: NextRequest) {
       const date = ride.createdAt.toISOString().split('T')[0];
       if (!acc[date]) acc[date] = { rides: 0, earnings: 0 };
       acc[date].rides += 1;
-      acc[date].earnings += ride.price || 0;
+      acc[date].earnings += resolveRideEarnings(ride);
       return acc;
     }, {});
 
@@ -152,7 +175,7 @@ export async function GET(request: NextRequest) {
       period,
       summary: {
         totalRides,
-        totalEarnings,
+        totalEarnings: totalEarningsRounded,
         averageRidePrice,
         totalDistance,
         averageDistance,

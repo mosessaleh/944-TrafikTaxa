@@ -3,10 +3,10 @@ import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { sendEmail } from '@/lib/email';
 import { requireDriverByApiKey } from '@/lib/auth';
-import { chargeSavedPaymentMethod } from '@/lib/payment-processor';
 import { validateDriverApiOrigin } from '@/lib/security-headers';
 import { normalizeLang } from '@/lib/lang';
 import { emailRideStatus } from '@/lib/customer-i18n';
+import { completeRide } from '@/lib/ride-completion';
 
 const Schema = z.object({ id: z.number().int(), action: z.enum(['DELIVERED']) });
 
@@ -83,102 +83,32 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        const paymentResult = await chargeSavedPaymentMethod({
-          ...rideWithPayment,
-          userpaymentmethod: (rideWithPayment as any).savedPaymentMethod,
+        // الخدمة المركزية الموحدة: إكمال تشغيلي فوري + مهمة تسوية Outbox —
+        // التحصيل ببطاقة العميل ينفذ لاحقاً في عامل التسوية بمفتاح
+        // Idempotency ثابت (لا تحصيل أولاً هنا، ولا تحصيل مزدوج).
+        const completion = await completeRide({
+          rideId: id,
+          driver: { id: me.id },
+          invoiceNumber: `TUR-${id.toString().padStart(6, '0')}`,
         });
 
-        if (!paymentResult.success) {
-          const paymentError = paymentResult.error || 'Unknown payment error';
-          const truncatedPaymentError =
-            paymentError.length > 150 ? `${paymentError.substring(0, 150)}...` : paymentError;
-
-          await prisma.ride.update({
-            where: { id },
-            data: {
-              explanation: `Payment capture failed - ${truncatedPaymentError}`,
-            },
-          });
-
-          console.warn('driver/bookings/update: payment capture failed', {
-            rideId: id,
-            driverId: me.id,
-            message: paymentResult.error,
-          });
-
-          return NextResponse.json(
-            { ok: false, error: `Payment capture failed: ${paymentResult.error}` },
-            { status: 400 }
-          );
+        if (!completion.ok) {
+          const statusMap: Record<string, number> = {
+            invalid_ride: 400,
+            invalid_driver: 401,
+            not_found: 404,
+            not_assigned: 403,
+            concurrent_state_change: 409,
+            internal_error: 500,
+          };
+          const httpStatus = completion.reason.startsWith('invalid_transition_from_')
+            ? 409
+            : statusMap[completion.reason] || 500;
+          return NextResponse.json({ ok: false, error: completion.reason }, { status: httpStatus });
         }
 
-        updatedRide = await prisma.ride.update({
-          where: { id },
-          data: {
-            status: 'COMPLETED',
-            paymentStatus: 'PAID',
-            explanation: 'Trip completed, passenger has been delivered',
-          },
-        });
-
-        const invoiceNumber = `TUR-${id.toString().padStart(6, '0')}`;
-        const invoiceDueDate = new Date();
-        invoiceDueDate.setDate(invoiceDueDate.getDate() + 30);
-
-        try {
-          await prisma.invoice.create({
-            data: {
-              invoiceNumber,
-              userId: rideWithPayment.userId,
-              rideId: id,
-              dueDate: invoiceDueDate,
-              paymentStatus: 'PAID',
-              status: 1,
-              paymentMethod: 'card',
-              paymentRef: paymentResult.transactionId,
-              confirmedBy: me.id,
-              confirmedAt: new Date(),
-            },
-          });
-        } catch (invoiceError: any) {
-          if (invoiceError.code === 'P2002') {
-            const altInvoiceNumber = `TUR-${id.toString().padStart(6, '0')}-${Date.now()}`;
-            try {
-              await prisma.invoice.create({
-                data: {
-                  invoiceNumber: altInvoiceNumber,
-                  userId: rideWithPayment.userId,
-                  rideId: id,
-                  dueDate: invoiceDueDate,
-                  paymentStatus: 'PAID',
-                  status: 1,
-                  paymentMethod: 'card',
-                  paymentRef: paymentResult.transactionId,
-                  confirmedBy: me.id,
-                  confirmedAt: new Date(),
-                },
-              });
-            } catch (altError: any) {
-              await prisma.ride.update({
-                where: { id },
-                data: {
-                  explanation: 'Invoice creation failed - Database error',
-                },
-              });
-              throw altError;
-            }
-          } else {
-            await prisma.ride.update({
-              where: { id },
-              data: {
-                explanation: 'Invoice creation failed - Duplicate invoice number',
-              },
-            });
-            throw invoiceError;
-          }
-        }
-
-        finalRideData = updatedRide;
+        updatedRide = completion.ride;
+        finalRideData = completion.ride;
         console.log('driver/bookings/update: ride delivered', { rideId: id, driverId: me.id });
       } catch (error: any) {
         console.error('driver/bookings/update: failed to complete delivered action', {

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requirePermission } from '@/lib/auth';
+import { confirmAdminPayment } from '@/lib/payment-confirmation';
 
 // =====================
 // Simple Rate Limiting System
@@ -116,82 +117,52 @@ export async function POST(
     // =====================
     let updatedInvoice;
     try {
-      updatedInvoice = await prisma.$transaction(async (tx) => {
-        // Enhanced validation: Check if invoice exists and is valid
-        const invoice = await tx.invoice.findUnique({
-          where: { id: invoiceId },
-          include: {
-            user: true,
-            ride: {
-              include: {
-                vehicleType: true
-              }
-            }
-          }
-        });
-
-        if (!invoice) {
-          throw new Error('Invoice not found');
-        }
-
-        if (invoice.paymentStatus === 'PAID') {
-          throw new Error('Invoice already paid');
-        }
-
-        if (invoice.status !== 1) {
-          throw new Error('Invoice is not active');
-        }
-
-        // Generate unique receipt number
-        const receiptNumber = `RCP-${invoice.invoiceNumber}-${Date.now()}`;
-        
-        // Generate payment reference
-        const paymentRef = `ADM-${me.id}-${Date.now()}`;
-
-        // Calculate payment amount (convert from DKK to proper format if needed)
-        const paymentAmount = invoice.ride?.price ? invoice.ride.price / 100 : 0;
-
-        // Update invoice with payment receipt information
-        const updatedInvoice = await tx.invoice.update({
-          where: { id: invoiceId },
-          data: {
-            paymentStatus: 'PAID',
-            updatedAt: new Date(),
-            // Use type assertion for new fields that Prisma client doesn't know yet
-            ...(true && {
-              paymentMethod: 'admin_confirmed',
-              paymentRef: paymentRef,
-              paymentDate: new Date(),
-              paymentAmount: paymentAmount,
-              paymentNotes: `Payment manually confirmed by admin ${(me as any).firstName} ${(me as any).lastName} (ID: ${me.id})`,
-              confirmedBy: me.id,
-              confirmedAt: new Date(),
-              receiptNumber: receiptNumber,
-            })
-          } as any,
-          include: {
-            user: true,
-            ride: {
-              include: {
-                vehicleType: true
-              }
-            },
-          },
-        });
-
-        // Update ride payment status to PAID
-        await tx.ride.update({
-          where: { id: invoice.rideId },
-          data: {
-            paymentStatus: 'PAID',
-            explanation: `Payment confirmed by admin - Receipt: ${receiptNumber}`,
-            status: 'CONFIRMED',
-            paymentMethod: 'admin_confirmed'
-          },
-        });
-
-        return updatedInvoice;
+      // الخدمة المركزية الموحدة: توثيق دفع تم التحقق منه فعلاً —
+      // لا تحصيل جديد، ولا تغيير للحالة التشغيلية للرحلة، ولا استبدال
+      // لوسيلة الدفع الأصلية، ومزامنة متسقة للفاتورة والرحلة والتسوية.
+      const result = await confirmAdminPayment({
+        admin: { id: me.id, firstName: (me as any).firstName, lastName: (me as any).lastName },
+        invoiceId,
       });
+
+      if (!result.ok) {
+        const statusMap: Record<string, number> = {
+          invoice_not_found: 404,
+          invalid_admin: 401,
+          invoice_or_ride_required: 400,
+        };
+        throw new Error(result.reason === 'invoice_not_found' ? 'Invoice not found' : result.reason || 'Confirmation failed');
+      }
+
+      updatedInvoice = await prisma.invoice.findUnique({
+        where: { id: invoiceId },
+        include: {
+          user: true,
+          ride: {
+            include: {
+              vehicleType: true
+            }
+          },
+        },
+      });
+
+      if (result.alreadyPaid) {
+        // نتيجة واضحة بلا آثار جانبية مكررة — توثيق فقط
+        await createAuditLog(
+          'admin_confirm_payment_already_paid',
+          me.id.toString(),
+          { action: 'confirm_payment', invoiceId, severity: 'low' },
+          clientIp,
+          request.headers.get('user-agent') || 'unknown'
+        );
+        return NextResponse.json({
+          success: true,
+          invoice: updatedInvoice,
+          alreadyPaid: true,
+          message: 'Payment was already confirmed',
+          remainingRequests: rateLimitResult.remaining
+        });
+      }
 
     } catch (transactionError) {
       await createAuditLog(
@@ -219,7 +190,7 @@ export async function POST(
         action: 'confirm_payment',
         invoiceId,
         invoiceNumber: (updatedInvoice as any).invoiceNumber,
-        amount: (updatedInvoice as any).ride?.price || 0,
+        amount: (updatedInvoice as any).paymentAmount ?? 0,
         userId: (updatedInvoice as any).userId,
         userEmail: (updatedInvoice as any).user?.email,
         receiptNumber: (updatedInvoice as any).receiptNumber,

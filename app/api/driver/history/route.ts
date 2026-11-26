@@ -59,6 +59,10 @@ export async function GET(req: NextRequest) {
         distanceKm: true,
         durationMin: true,
         price: true,
+        finalPriceOre: true,
+        priceDifferenceOre: true,
+        meterPriceStatus: true,
+        meterPriceDriver: true,
         status: true,
         paymentStatus: true,
         paymentMethod: true,
@@ -83,15 +87,23 @@ export async function GET(req: NextRequest) {
       },
     });
 
-    const totalRides = rides.length;
-    const totalAmount = rides.reduce((sum, ride) => sum + (ride.price || 0), 0);
+    // الملخص من الرحلات المنجزة فقط: الملغاة تظهر في القائمة بتفاصيل
+    // الإلغاء لكنها ليست إيراداً — لا تُجمع في الإجمالي إطلاقاً.
+    const completedRides = rides.filter((ride) => ride.status === 'COMPLETED');
+    const rideEarnings = (ride: any) => {
+      const ore = Number(ride?.finalPriceOre);
+      if (Number.isFinite(ore) && ore > 0) return ore / 100;
+      return Number(ride?.price) || 0;
+    };
+    const totalRides = completedRides.length;
+    const totalAmount = completedRides.reduce((sum, ride) => sum + rideEarnings(ride), 0);
 
     return NextResponse.json({
       ok: true,
       rides,
       summary: {
         totalRides,
-        totalAmount,
+        totalAmount: Math.round(totalAmount * 100) / 100,
         period: {
           start: start ? start.toISOString() : null,
           end: end ? end.toISOString() : null,

@@ -117,6 +117,9 @@ const RETRY_MAX = 3;
 const RETRY_DELAYS = [1000, 2000, 4000];
 
 async function waFetch(endpoint: string, body: Record<string, unknown>): Promise<boolean> {
+  // مفتاح إيقاف تشغيلي: يمنع أي اتصال حقيقي بـ Meta (اختبارات/مراحل تجريبية)
+  if (process.env.WHATSAPP_SENDING_ENABLED === '0') return false;
+
   const { phoneId, token } = getWACreds();
   if (!phoneId || !token) return false;
 

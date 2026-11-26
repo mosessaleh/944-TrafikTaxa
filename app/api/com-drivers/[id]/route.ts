@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { hashPassword, requireAdmin } from '@/lib/auth';
+import { hashPassword, requirePermission } from '@/lib/auth';
 import { validateRequestOrigin } from '@/lib/security-headers';
 import { encryptCPR, decryptCPR } from '@/lib/crypto';
 import { AuditLogger, AuditEvent } from '@/lib/audit-log';
@@ -29,7 +29,7 @@ const UpdateSchema = z.object({
 
 export async function PUT(req: Request, { params }: { params: { id: string } }) {
   try {
-    await requireAdmin();
+    await requirePermission('drivers.manage');
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(
@@ -102,14 +102,17 @@ export async function PUT(req: Request, { params }: { params: { id: string } }) 
       });
     }
 
-    // Decrypt CPR for response
-    let responseDriver = driver;
+    // Decrypt CPR for response (بلا أسرار: هاش كلمة المرور وتوكن إعادة التعيين ومفتاح API)
+    let responseDriver: any = { ...driver };
+    delete responseDriver.drPass;
+    delete responseDriver.resetToken;
+    delete responseDriver.apiKey;
     if (driver.cpr) {
       try {
-        responseDriver = { ...driver, cpr: decryptCPR(driver.cpr) };
+        responseDriver = { ...responseDriver, cpr: decryptCPR(driver.cpr) };
       } catch (error) {
         console.error(`Failed to decrypt CPR for driver ${id}:`, error);
-        responseDriver = { ...driver, cpr: 'DECRYPTION_ERROR' };
+        responseDriver = { ...responseDriver, cpr: 'DECRYPTION_ERROR' };
       }
     }
 
@@ -121,7 +124,7 @@ export async function PUT(req: Request, { params }: { params: { id: string } }) 
 
 export async function DELETE(req: Request, { params }: { params: { id: string } }) {
   try {
-    await requireAdmin();
+    await requirePermission('drivers.manage');
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(

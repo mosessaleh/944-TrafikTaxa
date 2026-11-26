@@ -126,6 +126,103 @@ async function geocode(addr:string): Promise<{ lat: number; lon: number }> {
 
 export type LocInput = { address?: string|null; lat?: number|null; lon?: number|null };
 
+// تفاوت أقصى (كم خط مستقيم) بين إحداثيات العميل وترميز العنوان الخادمي —
+// فوقه تُفحص الإحداثيات مقابل Google Geocoding (حكم أدق)، وإن بقيت
+// منحرفة يُعتمد ترميز الحكم للتسعير (منع خفض السعر بإحداثيات مزيفة).
+export const CLIENT_COORD_TOLERANCE_KM = 2;
+
+const googleGeoCache = new Map<string, { lat: number; lon: number; ts: number }>();
+const GOOGLE_GEO_CACHE_TTL_MS = 30 * 60 * 1000;
+
+async function googleGeocode(addr: string): Promise<{ lat: number; lon: number } | null> {
+  const apiKey = process.env.GOOGLE_MAPS_API_KEY;
+  if (!apiKey) return null;
+  const cached = googleGeoCache.get(addr);
+  if (cached && Date.now() - cached.ts < GOOGLE_GEO_CACHE_TTL_MS) {
+    return { lat: cached.lat, lon: cached.lon };
+  }
+  try {
+    const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(addr)}&region=dk&key=${apiKey}`;
+    const r = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) return null;
+    const j = await r.json();
+    const location = j?.results?.[0]?.geometry?.location;
+    if (!location || !Number.isFinite(location.lat) || !Number.isFinite(location.lng)) return null;
+    googleGeoCache.set(addr, { lat: location.lat, lon: location.lng, ts: Date.now() });
+    return { lat: location.lat, lon: location.lng };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * تحقق من صلاحية موقع نقطة (العميل قد يرسل إحداثيات مع عنوان نصي):
+ *   - بلا إحداثيات → ترميز العنوان الخادمي (Nominatim — السلوك القائم).
+ *   - إحداثيات متسقة مع العنوان (ضمن التفاوت) → إحداثيات العميل (الدبوس).
+ *   - إحداثيات بعيدة عن عنوان Nominatim → حكم Google Geocoding:
+ *       · متسقة مع Google → إحداثيات العميل (ترميز Nominatim غير دقيق).
+ *       · منحرفة عن Google أيضاً → إحداثيات Google (تجاهل الدبوس المزيف).
+ *   - تعذر Google → إحداثيات الترميز (فشل آمن لصالح المنع).
+ */
+export async function resolveVerifiedLocation(
+  input: LocInput
+): Promise<{ lat: number; lon: number; source: 'client' | 'geocoded' }> {
+  const hasClientCoords =
+    Number.isFinite(input.lat as any) && Number.isFinite(input.lon as any);
+  const address = (input.address || '').trim();
+
+  if (!address) {
+    if (hasClientCoords) {
+      return { lat: input.lat as number, lon: input.lon as number, source: 'client' };
+    }
+    throw new Error('Address required');
+  }
+
+  // الحقيقة المستقلة الأولى: ترميز العنوان على الخادم (Nominatim)
+  const geocoded = await geocode(address);
+
+  if (!hasClientCoords) {
+    return { lat: geocoded.lat, lon: geocoded.lon, source: 'geocoded' };
+  }
+
+  const { calculateDistance } = await import('@/lib/distance');
+  const deviationKm = calculateDistance(
+    geocoded.lat,
+    geocoded.lon,
+    input.lat as number,
+    input.lon as number
+  );
+
+  if (deviationKm <= CLIENT_COORD_TOLERANCE_KM) {
+    return { lat: input.lat as number, lon: input.lon as number, source: 'client' };
+  }
+
+  // انحراف عن Nominatim — قد يكون ترميزاً غير دقيق أو دبوساً مزيفاً:
+  // الحكم الأدق Google Geocoding.
+  const google = await googleGeocode(address);
+  if (google) {
+    const googleDeviationKm = calculateDistance(
+      google.lat,
+      google.lon,
+      input.lat as number,
+      input.lon as number
+    );
+    if (googleDeviationKm <= CLIENT_COORD_TOLERANCE_KM) {
+      // ترميز Nominatim كان غير دقيق — دبوس العميل صادق
+      return { lat: input.lat as number, lon: input.lon as number, source: 'client' };
+    }
+    console.warn(
+      `[Geo] Client coords deviated ${googleDeviationKm.toFixed(1)}km from Google geocode — using server geocode`
+    );
+    return { lat: google.lat, lon: google.lon, source: 'geocoded' };
+  }
+
+  console.warn(
+    `[Geo] Client coords deviated ${deviationKm.toFixed(1)}km from geocoded address — using server geocode`
+  );
+  return { lat: geocoded.lat, lon: geocoded.lon, source: 'geocoded' };
+}
+
 // Early/estimate trip distance: free OSRM engine first, Google only as a
 // resilience fallback when OSRM is unavailable.
 export async function safeEstimateDistance(a: LocInput, b: LocInput, departureTime?: Date){

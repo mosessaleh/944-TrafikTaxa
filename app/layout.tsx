@@ -5,7 +5,21 @@ import SiteNavbarServer from '@/components/site-navbar-server';
 import { RealtimeProvider } from '@/components/RealtimeProvider';
 import ErrorMonitoring from '@/components/ErrorMonitoring';
 
+function resolveMetadataBase(): URL {
+  const candidate =
+    process.env.PUBLIC_BASE_URL ||
+    process.env.APP_URL ||
+    process.env.NEXT_PUBLIC_BASE_URL ||
+    'http://localhost:3000';
+  try {
+    return new URL(candidate);
+  } catch {
+    return new URL('http://localhost:3000');
+  }
+}
+
 export const metadata: Metadata = {
+  metadataBase: resolveMetadataBase(),
   title: '944 Trafik',
   description: 'Taxi booking'
 };

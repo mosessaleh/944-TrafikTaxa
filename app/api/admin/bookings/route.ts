@@ -26,6 +26,14 @@ export async function GET(){
             title: true,
             key: true
           }
+        },
+        PriceDisputes: {
+          orderBy: { createdAt: 'desc' },
+          take: 1
+        },
+        PriceAdjustments: {
+          orderBy: { createdAt: 'desc' },
+          take: 5
         }
       },
       orderBy: { pickupTime: 'desc' },

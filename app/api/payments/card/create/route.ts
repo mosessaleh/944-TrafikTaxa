@@ -49,7 +49,19 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "Access denied" }, { status: 403 });
       }
 
-      amountDkk = booking.price;
+      // منع إنشاء تفويض جديد لاستحقاق مسدد أو لتفويض صالح قائم
+      if (booking.paymentStatus === 'PAID') {
+        return NextResponse.json({ error: "Booking already paid" }, { status: 409 });
+      }
+      if (booking.paymentStatus === 'AUTHORIZED' && booking.paymentRef) {
+        return NextResponse.json({ error: "Booking already has a valid authorization" }, { status: 409 });
+      }
+
+      // المبلغ المعتمد: السعر النهائي أولاً ثم التقدير
+      amountDkk =
+        typeof booking.finalPriceOre === "number" && booking.finalPriceOre >= 0
+          ? booking.finalPriceOre / 100
+          : Math.round(Number(booking.price || 0) * 100) / 100;
     } else if (invoiceId) {
       invoice = await prisma.invoice.findUnique({
         where: { id: invoiceId },
@@ -60,46 +72,113 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
       }
 
-      // Authorization: ensure current user owns the invoice or is admin
       if (invoice.userId !== me.id && (me.type !== 'user' || (me as any).role !== "ADMIN")) {
         return NextResponse.json({ error: "Access denied" }, { status: 403 });
       }
 
       booking = invoice.ride;
       if (!booking) {
-        return NextResponse.json(
-          { error: "Invoice has no associated ride" },
-          { status: 500 }
-        );
+        return NextResponse.json({ error: "Invoice has no associated ride" }, { status: 500 });
       }
 
-      // Prefer explicit invoice paymentAmount if set; otherwise use ride price
+      if (invoice.paymentStatus === 'PAID') {
+        return NextResponse.json({ error: "Invoice already paid" }, { status: 409 });
+      }
+      if (booking.paymentStatus === 'AUTHORIZED' && booking.paymentRef) {
+        return NextResponse.json({ error: "Booking already has a valid authorization" }, { status: 409 });
+      }
+
+      // مبلغ الفاتورة المعتمد هو مصدر المبلغ (وليس سعر الرحلة التقديري)
       amountDkk =
         typeof invoice.paymentAmount === "number" && invoice.paymentAmount > 0
           ? invoice.paymentAmount
-          : booking.price;
+          : typeof booking.finalPriceOre === "number" && booking.finalPriceOre >= 0
+            ? booking.finalPriceOre / 100
+            : Math.round(Number(booking.price || 0) * 100) / 100;
     } else {
-      // Should be unreachable due to schema refine, but guard anyway
       return NextResponse.json(
         { error: "bookingId or invoiceId must be provided" },
         { status: 400 }
       );
     }
 
-    // Build idempotency key based on user + booking/invoice
+    // Build idempotency key based on user + booking/invoice — ثابت عند
+    // إعادة المحاولة لنفس الطلب (لا تفويضات متعددة لنفس الاستحقاق)
     const idempotencyKeyParts = ["user", String(me.id)];
     if (booking?.id) idempotencyKeyParts.push("booking", String(booking.id));
     if (invoice?.id) idempotencyKeyParts.push("invoice", String(invoice.id));
     const idempotencyKey = idempotencyKeyParts.join(":");
 
-    // Create Stripe PaymentIntent using trusted server-side amount and linkage metadata
+    // إعادة محاولة شرعية لطلب سابق: إن وُجد ربط معلق بنفس الاستحقاق نُعيد
+    // نفس العملية (نفس المفتاح الثابت) بدل إنشاء تفويض ثانٍ.
+    const existingPendingBinding = await (prisma as any).cardPayment.findFirst({
+      where: {
+        rideId: booking?.id ?? null,
+        invoiceId: invoice?.id ?? null,
+        status: 'pending',
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (existingPendingBinding?.paymentIntentId) {
+      try {
+        const { retrievePaymentIntent } = await import("@/lib/stripe");
+        const existingIntent = await retrievePaymentIntent(existingPendingBinding.paymentIntentId);
+        return NextResponse.json({
+          ok: true,
+          clientSecret: existingIntent.client_secret,
+          paymentIntentId: existingIntent.id,
+          reused: true,
+        });
+      } catch {
+        // العملية القديمة لم تعد صالحة — نتابع إنشاء تفويض جديد
+      }
+    }
+
+    // Create Stripe PaymentIntent — Manual Capture: حجز المبلغ فقط عند الحجز
+    // (التحصيل بعد اكتمال الرحلة عبر عامل التسوية).
     const paymentIntent = await createPaymentIntent(amountDkk, "dkk", {
       userId: me.id.toString(),
       bookingId: booking ? booking.id.toString() : "",
       invoiceId: invoice ? invoice.id.toString() : "",
       userEmail: (me as any).email || "",
       expectedAmountDkk: amountDkk.toFixed(2),
-    }, idempotencyKey);
+    }, idempotencyKey, { captureMethod: 'manual' });
+
+    // الربط الموثوق إلزامي: فشل حفظه يعني عدم إرجاع clientSecret للعميل
+    // (إلا إذا كان فشل التكرار P2002 بمعنى أن الربط موجود مسبقاً — نفس
+    // العملية بنفس المفتاح الثابت).
+    try {
+      await (prisma as any).cardPayment.create({
+        data: {
+          paymentIntentId: paymentIntent.id,
+          userId: me.id.toString(),
+          amountDkk,
+          status: "pending",
+          rideId: booking?.id ?? null,
+          invoiceId: invoice?.id ?? null,
+        },
+      });
+    } catch (bindError: any) {
+      if (bindError?.code === 'P2002') {
+        // الربط موجود (إعادة محاولة بنفس المفتاح) — نفس العملية آمنة
+        return NextResponse.json({
+          ok: true,
+          clientSecret: paymentIntent.client_secret,
+          paymentIntentId: paymentIntent.id,
+        });
+      }
+      // لا نترك تفويضاً غير مرتبط: نلغي العملية لدى Stripe (best-effort)
+      console.error("card/create: failed to persist payment binding", bindError?.message);
+      try {
+        const { releaseAuthorization } = await import("@/lib/stripe");
+        await releaseAuthorization(paymentIntent.id);
+      } catch {}
+      return NextResponse.json(
+        { error: "Failed to register payment — please retry" },
+        { status: 500 }
+      );
+    }
 
     return NextResponse.json({
       ok: true,

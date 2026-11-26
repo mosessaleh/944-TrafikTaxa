@@ -190,6 +190,9 @@ model CompanyNews {
 
 model Ride {
   id             Int        @id @default(autoincrement())
+  RideSettlement RideSettlement?
+  PriceDisputes  PriceDispute[]
+  PriceAdjustments PriceAdjustment[]
   user           User       @relation(fields: [userId], references: [id])
   userId         Int
   riderName      String
@@ -222,8 +225,18 @@ model Ride {
   // Meter price confirmation fields
   meterPriceDriver      Float?
   meterPriceRider       Float?
-  meterPriceStatus      String?   // PENDING | CONFIRMED | DISPUTED
+  meterPriceStatus      String?   // PENDING | CONFIRMED | DISPUTED | NO_RESPONSE
   meterPriceConfirmedAt DateTime?
+
+  // ===== السعر النهائي المعتمد (فصل ثلاث قيم: المقدر / السائق / النهائي) =====
+  // لا تُستبدل هذه القيم: price (المقدر)، meterPriceDriver (السائق)،
+  // finalPrice/finalPriceOre (المعتمد) — والفرق الموقع محفوظ دائماً.
+  finalPrice         Float?     // السعر النهائي المعتمد (DKK بدقة عشرية)
+  finalPriceOre      Int?       // السعر النهائي المعتمد بالـøre (دقة كاملة)
+  priceDifferenceOre Int?       // الفرق الموقع: driverOre - estimatedOre
+  meterPriceDecision String?    // APPROVED | DISPUTED | NO_RESPONSE
+  meterPriceDecidedAt DateTime?
+  cashReceivedOre    Int?       // المبلغ النقدي الذي أكد السائق استلامه فعلياً (øre)
   customerRating Int?
   customerReview String?
   customerRatedAt DateTime?
@@ -231,6 +244,10 @@ model Ride {
   // Cancellation fields
   cancellationReason String?
   canceledBy         String? // 'driver' or 'user'
+  // رسوم الإلغاء المحسوبة عند المطالبة الذرية (øre) — تُقرأ من كل مسارات
+  // التسوية المتأخرة (Webhook/تأكيد متأخر) لضمان استرداد موحد للمبلغ
+  // (السعر − الرسوم) بغض النظر عن ترتيب وصول الأحداث.
+  cancellationFeeOre Int?
 
   // Payment reference for external payment processors (Stripe Payment Intent ID, etc.)
   paymentRef     String?
@@ -252,6 +269,10 @@ model Ride {
   openToAll      Boolean    @default(false) // When no driver is found, expose the ride to all drivers in upcoming trips
   chainFromRideId Int?      // Previous ride this ride is chained after (driver was finishing it)
   queuedAt       DateTime?  // When the ride was queued to a busy driver
+
+  // مصدر إنشاء الحجز: app (تطبيق العملاء/الموقع) أو whatsapp — يُستخدم لضبط
+  // مشاركة موقع العميل الحي: لا يُشارك موقع عميل حجز واتسآب إطلاقاً.
+  bookingSource   String     @default("app")
 
   vehicleType   VehicleType @relation(fields: [vehicleTypeId], references: [id])
   vehicleTypeId Int
@@ -315,14 +336,19 @@ model CryptoPayment {
 
 // === Added by assistant (card payments) ===
 model CardPayment {
-  id        String   @id @default(cuid())
-  userId    String?
-  amountDkk Float
-  status    String   @default("paid") // paid, refunded, failed
-  createdAt DateTime @default(now())
-}
+  id              String   @id @default(cuid())
+  userId          String?
+  amountDkk       Float
+  status          String   @default("paid") // pending, paid, refunded, failed
+  // الربط الموثوق: معرف العملية المالية الوحيد — يمنع إعادة استخدام
+  // PaymentIntent لتسوية استحقاق مالي آخر أو إنشاء سجلي دفع لنفس العملية.
+  paymentIntentId String?  @unique
+  rideId          Int?
+  invoiceId       Int?
+  createdAt       DateTime @default(now())
 
-// === Added by assistant (PayPal payments) ===
+  @@index([rideId])
+}// === Added by assistant (PayPal payments) ===
 model PayPalPayment {
   id            String   @id @default(cuid())
   userId        String?
@@ -445,8 +471,105 @@ model CancellationDispute {
   @@index([createdAt])
   @@index([status, createdAt])
 }
+// === Ride Settlement Model (Transactional Outbox) ===
+// مهمة تسوية مالية دائمة تُسجَّل ضمن معاملة إكمال الرحلة نفسها:
+//   - PENDING    → بانتظار المعالجة
+//   - PROCESSING → قيد المعالجة (مع استعادة المهام المتوقفة بعد Lease)
+//   - PAID       → التسوية اكتملت (تحصيل/فاتورة/نقد)
+//   - FAILED     → فشل قابل لإعادة المحاولة (nextRetryAt) أو نهائي (بلا nextRetryAt)
+//   - CANCELED   → إغلاق إداري دون تحصيل (closedByAdmin + سبب موثق)
+// settlementKey مفتاح Idempotency ثابت لكل عملية مالية (لا يُنشأ مفتاح جديد عند الإعادة).
+model RideSettlement {
+  id                 Int       @id @default(autoincrement())
+  rideId             Int       @unique
+  status             String    @default("PENDING")
+  settlementKey      String    @unique
+  invoiceNumberPref  String?   // تفضيل ترقيم فاتورة قديم (TUR-xxxxxx)
+  attempts           Int       @default(0)
+  lastError          String?
+  nextRetryAt        DateTime?
+  startedAt          DateTime?
+  completedAt        DateTime?
+  completedByAdminId Int?      // ADMIN_COMPLETE: معرف المدير الذي أكمل الرحلة
+  adminNote          String?
+  closedByAdmin      Boolean   @default(false)
+  closedByAdminId    Int?
+  closeReason        String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  ride Ride @relation(fields: [rideId], references: [id])
+
+  @@index([status, nextRetryAt])
+}
+
+// === Price Dispute Model (قضية مراجعة إدارية لسعر العداد النقدي) ===
+// تُنشأ عند اعتراض العميل (DISPUTED) أو عدم استجابته (NO_RESPONSE) —
+// تحفظ المقارنة الكاملة: السعر المقدر، سعر السائق، سعر العميل، والفرق،
+// وتصل إلى لوحة الإدارة للمراجعة والحل الموثق.
+model PriceDispute {
+  id                Int       @id @default(autoincrement())
+  rideId            Int
+  userId            Int
+  driverId          Int?
+  estimatedPriceOre Int
+  driverPriceOre    Int
+  customerPriceOre  Int?
+  finalPriceOre     Int?
+  differenceOre     Int
+  decision          String    @default("DISPUTED") // DISPUTED | NO_RESPONSE | RESOLVED
+  customerReply     String?   // DISPUTED | NO_RESPONSE
+  adminNotes        String?
+  resolvedById      Int?
+  resolvedAt        DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  ride Ride @relation(fields: [rideId], references: [id])
+
+  // قضية سعر واحدة نشطة لكل رحلة (منع تكرار القضايا بالسباق) —
+  // سجل القرارات والتصحيحات يُحفظ في حقول القضية وPriceAdjustment.
+  @@unique([rideId])
+  @@index([decision])
+  @@index([rideId])
+  @@index([createdAt])
+}
+
+// === Price Adjustment Model (سجل تصحيحات الأسعار الإدارية) ===
+// يُنشأ عند تصحيح سعر رحلة بعد صدور فاتورة مدفوعة أو قرار نهائي:
+//   kind=CREDIT     → خفض السعر: الفرق مستحق استرداداً (لا Refund تلقائي)
+//   kind=ADDITIONAL → رفع السعر: الفرق غير مدفوع (لا تحصيل تلقائي)
+// يحفظ السابق والجديد والفرق وسبب التصحيح وهوية المدير — دون مسح أي
+// سجل محاسبي سابق (الفاتورة المدفوعة لا تُعدل).
+model PriceAdjustment {
+  id                Int       @id @default(autoincrement())
+  rideId            Int
+  invoiceId         Int?
+  disputeId         Int?
+  previousAmountOre Int
+  newAmountOre      Int
+  differenceOre     Int
+  kind              String    // CREDIT | ADDITIONAL
+  status            String    @default("OPEN") // PENDING_REFUND | PENDING_CHARGE | SETTLED | WAIVED
+  reason            String?
+  adminId           Int?
+  // تسوية يدوية موثقة (تسجيل فقط — لا تنفيذ مالي تلقائي):
+  settlementMethod  String?   // cash | bank_transfer | waived | other
+  settlementRef     String?
+  settledById       Int?
+  settledAt         DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  ride Ride @relation(fields: [rideId], references: [id])
+
+  @@index([rideId])
+  @@index([status])
+  @@index([kind])
+}
 
 // === Invoice Model ===
+
 model Invoice {
   id            Int      @id @default(autoincrement())
   invoiceNumber String   @unique

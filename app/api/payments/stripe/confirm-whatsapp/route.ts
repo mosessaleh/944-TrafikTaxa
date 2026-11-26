@@ -1,8 +1,45 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { verify } from 'jsonwebtoken';
 import { retrieveCheckoutSession } from '@/lib/stripe';
+import { confirmWhatsAppCheckout } from '@/lib/stripe-webhook-events';
+import { getUserFromCookie, getAuthSecret } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { sendWAButtons } from '@/lib/wa-client';
-import { MSG, CANCEL_BUTTON_LABEL } from '@/lib/wa-messages';
+
+/**
+ * مصادقة طلب تأكيد الدفع — لا تأكيد مجهول المصدر:
+ *   - توكن wa_payment مقيد النطاق ومربوط بالحجز نفسه (bookingId claim)، أو
+ *   - جلسة مستخدم مسجلة يملك الحجز نفسه.
+ */
+async function authorizeConfirmCaller(request: NextRequest, bookingId: number): Promise<boolean> {
+  const authHeader = request.headers.get('authorization') || '';
+  if (authHeader.startsWith('Bearer ')) {
+    try {
+      const decoded = verify(authHeader.substring(7), getAuthSecret(), {
+        algorithms: ['HS256'],
+      }) as any;
+      if (
+        decoded?.type === 'user' &&
+        decoded?.scope === 'wa_payment' &&
+        Number(decoded?.bookingId) === bookingId
+      ) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  const cookieUser = await getUserFromCookie();
+  if (cookieUser?.type === 'user') {
+    const booking = await (prisma as any).ride.findUnique({
+      where: { id: bookingId },
+      select: { userId: true },
+    });
+    return booking?.userId === cookieUser.id;
+  }
+  return false;
+}
 
 // Confirms a WhatsApp card payment from the browser success page.
 // This is a fallback for the Stripe webhook: if the webhook is delayed or
@@ -18,18 +55,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
     }
 
-    const booking = await (prisma as any).ride.findUnique({
-      where: { id: bookingId },
-      select: { id: true, status: true, price: true, userId: true, paymentStatus: true },
-    });
-
-    if (!booking) {
-      return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
-    }
-
-    // Idempotency: if already paid, nothing more to do.
-    if (booking.paymentStatus === 'PAID') {
-      return NextResponse.json({ ok: true, alreadyPaid: true });
+    // المصادقة قبل أي معالجة — توكن الدفع المرتبط بالحجز أو جلسة المالك
+    if (!(await authorizeConfirmCaller(request, bookingId))) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
     let session: any;
@@ -40,59 +68,22 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid session' }, { status: 400 });
     }
 
-    // The session must belong to this booking.
-    if (String(session?.metadata?.bookingId) !== String(bookingId)) {
-      console.error(`[WA Confirm] Session ${sessionId} does not match booking ${bookingId}`);
-      return NextResponse.json({ error: 'Session does not match booking' }, { status: 400 });
-    }
+    // المعالجة الموحدة: حجز ملغى يُعالَج ماله المتأخر (استرداد/إلغاء تفويض)
+    // بلا تفعيل، وكل التحديثات شرطية ذرية — بلا استبدال مرجع أحدث.
+    const result = await confirmWhatsAppCheckout(bookingId, session);
 
-    if (session.payment_status !== 'paid') {
+    if (result.status !== 200 || !result.ok) {
       return NextResponse.json(
-        { ok: false, paymentStatus: session.payment_status },
-        { status: 402 }
+        { ok: false, error: result.error, paymentStatus: result.paymentStatus },
+        { status: result.status }
       );
     }
 
-    if (session.currency !== 'dkk') {
-      console.error(`[WA Confirm] Booking #${bookingId}: unexpected currency ${session.currency}`);
-      return NextResponse.json({ error: 'Unexpected currency' }, { status: 400 });
-    }
-
-    // Never trust the checkout amount without cross-checking the DB price.
-    const expectedAmountOre = Math.round(Number(booking.price) * 100);
-    const paidAmountOre = Number(session.amount_total);
-    if (!Number.isFinite(paidAmountOre) || paidAmountOre !== expectedAmountOre) {
-      console.error(
-        `[WA Confirm] Booking #${bookingId}: amount mismatch (expected ${expectedAmountOre} øre, paid ${paidAmountOre} øre)`
-      );
-      return NextResponse.json({ error: 'Payment amount mismatch' }, { status: 400 });
-    }
-
-    await (prisma as any).ride.update({
-      where: { id: bookingId },
-      data: {
-        status: 'CONFIRMED',
-        paymentStatus: 'PAID',
-        paymentMethod: 'card',
-        paymentRef: sessionId,
-        explanation: 'Paid via WhatsApp - Stripe checkout',
-      },
+    return NextResponse.json({
+      ok: true,
+      alreadyPaid: result.alreadyPaid,
+      authorized: result.authorized,
     });
-
-    // Notify the customer on WhatsApp.
-    const userPhone = session?.metadata?.userPhone;
-    if (userPhone) {
-      sendWAButtons(userPhone, MSG.paymentConfirmed.en(bookingId), [
-        { id: `cancel_ride_${bookingId}`, title: CANCEL_BUTTON_LABEL.en }
-      ]).catch(() => {});
-    }
-
-    // Trigger driver assignment.
-    if ((global as any).checkForNewRides) {
-      (global as any).checkForNewRides();
-    }
-
-    return NextResponse.json({ ok: true });
   } catch (error) {
     console.error('[WA Confirm] Error:', error);
     return NextResponse.json({ error: 'Internal error' }, { status: 500 });

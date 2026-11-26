@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 import { getUserFromCookie } from '@/lib/auth';
-import { getAdminPath } from '@/lib/admin-route';
+import { resolveAdminTargetPath } from '@/lib/admin-route';
 import { isStaffRole } from '@/lib/permissions';
 
 type AdminAccessPageProps = {
@@ -23,5 +23,5 @@ export default async function AdminAccessPage({ searchParams }: AdminAccessPageP
     redirect('/login');
   }
 
-  redirect(getAdminPath(normalizeNextPath(searchParams?.next)));
+  redirect(resolveAdminTargetPath(normalizeNextPath(searchParams?.next)));
 }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { resolveRideAccess } from '@/lib/ride-access';
 
 export async function GET(req: NextRequest, { params }: { params: { id: string } }) {
   try {
@@ -12,15 +13,6 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
     const ride = await prisma.ride.findUnique({
       where: { id: rideId },
       include: {
-        user: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            phone: true,
-            email: true,
-          }
-        },
         vehicleType: {
           select: {
             id: true,
@@ -35,9 +27,46 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
       return NextResponse.json({ ok: false, error: 'Ride not found' }, { status: 404 });
     }
 
+    // التحقق من الهوية والملكية/الصلاحية قبل كشف أي تفاصيل
+    const access = await resolveRideAccess(req as any, ride);
+    if (!access.ok) {
+      if (access.status === 401) {
+        return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+      }
+      return NextResponse.json({ ok: false, error: 'Forbidden' }, { status: 403 });
+    }
+
+    // بيانات المستخدم الحساسة (هاتف/بريد) تظهر فقط للمالك أو للطاقم الإداري.
+    // السائق المسند لا يرى أكثر من الاسم.
+    let user: any = null;
+    if (access.actor === 'user') {
+      user = await prisma.user.findUnique({
+        where: { id: ride.userId },
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          phone: true,
+          email: true,
+        }
+      });
+    } else {
+      user = await prisma.user.findUnique({
+        where: { id: ride.userId },
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+        }
+      });
+    }
+
     return NextResponse.json({
       ok: true,
-      ride
+      ride: {
+        ...ride,
+        user,
+      }
     });
 
   } catch (e: any) {

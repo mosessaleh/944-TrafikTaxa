@@ -128,7 +128,7 @@ export default function BookClient(){
   const [when, setWhen] = useState(() => normalizeScheduledLocalInput());
 
   // Quote state
-  const [quote, setQuote] = useState<{price:number; distanceKm:number; durationMin:number; originalPrice?:number; discountAmount?:number; basePrice?:number; trafficSurcharge?:number}|null>(null);
+  const [quote, setQuote] = useState<{price:number; distanceKm:number; durationMin:number; originalPrice?:number; discountAmount?:number; basePrice?:number; trafficSurcharge?:number; quoteToken?:string}|null>(null);
   const [qErr, setQErr] = useState<string|null>(null);
   const [qLoading, setQLoading] = useState(false);
   const qTimer = useRef<any>(null);
@@ -643,7 +643,8 @@ export default function BookClient(){
           originalPrice: j.originalPrice,
           discountAmount: j.discountAmount,
           basePrice: j.basePrice,
-          trafficSurcharge: j.trafficSurcharge || 0
+          trafficSurcharge: j.trafficSurcharge || 0,
+          quoteToken: j.quoteToken || undefined
         });
       }catch(e:any){
         setQuote(null);
@@ -969,7 +970,9 @@ export default function BookClient(){
               return normalized.toISOString();
             })()
           : new Date(Date.now() + 5 * 60 * 1000).toISOString(), // 5 minutes from now
-        longWaitAccepted: longWaitWarning.show ? longWaitAccepted : undefined
+        longWaitAccepted: longWaitWarning.show ? longWaitAccepted : undefined,
+        // قفل السعر: توكن العرض الموقّع — الحجز خلال الصلاحية يعتمده بلا إعادة حساب
+        quoteToken: quote?.quoteToken || undefined
         // paymentMethod will be selected on payment page
       };
 

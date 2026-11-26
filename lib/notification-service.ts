@@ -306,6 +306,9 @@ export async function sendPushToUser(
   body: string,
   data?: any
 ) {
+  // مفتاح إيقاف تشغيلي: يمنع أي إشعار دفع حقيقي (اختبارات/مراحل تجريبية)
+  if (process.env.EXPO_SENDING_ENABLED === '0') return;
+
   const user = await prismaAny.user.findUnique({
     where: { id: userId },
     select: { pushToken: true },
@@ -324,6 +327,9 @@ export async function sendPushToDriver(
   body: string,
   data?: any
 ) {
+  // مفتاح إيقاف تشغيلي: يمنع أي إشعار دفع حقيقي (اختبارات/مراحل تجريبية)
+  if (process.env.EXPO_SENDING_ENABLED === '0') return;
+
   const driver = await prismaAny.comDriver.findUnique({
     where: { id: driverId },
     select: { expoPushToken: true },

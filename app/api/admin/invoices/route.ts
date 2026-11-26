@@ -3,6 +3,7 @@ import { prisma } from '@/lib/db';
 import { requirePermission } from '@/lib/auth';
 import { sendPaymentReminderEmail, sendLateFeeNotificationEmail } from '@/lib/mail';
 import { normalizeLang } from '@/lib/lang';
+import { confirmAdminPayment } from '@/lib/payment-confirmation';
 
 interface InvoiceWithUser {
   id: number;
@@ -156,17 +157,25 @@ export async function POST(request: NextRequest) {
     }
 
     switch (action) {
-      case 'confirm_payment':
-        await prisma.invoice.update({
-          where: { id: parseInt(invoiceId) },
-          data: {
-            paymentStatus: 'PAID',
-            paymentDate: new Date(),
-            confirmedBy: me.id,
-            confirmedAt: new Date(),
-          }
+      case 'confirm_payment': {
+        // الخدمة المركزية الموحدة (بلا تغيير للحالة التشغيلية وبلا تحصيل جديد)
+        const result = await confirmAdminPayment({
+          admin: { id: me.id },
+          invoiceId: parseInt(invoiceId),
         });
+
+        if (!result.ok) {
+          return NextResponse.json(
+            { error: result.reason === 'invoice_not_found' ? 'Invoice not found' : result.reason },
+            { status: result.status || 500 }
+          );
+        }
+
+        if (result.alreadyPaid) {
+          return NextResponse.json({ success: true, alreadyPaid: true, message: 'Payment was already confirmed' });
+        }
         return NextResponse.json({ success: true, message: 'Payment confirmed' });
+      }
 
       case 'send_reminder':
         // Send payment reminder email in the customer's language

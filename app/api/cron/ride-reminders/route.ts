@@ -4,8 +4,16 @@ import { sendWAText, sendWATemplate } from '@/lib/wa-client';
 import { logWAError } from '@/lib/wa-logger';
 import { normalizeLang } from '@/lib/lang';
 import { waRideReminder } from '@/lib/customer-i18n';
+import { isInternalApiKeyValid } from '@/lib/internal-api';
 
-export async function GET() {
+export async function GET(request: Request) {
+  // إرسال رسائل WhatsApp حقيقية: المسار محمي بمصادقة داخلية فقط
+  // (المجدول الداخلي في server.js يقوم بالعمل نفسه دون HTTP).
+  const providedKey = request.headers.get('x-internal-api-key');
+  if (!isInternalApiKeyValid(providedKey)) {
+    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+  }
+
   try {
     const now = new Date();
     const windowStart = new Date(now.getTime() + 14 * 60 * 1000);

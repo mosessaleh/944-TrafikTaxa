@@ -307,6 +307,12 @@ export async function POST(req: Request){
         create: coreSettingsData
       });
 
+      // إبطال كاش الأسعار فوراً — لا أسعار قديمة بعد تعديل الخصم/الحد الأدنى
+      try {
+        const { CacheManager } = await import('@/lib/cache');
+        CacheManager.clearPriceCache();
+      } catch {}
+
       // SAFE: uses ? parameterized values, no user-input concatenation
       await prisma.$executeRawUnsafe(
         'UPDATE `Settings` SET `allowImmediateBooking` = ?, `allowScheduledBooking` = ? WHERE `id` = 1',

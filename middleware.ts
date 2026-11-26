@@ -135,7 +135,9 @@ export async function middleware(req: NextRequest) {
   if (sensitiveEndpoints.some(endpoint => pathname.startsWith(endpoint))) {
     try {
       const clientKey = clientIpKey(req);
-      await limitOrThrow(clientKey, { points: 5, durationSec: 300 }); // 5 requests per 5 minutes
+      const matchedEndpoint = sensitiveEndpoints.find(endpoint => pathname.startsWith(endpoint)) || 'auth';
+      // دلو مستقل لكل نقطة (بخلاف دلو مشترك يسمح بحجب متبادل وتخمين أوسع)
+      await limitOrThrow(`auth-rl:${matchedEndpoint}:${clientKey}`, { points: 5, durationSec: 300 }); // 5 requests per 5 minutes
     } catch (error: any) {
       if (error.status === 429) {
         const retryRes = NextResponse.json(
@@ -162,7 +164,27 @@ export async function middleware(req: NextRequest) {
   if (driverOperationalEndpoints.some(endpoint => pathname.startsWith(endpoint))) {
     try {
       const clientKey = clientIpKey(req);
-      await limitOrThrow(`driver-op:${clientKey}`, { points: 300, durationSec: 60 }); // 300 req/min for mobile app location updates + status checks
+      // مفتاح لكل سائق (من توكنه) بدل IP مشترك: كل أجهزة التطوير/المحاكاة
+      // خلف نفس عنوان IP المحلي كانت تشارك دلو 300/دقيقة واحداً فتُحجب
+      // جميعها بتطبيق واحد فقط.
+      const auth = req.headers.get('authorization') || '';
+      let driverKey = 'anon';
+      if (auth.startsWith('Bearer ')) {
+        try {
+          const payloadPart = auth.slice(7).split('.')[1];
+          if (payloadPart) {
+            const decoded = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'));
+            const id = Number(decoded?.driverId ?? decoded?.id);
+            if (Number.isFinite(id) && id > 0) driverKey = `d${id}`;
+          }
+        } catch {
+          // توكن غير قابل للفك — يُعامل كمجهول
+        }
+      }
+      // حد لكل سائق (النقاط نفسها — لكن لا تتشاركها التطبيقات المختلفة)
+      await limitOrThrow(`driver-op:${driverKey}`, { points: 300, durationSec: 60 });
+      // احتياط عام أعلى لكل IP ضد من يدور معرّفات بلا توكن حقيقي
+      await limitOrThrow(`driver-op-shared:${clientKey}`, { points: 600, durationSec: 60 });
     } catch (error: any) {
       if (error.status === 429) {
         const retryRes = NextResponse.json(
@@ -232,19 +254,23 @@ export async function middleware(req: NextRequest) {
   res.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.headers.set('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
 
-  // TODO: Remove 'unsafe-inline' from script-src and style-src in production
-  // Requires refactoring all inline styles/scripts to use nonces or external files
-
   // Enhanced CSP with nonce-based policies
   const isDev = process.env.NODE_ENV === 'development';
   const csp = [
     "default-src 'self'",
     "img-src 'self' data: https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com https://*.stripe.com https://*.paypal.com https://maps.gstatic.com https://maps.googleapis.com",
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-    // Allow inline/eval for Next dev tooling; includes ws: for HMR + Stripe + Google Analytics + Google Maps
+    // التطوير: أنماط inline مسموحة لأدوات Next؛ الإنتاج: صارمة بلا unsafe-inline
+    // (حُوِّلت كل أنماط inline في المكونات إلى SVG/فئات Tailwind). الاستثناء
+    // الوحيد: هاش قيمة style="color:transparent" التي يحقنها next/image
+    // إجبارياً على كل صوره — غير قابل للإزالة وعديم الأثر الأمني.
+    ...(isDev
+      ? [`style-src 'self' 'unsafe-inline' https://fonts.googleapis.com`]
+      : [`style-src 'self' 'nonce-${nonce}' 'unsafe-hashes' 'sha256-zlqnbDt84zf1iSefLU/ImC54isoprH/MRiVZGskwexk=' https://fonts.googleapis.com`]),
+    // التطوير: يبقى inline/eval لأدوات Next؛ الإنتاج: CSP صارمة بلا unsafe-inline
+    // (Next 14.2 يمرر الـnonce تلقائياً لسكربتاته المضمنة)
     ...(isDev
       ? [`script-src 'self' 'unsafe-inline' 'unsafe-eval' 'nonce-${nonce}' https://js.stripe.com https://www.paypal.com https://www.paypalobjects.com https://www.googletagmanager.com https://maps.googleapis.com`]
-      : [`script-src 'self' 'unsafe-inline' 'nonce-${nonce}' https://js.stripe.com https://www.paypal.com https://www.paypalobjects.com https://www.googletagmanager.com https://maps.googleapis.com`]),
+      : [`script-src 'self' 'nonce-${nonce}' https://js.stripe.com https://www.paypal.com https://www.paypalobjects.com https://www.googletagmanager.com https://maps.googleapis.com`]),
     "connect-src 'self' https://nominatim.openstreetmap.org https://router.project-osrm.org https://api.stripe.com https://api.paypal.com https://maps.googleapis.com" +
       (isDev ? " ws:" : ""),
     "frame-src 'self' https://js.stripe.com https://hooks.stripe.com https://www.paypal.com",
@@ -260,9 +286,10 @@ export async function middleware(req: NextRequest) {
   // Additional security headers
   res.headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
 
-  // Only enable COEP/COOP/CORP on trusted origins (production)
+  // Only enable COOP/CORP on trusted origins (production).
+  // ملاحظة: COEP require-corp أُزيل — كان يحظر الموارد الخارجية التي لا ترسل
+  // CORP (js.stripe.com وpaypal وخرائط...) ويكسر المدفوعات في الإنتاج.
   if (process.env.NODE_ENV === 'production') {
-    res.headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
     res.headers.set('Cross-Origin-Opener-Policy', 'same-origin');
     res.headers.set('Cross-Origin-Resource-Policy', 'same-origin');
   }

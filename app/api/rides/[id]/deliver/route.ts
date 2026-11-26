@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
+import { requireDriverByJWT } from '@/lib/auth';
 import { flushDriverLocationNow, invalidateRideContextCache } from '@/lib/location-flush';
+import { completeRide } from '@/lib/ride-completion';
 
 export async function POST(req: NextRequest, { params }: { params: { id: string } }) {
   try {
@@ -9,50 +11,68 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
       return NextResponse.json({ ok: false, error: 'Invalid ride ID' }, { status: 400 });
     }
 
-    // Get the ride to find the driver
-    const ride = await prisma.ride.findUnique({
-      where: { id: rideId },
-      select: { driverId: true, status: true }
-    });
-
-    if (!ride) {
-      return NextResponse.json({ ok: false, error: 'Ride not found' }, { status: 404 });
+    // مصادقة حقيقية: سائق بجلسة صالحة فقط
+    let driver;
+    try {
+      driver = await requireDriverByJWT(req as any);
+    } catch (authError: any) {
+      return NextResponse.json(
+        { ok: false, error: 'Authentication failed' },
+        { status: authError?.status || 401 }
+      );
     }
 
-    if (!ride.driverId) {
-      return NextResponse.json({ ok: false, error: 'No driver assigned to this ride' }, { status: 400 });
+    // الخدمة المركزية الموحدة: إكمال تشغيلي ذري + مهمة تسوية Outbox —
+    // التحصيل والفاتورة ينفذان لاحقاً بصورة مستقلة (ride-settlement).
+    const result = await completeRide({
+      rideId,
+      driver: { id: driver.id },
+    });
+
+    if (!result.ok) {
+      const statusMap: Record<string, number> = {
+        invalid_ride: 400,
+        invalid_driver: 401,
+        not_found: 404,
+        not_assigned: 403,
+        concurrent_state_change: 409,
+        internal_error: 500,
+      };
+      const httpStatus = result.reason.startsWith('invalid_transition_from_') ? 409 : statusMap[result.reason] || 500;
+      return NextResponse.json({ ok: false, error: result.reason }, { status: httpStatus });
     }
-
-    // Update the ride status to COMPLETED
-    const updatedRide = await prisma.ride.update({
-      where: { id: rideId },
-      data: {
-        status: 'COMPLETED',
-        droppedAt: new Date()
-      },
-    });
-
-    // Update the driver to clear current ride
-    await prisma.comDriver.update({
-      where: { id: ride.driverId },
-      data: {
-        currentRideId: null,
-        isBusy: false
-      },
-    });
 
     // حدث مهم (انتهاء الرحلة): حفظ فوري لآخر موقع حي للسائق
     invalidateRideContextCache(rideId);
-    await flushDriverLocationNow(ride.driverId);
+    await flushDriverLocationNow(driver.id);
+
+    // أحداث Socket.IO متسقة مع مسارات الحالة الأخرى
+    const io = (global as any).io;
+    if (io) {
+      io.to(`driver_${driver.id}`).emit('ride-update', {
+        rideId,
+        status: 'COMPLETED',
+        timestamp: new Date().toISOString(),
+      });
+      io.to(`booking_${rideId}`).emit('bookingUpdate', {
+        bookingId: rideId,
+        status: 'COMPLETED',
+        timestamp: new Date().toISOString(),
+      });
+      if (result.queuedRideId) {
+        io.to(`driver_${driver.id}`).emit('rideAccepted', { rideId: result.queuedRideId });
+      }
+    }
 
     return NextResponse.json({
       ok: true,
       message: 'Ride delivered successfully',
-      ride: { id: updatedRide.id, status: updatedRide.status, droppedAt: updatedRide.droppedAt }
+      ride: { id: rideId, status: 'COMPLETED' },
+      alreadyCompleted: result.alreadyCompleted,
+      settlementStatus: result.settlementStatus,
     });
-
   } catch (e: any) {
     console.error('Error delivering ride:', e);
-    return NextResponse.json({ ok: false, error: e?.message || 'Invalid request' }, { status: 400 });
+    return NextResponse.json({ ok: false, error: 'Internal server error' }, { status: 500 });
   }
 }

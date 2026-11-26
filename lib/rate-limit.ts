@@ -25,9 +25,22 @@ export async function limitOrThrow(key: string, opts: Opts){
   cur.count += 1; buckets.set(key, cur);
 }
 
-export function clientIpKey(req: Request){
-  const h = (req.headers.get('x-forwarded-for') || req.headers.get('cf-connecting-ip') || 'local').split(',')[0].trim();
-  return h || 'local';
+export function clientIpKey(req: Request) {
+  // سلسلة البروكسيات: كل بروكسي موثوق يُلحق IP العميل في نهاية القائمة —
+  // لذلك نأخذ آخر قيمة وليس الأولى (الأولى قد تكون مزورة من العميل مباشرة).
+  // في بيئة التطوير دون بروكسي موثوق يبقى حدّ الـIP مجرد خط دفاع أول،
+  // والحماية الحاسمة للخدمات المدفوعة هي السقف العام (global cap) في
+  // واجهة المسارات — لا يمكن تجاوزه بتدوير عناوين IP.
+  const forwarded = req.headers.get('x-forwarded-for');
+  if (forwarded) {
+    const parts = forwarded.split(',').map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 0) {
+      return parts[parts.length - 1];
+    }
+  }
+  const cf = req.headers.get('cf-connecting-ip');
+  if (cf) return cf.trim();
+  return 'local';
 }
 
 // Rate limiting for CSRF token requests and failed validations

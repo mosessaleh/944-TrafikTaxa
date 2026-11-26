@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { requireAdmin } from '@/lib/auth';
+import { requirePermission } from '@/lib/auth';
 import { validateRequestOrigin } from '@/lib/security-headers';
 
 const CreateSchema = z.object({
@@ -24,8 +24,8 @@ const CreateSchema = z.object({
 
 export async function GET(request: Request) {
   try {
-    // Require admin authentication
-    await requireAdmin();
+    // صلاحية دقيقة: قراءة المركبات لحاملي partners.read
+    await requirePermission('partners.read');
 
     const vehicles = await prisma.comVehicles.findMany({
       include: {
@@ -49,7 +49,7 @@ export async function GET(request: Request) {
 
 export async function POST(req: Request) {
   try {
-    await requireAdmin();
+    await requirePermission('partners.manage');
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(

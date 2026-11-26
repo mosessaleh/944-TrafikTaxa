@@ -7,13 +7,20 @@ const { setSocketServer } = require('./lib/socket-server');
 const { connectedDrivers } = require('./lib/connected-drivers');
 const { getInternalApiKey } = require('./lib/internal-api');
 const { resolveAuthSecret } = require('./lib/auth-secret');
+const { verifySocketAuth } = require('./lib/socket-auth');
+const { acceptImmediateRide, finalizeAcceptedRide } = require('./lib/ride-acceptance');
+const { acceptChainRide } = require('./lib/chain-acceptance');
+const { settlePendingSettlements } = require('./lib/ride-settlement');
 const realtimeService = require('./lib/realtime-service');
 const DriverStatusMonitor = require('./lib/driver-status-monitor');
 const { sendPushToDriver } = require('./lib/notification-service');
 const { sendEmail } = require('./lib/email');
 const { sendWAText, sendWAButtons } = require('./lib/wa-client');
 const liveLocations = require('./lib/live-locations');
+const customerLocations = require('./lib/customer-locations');
+const waReplayGuard = require('./lib/wa-replay-guard');
 const offerLocks = require('./lib/offer-locks');
+const { releaseDriverAndRequeueQueuedRide } = require('./lib/ride-cancellation');
 const { CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT, MSG } = require('./lib/wa-messages');
 const { normalizeLang } = require('./lib/lang');
 const { emailSystemNoDriver, waDriverAssigned, waRideReminder } = require('./lib/customer-i18n');
@@ -21,7 +28,8 @@ const { applyCancellationPayment } = require('./lib/payment-processor');
 const {
   ensureDriverScheduleTables,
   canDriverReceiveRide,
-  invalidateDriverScheduleCache
+  invalidateDriverScheduleCache,
+  toLocalDateString
 } = require('./lib/driver-schedule');
 const Holidays = require('date-holidays');
 
@@ -99,7 +107,42 @@ ensurePaymentMethods();
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const INTERNAL_BASE_URL = (process.env.INTERNAL_API_BASE_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 
-const SOCKET_JWT_SECRET = resolveAuthSecret();
+// Fail-fast: يتحقق من وجود AUTH_SECRET/JWT_SECRET صالح في الإنتاج
+// (يرمي استثناء عند الإقلاع إن كان مفقوداً أو أقصر من 32 حرفاً).
+resolveAuthSecret();
+
+// =============================================================================
+// التحقق من بيئة الإنتاج: لا يبدأ إنتاج ناقص الوظائف بصمت.
+// - DATABASE_URL إلزامي.
+// - INTERNAL_API_KEY إلزامي وآمن (24+ حرفاً وليس مفتاح التطوير).
+// - Socket.IO وRedis Adapter ومراقب السائقين ومجدول انتهاء العروض تُشغَّل
+//   جميعها في هذا الملف نفسه (server.js) — لا مسار إنتاج بدونها.
+// =============================================================================
+function validateProductionEnvironment() {
+  if (process.env.NODE_ENV !== 'production') return;
+
+  const missing = [];
+  if (!process.env.DATABASE_URL) missing.push('DATABASE_URL');
+
+  const internalKey = process.env.INTERNAL_API_KEY || '';
+  const unsafeInternalKey =
+    internalKey.length < 24 ||
+    internalKey === 'dev-internal-key' ||
+    internalKey === 'development-internal-key';
+  if (unsafeInternalKey) {
+    missing.push('INTERNAL_API_KEY (must be set, >= 24 chars, and not the development key)');
+  }
+
+  if (missing.length > 0) {
+    console.error(
+      `[Startup] Refusing to start production server — missing/insecure environment variables:\n` +
+      missing.map((m) => `  - ${m}`).join('\n') +
+      '\nSocket.IO, dispatch and WhatsApp integrations would be silently incomplete.'
+    );
+    process.exit(1);
+  }
+}
+validateProductionEnvironment();
 
 // TODO: For production multi-instance deployments, replace `global` state with Redis
 // activeOffers, scheduledOffers, pickupProximitySent should be stored in Redis
@@ -195,7 +238,8 @@ async function getRideContext(rideId, driverId) {
         scheduled: true,
         pickupTime: true,
         startLatLon: true,
-        driverId: true
+        driverId: true,
+        bookingSource: true
       }
     });
     if (!ride) return null;
@@ -352,6 +396,22 @@ global.proposalPending = proposalPending;
 // rideId -> { driverId, currentRideId, startedAt, timeoutId }
 const chainPending = new Map();
 global.chainPending = chainPending;
+
+// تنظيف مشترك للحالات المؤقتة للرحلة (عروض مفتوحة/سلاسل) عند إلغائها
+// من أي قناة — تمنع مؤقتات يتيمة تشتغل بلا داعٍ بعد الإلغاء.
+global.clearPendingDispatchState = function clearPendingDispatchState(rideId) {
+  for (const map of [global.proposalPending, global.chainPending]) {
+    if (!(map instanceof Map)) continue;
+    for (const [key, pending] of Array.from(map.entries())) {
+      if (Number(key) === Number(rideId)) {
+        if (pending && typeof pending.timeoutId !== 'undefined' && pending.timeoutId !== null) {
+          try { clearTimeout(pending.timeoutId); } catch {}
+        }
+        map.delete(key);
+      }
+    }
+  }
+};
 const SCHEDULED_OFFER_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes
 const SCHEDULED_OFFER_WINDOW_MINUTES = 60;
 const SCHEDULED_STAGE2_MAX_WINDOW_MINUTES = 24 * 60;
@@ -569,6 +629,9 @@ function emitScheduledUpcomingOffersUpdate(targetDriverIds = null) {
   }
 }
 
+// متاح لمسارات الإلغاء: تحديث قوائم العروض القادمة لدى السائقين بعد إلغاء
+global.emitScheduledUpcomingOffersUpdate = emitScheduledUpcomingOffersUpdate;
+
 async function getMergedBanUntil(driverId, proposedUntil) {
   if (!driverId || !proposedUntil) return proposedUntil;
   try {
@@ -612,7 +675,13 @@ function scheduleAutoUnban(driverId, delayMs) {
   }, delayMs);
 }
 
+let shiftViolationCheckRunning = false;
+
 async function checkShiftViolations() {
+  // حارس تزامن: يمنع تشغيل متداخل للفحص (مثلاً عند تقارب دورات المؤقّت)
+  if (shiftViolationCheckRunning) return;
+  shiftViolationCheckRunning = true;
+
   try {
     const now = new Date();
     const threshold = new Date(now.getTime() - SHIFT_WARNING_THRESHOLD_HOURS * 60 * 60 * 1000);
@@ -748,11 +817,46 @@ async function checkShiftViolations() {
         ? (now.getTime() - new Date(shift.startVagt).getTime()) / (1000 * 60 * 60)
         : 0;
 
+      // ربط الإغلاق القسري بالإيراد — نفس معادلة مسار إنهاء الشيفت العادي
+      // (finalPriceOre أولاً ثم price) حتى لا تبقى شيفتات الموقوفين بصفر إيراد.
+      let shiftSalary = 0;
+      let totalRideDistance = 0;
+      try {
+        const shiftRides = await prisma.ride.findMany({
+          where: {
+            driverId,
+            status: 'COMPLETED',
+            createdAt: {
+              gte: new Date(shift.startVagt),
+              lte: now
+            }
+          },
+          select: {
+            price: true,
+            finalPriceOre: true,
+            distanceKm: true
+          }
+        });
+
+        shiftSalary = shiftRides.reduce((sum, ride) => {
+          const ore = Number(ride.finalPriceOre);
+          return sum + (Number.isFinite(ore) && ore > 0 ? ore / 100 : Number(ride.price || 0));
+        }, 0);
+        totalRideDistance = shiftRides.reduce((sum, ride) => sum + (Number(ride.distanceKm) || 0), 0);
+      } catch (accountingError) {
+        console.error(`Failed computing shift accounting for driver ${driverId}:`, accountingError);
+      }
+
+      const startKMFallback = Number(shift.startKM) || 0;
       await prisma.driversvagt.update({
         where: { id: shift.id },
         data: {
           endVagt: now,
-          workTime: workTimeHours
+          workTime: workTimeHours,
+          deffKM: Math.round(totalRideDistance),
+          endKM: Math.round(startKMFallback + totalRideDistance),
+          salary: Math.round(shiftSalary * 100) / 100,
+          hourSalary: workTimeHours > 0 ? Math.round((shiftSalary / workTimeHours) * 100) / 100 : 0
         }
       });
 
@@ -808,6 +912,8 @@ async function checkShiftViolations() {
     }
   } catch (error) {
     console.error('Error in checkShiftViolations:', error);
+  } finally {
+    shiftViolationCheckRunning = false;
   }
 }
 
@@ -1574,9 +1680,16 @@ async function buildScheduledCandidates(ride) {
       const rideEnd = rideStart && ride.durationMin
         ? new Date(rideStart.getTime() + ride.durationMin * 60000)
         : null;
+      // الحدود المتراكمة (ساعات اليوم/الأسبوع) تُحتسب على يوم الرحلة الفعلي،
+      // وليس على لحظة المعالجة — مطابقاً لنهج المرحلتين 2 و3: الفحوص الصارمة
+      // تُطبَّق فقط عندما تكون الرحلة ضمن اليوم الحالي.
+      const nowForEligibility = new Date();
+      const isRideToday = rideStart
+        ? toLocalDateString(rideStart) === toLocalDateString(nowForEligibility)
+        : true;
       const schedule = await canDriverReceiveRide(prisma, candidate.driverId, {
-        strict: true,
-        now: new Date(),
+        strict: isRideToday,
+        now: isRideToday ? nowForEligibility : rideStart,
         rideStart,
         rideEnd,
         rideDurationMin: ride.durationMin || 0
@@ -3679,7 +3792,7 @@ async function autoAssignRide(ride, vehicleInfo) {
             } catch (pushError) {
               console.error(`Error sending push notification to driver ${driver.driverId}:`, pushError);
             }
-            return; // Successfully assigned
+            return true; // Successfully assigned
           } else {
             // (removed verbose log)
             // original: console.log(`Global io not available for driver ${driver.driverId}`);
@@ -3697,13 +3810,20 @@ async function autoAssignRide(ride, vehicleInfo) {
     // (removed verbose log)
     // original: console.log(`No available drivers found for ride ${ride.id} - checked ${availableDrivers.length} drivers`);
     if (global.activeOffers.get(ride.id) === -1) global.activeOffers.delete(ride.id);
+    return false;
   } catch (error) {
     if (global.activeOffers.get(ride.id) === -1) global.activeOffers.delete(ride.id);
     console.error('Error in auto-assign ride:', error);
+    // فشل مؤقت (DB/Redis/شبكة): يُرمى بعلامة retryable حتى يميز المتصل
+    // بين "لا سائق متاح" و"خطأ قابل للاستعادة" ولا يُتعامل مع المهمة كمكتملة.
+    throw Object.assign(new Error(`auto-assign failed for ride ${ride?.id}: ${error?.message || error}`), { retryable: true });
   }
 }
 
 // Function to reassign a ride to another driver
+// النتيجة: { ok:true, assigned:boolean } — لا سائق متاح ليس فشلاً (المجدول
+// الدوري يتولى المحاولات اللاحقة).
+//        { ok:false, retryable:true } — فشل مؤقت يستحق إعادة المحاولة.
 async function reassignRide(rideId) {
   try {
     // Check if ride is still available
@@ -3728,7 +3848,7 @@ async function reassignRide(rideId) {
     if (!ride || ride.status !== 'CONFIRMED' || ride.driverId) {
       // (removed verbose log)
       // original: console.log(`Ride ${rideId} is no longer available for reassignment`);
-      return;
+      return { ok: true, assigned: false, reason: 'no_longer_assignable' };
     }
 
     // (removed verbose log)
@@ -3748,13 +3868,18 @@ async function reassignRide(rideId) {
     }
 
     if (vehicleInfo.length > 0) {
-      await autoAssignRide(ride, vehicleInfo);
-    } else {
-      // (removed verbose log)
-      // original: console.log(`No alternative drivers available for ride ${rideId} after strategy refresh`);
+      const assigned = await autoAssignRide(ride, vehicleInfo);
+      return { ok: true, assigned: Boolean(assigned) };
     }
+
+    // (removed verbose log)
+    // original: console.log(`No alternative drivers available for ride ${rideId} after strategy refresh`);
+    return { ok: true, assigned: false, reason: 'no_drivers' };
   } catch (error) {
     console.error(`Error reassigning ride ${rideId}:`, error);
+    // فشل مؤقت قابل للاستعادة — لا يُعامل كمهمة مكتملة عند الاستدعاء من
+    // معالج انتهاء العروض (offer-locks) الذي يعيد المحاولة بعد انتهاء العقد.
+    return { ok: false, retryable: true, error };
   }
 }
 
@@ -4205,6 +4330,62 @@ async function calculateETA(driverLocation, pickupLat, pickupLon) {
   };
 }
 
+// =============================================================================
+// مصداقية موقع السائق: سرعة غير واقعية بين تحديثين متتاليين تشير إلى موقع
+// مزيف — لا يُشغَّل عدّاد الالتقاط (المؤثر مالياً في رسوم الإلغاء المتأخر)
+// بناءً على موقع غير معقول. إضافةً لذلك: نافذة ملاحظة دنيا (تحديثان على
+// الأقل ممتدان على 30 ثانية) قبل بدء العدّاد — أول تحديث قرب الالتقاط لا
+// يشغّل العدّاد فوراً. فحص خفيف مناسب لبيئة التطوير (ذاكرة العملية).
+// =============================================================================
+const MAX_DRIVER_SPEED_KMH = 160;
+const MIN_TRACK_UPDATES = 2;
+const MIN_TRACK_MS = 30 * 1000;
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isDriverLocationPlausible(driverId, driverLocation) {
+  if (!driverLocation || !Number.isFinite(driverLocation.lat) || !Number.isFinite(driverLocation.lng)) {
+    return false;
+  }
+  if (!global.driverLocationHistory) {
+    global.driverLocationHistory = new Map();
+  }
+  const history = global.driverLocationHistory;
+  const prev = history.get(driverId);
+  const now = Date.now();
+
+  if (prev) {
+    const dtSec = (now - prev.ts) / 1000;
+    if (dtSec >= 3) {
+      const km = haversineKm(prev.lat, prev.lng, driverLocation.lat, driverLocation.lng);
+      const speedKmh = km / (dtSec / 3600);
+      if (speedKmh > MAX_DRIVER_SPEED_KMH) {
+        console.warn(`[PickupCountdown] implausible driver location for driver ${driverId}: ${speedKmh.toFixed(0)} km/h — countdown not started`);
+        // إعادة تعيين سجل الملاحظة بعد القفزة غير الواقعية
+        history.set(driverId, { lat: driverLocation.lat, lng: driverLocation.lng, ts: now, updates: 1, firstTs: now });
+        return false;
+      }
+    }
+  }
+
+  const entry = prev
+    ? { lat: driverLocation.lat, lng: driverLocation.lng, ts: now, updates: (prev.updates || 1) + 1, firstTs: prev.firstTs || now }
+    : { lat: driverLocation.lat, lng: driverLocation.lng, ts: now, updates: 1, firstTs: now };
+  history.set(driverId, entry);
+
+  // نافذة ملاحظة دنيا: لا عدّاد من أول تحديث ولا من مسار قصير مبتور
+  if (entry.updates < MIN_TRACK_UPDATES || now - entry.firstTs < MIN_TRACK_MS) {
+    return false;
+  }
+  return true;
+}
+
 async function maybeSendPickupProximity(rideId, driverId, driverLocation, startLatLon, rideCtx) {
   if (!rideId || !driverId || !driverLocation || !startLatLon) return;
 
@@ -4226,6 +4407,11 @@ async function maybeSendPickupProximity(rideId, driverId, driverLocation, startL
     return;
   }
   if (!canStartPickupCountdown(ride)) {
+    return;
+  }
+
+  // موقع السائق يجب أن يكون معقولاً (لا قفزة بسرعة مستحيلة) قبل بدء العدّاد
+  if (!isDriverLocationPlausible(driverId, driverLocation)) {
     return;
   }
 
@@ -4327,11 +4513,12 @@ async function cleanupStaleRideAssignments() {
           select: {
             id: true,
             status: true,
-            driverId: true
+            driverId: true,
+            scheduled: true
           }
         });
 
-        // If ride doesn't exist, is completed/cancelled, or assigned to different driver
+        // إذا الرحلة مفقودة/منتهية/لغير هذا السائق — حرر السائق
         if (!ride ||
             ['COMPLETED', 'CANCELED', 'REFUNDED'].includes(ride.status) ||
             (ride.driverId && ride.driverId !== driver.id)) {
@@ -4356,6 +4543,63 @@ async function cleanupStaleRideAssignments() {
         if (global.scheduledLateWarnings?.has?.(proximityKey)) {
           global.scheduledLateWarnings.delete(proximityKey);
         }
+        }
+
+        // =========================================================================
+        // استرداد رحلة DISPATCHED لسائق منقطع: السائق بلا اتصال منذ أكثر من
+        // المهلة والرحلة لم تتقدم → إعادة إسناد (CONFIRMED) وإشعار العميل —
+        // لا رحلة معلقة للأبد ولا سائق مجمد "مشغولاً".
+        // =========================================================================
+        if (
+          ride &&
+          ['DISPATCHED', 'ONGOING'].includes(ride.status) &&
+          ride.driverId === driver.id
+        ) {
+          const isDriverConnected = connectedDrivers.get(driver.id) === true;
+          const isDriverOnline = await prisma.comDriver.findUnique({
+            where: { id: driver.id },
+            select: { isOnline: true },
+          });
+          if (!isDriverConnected && !(isDriverOnline?.isOnline)) {
+            // إشارة النشاط: آخر موقع حي أرسله السائق — مهلة 10 دقائق على الأقل
+            // لاستيعاب انقطاع شبكة عابر وإعادة فتح التطبيق.
+            const lastLoc = await liveLocations.getLiveLocation(driver.id);
+            const lastSeen = lastLoc ? Number(lastLoc.ts) : 0;
+            const stuckMs = Date.now() - lastSeen;
+            const RECONNECT_GRACE_MS = 10 * 60 * 1000;
+            if (lastSeen > 0 && stuckMs > RECONNECT_GRACE_MS) {
+              console.warn(`[Dispatch] Reassigning ride ${ride.id} — driver ${driver.id} disconnected for ${Math.round(stuckMs / 60000)}min`);
+              const released = await prisma.ride.updateMany({
+                where: { id: ride.id, status: ride.status, driverId: driver.id },
+                data: {
+                  status: 'CONFIRMED',
+                  driverId: null,
+                  car: null,
+                  acceptedAt: null,
+                  cancellationReason: 'driver_disconnected',
+                  explanation: 'Driver disconnected — ride returned to dispatch'
+                }
+              });
+              if (released.count === 1) {
+                await prisma.comDriver.update({
+                  where: { id: driver.id },
+                  data: { currentRideId: null, isBusy: false, rideAccepted: 0 }
+                });
+                const proximityKey = `${ride.id}_${driver.id}`;
+                if (global.pickupProximitySent.has(proximityKey)) {
+                  global.pickupProximitySent.delete(proximityKey);
+                }
+                await releaseDriverAndRequeueQueuedRide(prisma, driver.id);
+                if (io) {
+                  io.to(`booking_${ride.id}`).emit('bookingUpdate', {
+                    bookingId: ride.id,
+                    status: 'CONFIRMED',
+                    timestamp: new Date().toISOString()
+                  });
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -4893,7 +5137,11 @@ async function checkOngoingRidesDistances() {
   try {
     const ongoingRides = await prisma.ride.findMany({
       where: {
-        status: 'ONGOING',
+        // DISPATCHED هي الحالة القياسية بعد القبول — كانت غائبة عن شبكة
+        // الأمان الدورية فتعتمد حصرياً على تحديثات Socket الحية؛ إضافتها
+        // تضمن نبضاً دورياً للقرب/العدّاد حتى لو توقف تطبيق السائق.
+        // (maybeSendPickupProximity خاملة التكرار — خريطة الحالة تحرسها)
+        status: { in: ['ONGOING', 'DISPATCHED'] },
         driverId: { not: null }
       },
       select: {
@@ -4971,6 +5219,12 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
   // تعمل بوضع الذاكرة الداخلية تلقائياً عند غياب REDIS_URL أو تعطله.
   liveLocations.init({ prisma, redisUrl: process.env.REDIS_URL || null });
 
+  // تهيئة وحدة مواقع العملاء الحية (Redis فقط — بدون MySQL) لمرحلة التقاط العميل
+  customerLocations.init({ redisUrl: process.env.REDIS_URL || null });
+
+  // تهيئة حارس إعادة إرسال رسائل واتسآب (Redis 24h + احتياط ذاكرة)
+  waReplayGuard.init({ redisUrl: process.env.REDIS_URL || null });
+
   // تهيئة أقفال عروض الرحلات (منع عروض متعارضة عبر نسخ الخادم)
   offerLocks.init({ redisUrl: process.env.REDIS_URL || null });
 
@@ -4995,17 +5249,31 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
       ioRef.to(`driver_${driverId}`).emit('rideOfferTimeout', { rideId });
     }
 
-    // التأكد من أن الرحلة ما زالت معلقة (CONFIRMED وغير مسندة) ثم إعادة التوزيع
+    // التأكد من أن الرحلة ما زالت معلقة (CONFIRMED وغير مسندة) ثم إعادة التوزيع.
+    // النتيجة تُميَّز بين:
+    //   - نجاح/لا سائق/لم تعد قابلة للإسناد → المهمة مكتملة (processed).
+    //   - فشل مؤقت قابل للاستعادة → يُرمى الخطأ حتى لا تُعلَّم المهمة
+    //     processed، فيستعيدها مجدول الانتهاء بعد انتهاء عقد المعالجة ويعيد
+    //     المحاولة — المعالج آمن للتكرار (أقفال العرض + معاملة القبول).
     try {
       const ride = await prisma.ride.findUnique({
         where: { id: Number(rideId) },
         select: { id: true, status: true, driverId: true, scheduled: true }
       });
       if (ride && ride.status === 'CONFIRMED' && !ride.driverId && !ride.scheduled) {
-        await reassignRide(Number(rideId));
+        const result = await reassignRide(Number(rideId));
+        if (!result.ok && result.retryable) {
+          throw Object.assign(
+            new Error(`Reassign temporarily failed for ride ${rideId}: ${result.error?.message || 'unknown'}`),
+            { retryable: true }
+          );
+        }
       }
     } catch (error) {
-      console.error(`[OfferExpiry] reassign after expiry failed for ride ${rideId}:`, error);
+      // خطأ قابل للاستعادة: أعد رميه — offer-locks يترك المهمة في قائمة
+      // المعالجة حتى انتهاء عقدها ثم تعاد المحاولة.
+      console.error(`[OfferExpiry] reassign after expiry failed for ride ${rideId} (will retry):`, error?.message || error);
+      throw error;
     }
   });
 
@@ -5042,31 +5310,39 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
   // Initialize driver status monitor (يتتبع السائقين المتصلين فقط + يحدّث السياق)
   const driverStatusMonitor = new DriverStatusMonitor(io, prisma, connectedDrivers, liveLocations);
 
-  io.on('connection', (socket) => {
+  // ===========================================================================
+  // توحيد مصادقة Socket.IO مع REST عبر middleware (io.use):
+  // توقيع HS256 + نوع الرمز + jti وقائمة الإلغاء + حساب نشط + شركة نشطة
+  // (سائق) أو جلسة مستخدم غير ملغاة. الهوية تأتي من الرمز الموثق فقط —
+  // لا يُقبل أي معرّف يرسله العميل كدليل هوية.
+  //
+  // مهم: استخدام middleware بدلاً من جعل معالج الاتصال async يضمن اكتمال
+  // التحقق قبل إصدار حدث 'connection' وتسجيل مستمعي الأحداث — وإلا فُقدت
+  // أحداث 'join' القادمة فور الاتصال (سباق كان يكسر تدفق تطبيق السائق).
+  // ===========================================================================
+  io.use(async (socket, next) => {
     const authToken = socket.handshake.auth?.token;
     if (!authToken) {
       console.log('Connection rejected: missing token');
-      socket.disconnect();
-      return;
+      return next(new Error('missing_token'));
     }
 
-    try {
-      const jwt = require('jsonwebtoken');
-      const decoded = jwt.verify(authToken, SOCKET_JWT_SECRET, { algorithms: ['HS256'] });
-      socket.data = socket.data || {};
-      const tokenType = decoded?.type;
-      const resolvedDriverId = decoded?.driverId || (tokenType === 'driver' ? decoded?.id : null);
-      // Only derive a user id for user tokens; driver tokens must never be
-      // treated as user ids (prevents cross-entity IDOR in canAccessBooking).
-      socket.data.userId = tokenType === 'user' ? (decoded?.id || decoded?.userId || decoded?.sub || null) : null;
-      socket.data.driverId = resolvedDriverId || null;
-      socket.data.jti = decoded?.jti || null;
-    } catch (error) {
-      console.log('Connection rejected: invalid token', error.message);
-      socket.disconnect();
-      return;
+    const auth = await verifySocketAuth(prisma, authToken);
+    if (auth.error) {
+      console.log(`Connection rejected: ${auth.error}${auth.reason ? ` (${auth.reason})` : ''}`);
+      return next(new Error('unauthorized'));
     }
 
+    socket.data = socket.data || {};
+    socket.data.driverId = auth.type === 'driver' ? auth.driverId : null;
+    // Only derive a user id for user tokens; driver tokens must never be
+    // treated as user ids (prevents cross-entity IDOR in canAccessBooking).
+    socket.data.userId = auth.type === 'user' ? auth.userId : null;
+    socket.data.jti = auth.jti || null;
+    next();
+  });
+
+  io.on('connection', (socket) => {
     // (removed verbose log)
     // original: console.log('Client connected:', socket.id);
 
@@ -5156,16 +5432,75 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
         // (removed verbose log)
         // original: console.log(`Connected drivers now: ${Array.from(connectedDrivers.keys()).join(', ')}`);
 
-        // Update driver status in database once
+        // =====================================================================
+        // تحديث حالة السائق عند الاتصال دون تصفير isBusy عشوائياً:
+        // حالة الانشغال تُشتق من حقيقة الرحلة الحالية في MySQL — سائق لديه
+        // رحلة نشطة يبقى مشغولاً بعد إعادة الاتصال، ويُحافظ على currentRideId.
+        // عند فشل التحقق من حالة الرحلة: لا نفترض أن السائق متاح — لا نلمس
+        // isBusy إطلاقاً (تبقى آخر حالة موثوقة في قاعدة البيانات)، وتُعاد
+        // المزامنة تلقائياً عند نجاح الاتصال (مراقب الحالة كل 5 ثوانٍ).
+        // =====================================================================
+        let joinBusyState = null; // null = غير معروفة (لا تحديث لـ isBusy)
+        if (driverBanStatus?.currentRideId) {
+          try {
+            const activeRide = await prisma.ride.findUnique({
+              where: { id: driverBanStatus.currentRideId },
+              select: { status: true },
+            });
+            const rideStatus = String(activeRide?.status || '').toUpperCase();
+            joinBusyState = rideStatus !== 'COMPLETED' && rideStatus !== 'CANCELED';
+          } catch (rideCheckError) {
+            console.error('Error resolving driver busy state on join:', rideCheckError);
+            // فشل الاستعلام: الحالة غير معروفة — لا تصفير ولا افتراض توفر
+            joinBusyState = null;
+          }
+        } else if (driverBanStatus) {
+          // لا رحلة حالية مسجلة — حالة خاملة مؤكدة
+          joinBusyState = false;
+        }
+
         try {
           await prisma.comDriver.update({
             where: { id: driverId },
-            data: { isOnline: true, isBusy: false }
+            data: {
+              isOnline: true,
+              // فقط عند معرفة الحالة الفعلية — وإلا تبقى قيمة قاعدة البيانات كما هي
+              ...(joinBusyState === null ? {} : { isBusy: joinBusyState })
+            }
           });
           invalidateDriverScheduleCache(driverId);
           // (removed verbose log)
           // original: console.log(`Driver ${driverId} status updated to online`);
+
+          // مزامنة الحالة الفعلية مع التطبيق فور الاتصال
+          socket.emit('driverStatusUpdate', {
+            isBusy: joinBusyState,
+            currentRideId: driverBanStatus?.currentRideId ?? null,
+            unknownState: joinBusyState === null,
+            timestamp: Date.now()
+          });
+
           emitScheduledUpcomingOffersUpdate([driverId]);
+
+          // استعادة موقع العميل الحي عند إعادة اتصال السائق برحلة في مرحلة التقاط
+          // (حجوزات واتسآب مستثناة — لا موقع حي للعميل)
+          if (driverBanStatus?.currentRideId) {
+            const customerRide = await getRideContext(driverBanStatus.currentRideId, driverId);
+            if (
+              customerRide &&
+              ['DISPATCHED', 'ONGOING', 'IN_PROGRESS'].includes(String(customerRide.status || '').toUpperCase()) &&
+              String(customerRide.bookingSource || 'app').toLowerCase() !== 'whatsapp'
+            ) {
+              const customerLoc = await customerLocations.getCustomerLocation(customerRide.id);
+              if (customerLoc) {
+                socket.emit('customerLocationUpdate', {
+                  rideId: customerRide.id,
+                  location: { lat: customerLoc.lat, lng: customerLoc.lng },
+                  ts: customerLoc.ts
+                });
+              }
+            }
+          }
         } catch (error) {
           console.error('Error updating driver status:', error);
         }
@@ -5291,6 +5626,63 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
       if (typeof ack === 'function') ack({ ok: true, ts: now });
     });
 
+    // =========================================================================
+    // موقع العميل الحي أثناء مرحلة التقاط العميل فقط (DISPATCHED / ONGOING).
+    // يُخزَّن في Redis فقط (دون MySQL) ويُبث لسائق الرحلة في غرفة driver_{id}.
+    // لا يقبل إلا توكن مستخدم مالك للحجز — ولا يُقبل خارج مرحلة التقاط.
+    // =========================================================================
+    socket.on('updateCustomerLocation', async (data, ack) => {
+      const userId = socket.data?.userId;
+      if (!userId) return; // توكن سائق لا يجوز له إرسال موقع عميل
+
+      const bookingId = Number(data?.bookingId);
+      if (!Number.isFinite(bookingId) || bookingId <= 0) return;
+
+      const authorized = await canAccessBooking(bookingId, socket);
+      if (!authorized) return;
+
+      let ride;
+      try {
+        ride = await prisma.ride.findUnique({
+          where: { id: bookingId },
+          select: { id: true, status: true, driverId: true, bookingSource: true }
+        });
+      } catch (error) {
+        console.error('Error loading ride for customer location:', error);
+        return;
+      }
+      if (!ride || !ride.driverId) return;
+
+      // حجوزات واتسآب لا تملك موقعاً حياً للعميل — لا نقبل تحديثاً ولا نبث شيئاً
+      if (String(ride.bookingSource || 'app').toLowerCase() === 'whatsapp') {
+        if (typeof ack === 'function') ack({ ok: false, reason: 'whatsapp_booking' });
+        return;
+      }
+
+      const rideStatus = String(ride.status || '').toUpperCase();
+      if (!['DISPATCHED', 'ONGOING', 'IN_PROGRESS'].includes(rideStatus)) {
+        // خارج مرحلة التقاط: لا نخزن ولا نبث موقع العميل
+        if (typeof ack === 'function') ack({ ok: false, reason: 'not_in_pickup_phase' });
+        return;
+      }
+
+      const result = await customerLocations.recordCustomerLocation(bookingId, data?.location, {
+        userId,
+        ts: Date.now()
+      });
+      if (!result.accepted) {
+        if (typeof ack === 'function') ack({ ok: false, reason: result.reason });
+        return;
+      }
+
+      io.to(`driver_${ride.driverId}`).emit('customerLocationUpdate', {
+        rideId: bookingId,
+        location: { lat: result.lat, lng: result.lng },
+        ts: result.ts
+      });
+      if (typeof ack === 'function') ack({ ok: true });
+    });
+
     socket.on('acceptChainRide', async (data) => {
       const driverId = Number(socket.data?.driverId);
       if (!Number.isFinite(driverId) || driverId <= 0) {
@@ -5318,25 +5710,23 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
         }
 
         const now = new Date();
-        const claimed = await prisma.ride.updateMany({
-          where: { id: data.rideId, status: 'CONFIRMED', driverId: null },
-          data: {
-            status: 'QUEUED',
-            driverId,
-            chainFromRideId: driver.currentRideId,
-            queuedAt: now,
-            openToAll: false
-          }
+
+        // =====================================================================
+        // معاملة ذرية واحدة (lib/chain-acceptance): ادعاء الرحلة
+        // (CONFIRMED → QUEUED) وربطها بـ queuedRideId معاً — إذا فشل أحدهما
+        // يتراجع الاثنان. شروط ذرية تمنع سباق القبول ورحلتين متسلسلتين
+        // متعارضتين، وqueuedRideId يطابق الرحلة المرتبطة دائماً.
+        // =====================================================================
+        const chainResult = await acceptChainRide(prisma, {
+          rideId: data.rideId,
+          driverId,
+          expectedCurrentRideId: driver.currentRideId,
         });
-        if (claimed.count === 0) {
-          socket.emit('chainAcceptFailed', { rideId: data.rideId, reason: 'Ride no longer available' });
+
+        if (!chainResult.ok) {
+          socket.emit('chainAcceptFailed', { rideId: data.rideId, reason: chainResult.reason });
           return;
         }
-
-        await prisma.comDriver.update({
-          where: { id: driverId },
-          data: { queuedRideId: data.rideId }
-        });
 
         socket.emit('chainAccepted', { rideId: data.rideId });
 
@@ -5520,33 +5910,6 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
         }
 
         if (!ride.scheduled) {
-          // فحص صلاحية العرض المعلق عبر Redis المشترك بين النسخ (وضع صارم):
-          // - عرض منتهٍ أو لسائق آخر → رفض
-          // - لا سجل للعرض (لم يُسجَّل أو انتهى تسجيله) → رفض no_active_offer
-          // - Redis منقطع في الوضع الصارم → رفض offer_state_unavailable
-          // الاستثناء: الرحلات المفتوحة للجميع (openToAll) لا تمر بهذا الفحص —
-          // القبول فيها أول من يضغط "نعم" وتُحسم ذرياً في قاعدة البيانات أدناه.
-          if (!ride.openToAll) {
-            try {
-              const pendingCheck = await offerLocks.checkPendingOffer(data.rideId, driverId, { strictMissing: true });
-              if (pendingCheck && !pendingCheck.ok) {
-                const reasonMap = {
-                  offer_expired: 'Offer expired',
-                  offered_to_another_driver: 'Ride offered to another driver',
-                  no_active_offer: 'No active offer for this ride',
-                  offer_state_unavailable: 'Cannot verify offer state right now — try again'
-                };
-                socket.emit('rideAcceptFailed', {
-                  rideId: data.rideId,
-                  reason: reasonMap[pendingCheck.reason] || 'Ride not available'
-                });
-                return;
-              }
-            } catch (pendingCheckError) {
-              console.error(`Error checking pending offer for ride ${data.rideId}:`, pendingCheckError);
-            }
-          }
-
           let driverPickupEtaMinutes = 0;
           const driverLocation = await resolveDriverLocation(driverId);
           if (driverLocation && ride.startLatLon) {
@@ -5571,73 +5934,41 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
           }
         }
 
-        // Assign ride + driver atomically to reduce race conditions
-        const txNow = new Date();
-        try {
-          await prisma.$transaction(async (tx) => {
-            const rideUpdated = await tx.ride.updateMany({
-              where: {
-                id: data.rideId,
-                status: 'CONFIRMED',
-                driverId: null
-              },
-              data: {
-                driverId,
-                car: driver.car || null,
-                status: 'DISPATCHED',
-                acceptedAt: txNow,
-                openToAll: false
-              }
-            });
+        // =====================================================================
+        // القبول المركزي الموحد (نفس مسار REST /api/rides/[id]/accept):
+        // - فحص Pending Offer صارم عبر Redis المشترك (إلا openToAll والرحلات
+        //   المجدولة التي تُحسم ذرياً في قاعدة البيانات).
+        // - تعطل Redis في الوضع الصارم → رفض offer_state_unavailable (fail-closed)
+        //   بدلاً من السماح بتجاوز قواعد العروض.
+        // - معاملة MySQL ذرية واحدة تمنع الإسناد المزدوج ورحلتين متعارضتين.
+        // =====================================================================
+        const acceptResult = await acceptImmediateRide(prisma, data.rideId, driver, {
+          allowScheduled: ride.scheduled,
+          pendingCheckMode: ride.scheduled || ride.openToAll ? 'skip' : 'strict',
+        });
 
-            if (rideUpdated.count !== 1) {
-              throw new Error('RIDE_NOT_AVAILABLE');
-            }
-
-            const driverUpdated = await tx.comDriver.updateMany({
-              where: {
-                id: driverId,
-                isOnline: true,
-                isBusy: false,
-                currentRideId: null,
-                OR: [{ bannedUntil: null }, { bannedUntil: { lte: txNow } }]
-              },
-              data: {
-                currentRideId: data.rideId,
-                rideAccepted: 1,
-                isBusy: true
-              }
-            });
-
-            if (driverUpdated.count !== 1) {
-              throw new Error('DRIVER_NOT_AVAILABLE');
-            }
+        if (!acceptResult.ok) {
+          const reasonMap = {
+            offer_expired: 'Offer expired',
+            offered_to_another_driver: 'Ride offered to another driver',
+            no_active_offer: 'No active offer for this ride',
+            offer_state_unavailable: 'Cannot verify offer state right now — try again',
+            not_available: 'Ride not available',
+            scheduled_ride: 'Ride not available',
+            driver_not_available: 'Driver is currently busy with another ride',
+          };
+          socket.emit('rideAcceptFailed', {
+            rideId: data.rideId,
+            reason: reasonMap[acceptResult.reason] || 'Ride not available'
           });
-        } catch (txError) {
-          const txMessage = String(txError?.message || '');
-          if (txMessage === 'RIDE_NOT_AVAILABLE' || txMessage === 'DRIVER_NOT_AVAILABLE') {
-            socket.emit('rideAcceptFailed', { rideId: data.rideId, reason: 'Ride not available' });
-            return;
-          }
-          throw txError;
+          return;
         }
 
         // Clear active offer (خريطة محلية + قفل Redis الموزّع بالـ token + سجل العرض)
-        global.activeOffers.delete(data.rideId);
         const acceptOfferToken = global.activeOfferTokens?.get(data.rideId);
-        if (acceptOfferToken) {
-          global.activeOfferTokens.delete(data.rideId);
-          offerLocks.releaseOffer(data.rideId, driverId, acceptOfferToken).catch(() => {});
-        } else {
-          // عرض أُنشئ في نسخة خادم أخرى: حرر بالقراءة الحالية للقفل (تحقق السائق)
-          offerLocks.releaseOffer(data.rideId, driverId).catch(() => {});
-        }
-        offerLocks.removeOfferRecord(data.rideId).catch(() => {});
-
-        // تحديث سياق السائق فوراً + بث لقطة تتبع للعميل دون انتظار GPS التالي
-        updateDriverRideContext(driverId, data.rideId);
-        invalidateRideContext(data.rideId);
-        emitDriverTrackingSnapshot(data.rideId, driverId).catch(() => {});
+        global.activeOffers.delete(data.rideId);
+        global.activeOfferTokens?.delete?.(data.rideId);
+        await finalizeAcceptedRide(data.rideId, driverId, acceptOfferToken || undefined);
 
         // Clear any pending phase-2 proposal for this ride
         if (global.proposalPending?.has(data.rideId)) {
@@ -5681,7 +6012,11 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
           bookingId: data.rideId,
           status: 'DISPATCHED',
           driverId,
-          driver: driver,
+          // كائن سائق مطهّر للعميل: بلا هاتف/أسرار (إشعار واتسآب هو القناة
+          // المقصودة لتوصيل رقم السائق للعميل)
+          driver: driver
+            ? { id: driver.id, drFname: driver.drFname, drLname: driver.drLname, car: driver.car }
+            : null,
           timestamp: new Date().toISOString()
         });
 
@@ -6378,6 +6713,25 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
     // Check ride reminders every 45 seconds
     setInterval(checkRideReminders, 45000);
 
+    // =========================================================================
+    // عامل التسوية المالية (Transactional Outbox): يعالج مهمات RideSettlement
+    // المستحقة كل 30 ثانية. المهام دائمة في MySQL — يعمل هنا في كل نسخة
+    // خادم، والمطالبة الذرية لكل مهمة تمنع المعالجة المزدوجة، والاستعادة
+    // بعد إعادة التشغيل تلقائية.
+    // =========================================================================
+    const settlementSweep = () => {
+      settlePendingSettlements()
+        .then((summary) => {
+          if (summary.processed > 0) {
+            console.log(`[Settlement] sweep: ${summary.processed} processed, ${summary.succeeded} paid, ${summary.failed} failed`);
+          }
+        })
+        .catch((err) => console.error('[Settlement] sweep error:', err?.message || err));
+    };
+    global.settleRideSettlements = settlementSweep;
+    setInterval(settlementSweep, 30000);
+    settlementSweep(); // معالجة فورية عند الإقلاع (استعادة مهام سابقة)
+
     // Check scheduled ride late warnings every 20 seconds
     setInterval(() => {
       if (global.checkScheduledLateWarnings) {
@@ -6385,10 +6739,12 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
       }
     }, 20000);
 
-    // Check shift violations every hour
+    // Check shift violations: فحص فوري عند الإقلاع (لا تفقد مخالفات أثناء توقف الخادم)
+    // ثم كل 5 دقائق لإنفاذ مهلة الساعة بدقة بدلاً من تأخير يصل لساعة كاملة.
+    checkShiftViolations();
     setInterval(() => {
       checkShiftViolations();
-    }, 3600000);
+    }, 5 * 60 * 1000);
   });
 
   // ===========================================================================

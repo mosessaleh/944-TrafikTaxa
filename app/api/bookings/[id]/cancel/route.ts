@@ -11,10 +11,12 @@ import { sendPushToDriver } from '@/lib/notification-service';
 import { sendWAText } from '@/lib/wa-client';
 import { resolveUserLanguage } from '@/lib/lang';
 import { emailCancelConfirmation } from '@/lib/customer-i18n';
-
-const IMMEDIATE_CANCEL_WINDOW_SEC = 180; // 3 minutes
-const SCHEDULED_LATE_CANCEL_WINDOW_MIN = 30;
-const SCHEDULED_LATE_CANCEL_FEE_DKK = 50;
+import {
+  resolveCancellationFeeDkk,
+  IMMEDIATE_CANCEL_WINDOW_SEC,
+  claimRideCancellation,
+  releaseDriverAndRequeueQueuedRide,
+} from '@/lib/ride-cancellation';
 
 /**
  * POST /api/bookings/[id]/cancel - Cancel a booking
@@ -91,13 +93,6 @@ export async function POST(
       );
     }
 
-    if (booking.status === 'CANCELED') {
-      return NextResponse.json(
-        { ok: false, error: 'Booking is already cancelled' },
-        { status: 400 }
-      );
-    }
-
     if (booking.status === 'COMPLETED') {
       return NextResponse.json(
         { ok: false, error: 'Cannot cancel a completed booking' },
@@ -116,7 +111,7 @@ export async function POST(
     }
 
     const now = new Date();
-    let cancellationFee = 0;
+    let cancellationFee = resolveCancellationFeeDkk(booking, now);
 
     if (booking.scheduled) {
       // Scheduled rides: cancel anytime before pickup; 50 DKK within last 30 minutes.
@@ -128,10 +123,6 @@ export async function POST(
           { ok: false, error: 'Cannot cancel booking after pickup time' },
           { status: 400 }
         );
-      }
-
-      if (minutesUntilPickup <= SCHEDULED_LATE_CANCEL_WINDOW_MIN) {
-        cancellationFee = SCHEDULED_LATE_CANCEL_FEE_DKK;
       }
     } else {
       // Immediate rides: cancel within 3 minutes of the DRIVER ACCEPTING the ride
@@ -148,10 +139,123 @@ export async function POST(
           );
         }
       }
-      cancellationFee = 0;
     }
 
     const refundAmount = Math.max(0, booking.price - cancellationFee);
+
+    // =========================================================================
+    // استئناف المعالجة المالية الناقصة لإلغاء سابق (تعافٍ من انهيار جزئي):
+    // يعمل فقط إذا كانت الرحلة ملغاة من قبل نفس العميل ولم تستكمل تسويتها
+    // المالية — ولا يمس رحلة ملغاة اكتملت تسويتها أو أُلغيَت من قناة أخرى.
+    // =========================================================================
+    const healCancellationPayment = async (): Promise<boolean> => {
+      const currentBooking = await prisma.ride.findUnique({
+        where: { id: bookingId },
+        select: {
+          id: true,
+          status: true,
+          canceledBy: true,
+          paymentMethod: true,
+          paymentStatus: true,
+          paymentRef: true,
+          price: true,
+          scheduled: true,
+          pickupTime: true,
+          acceptedAt: true,
+          cancellationFeeOre: true,
+        },
+      });
+
+      if (!currentBooking || currentBooking.status !== 'CANCELED') return false;
+
+      const needsHeal =
+        currentBooking.canceledBy === 'user' &&
+        currentBooking.paymentMethod === 'card' &&
+        !!currentBooking.paymentRef &&
+        ['PAID', 'AUTHORIZED', 'PENDING_PAYMENT'].includes(String(currentBooking.paymentStatus || ''));
+
+      if (!needsHeal) return false;
+
+      // الرسوم المسجلة مع المطالبة الذرية — المصدر الوحيد لقرار مبلغ
+      // الاسترداد (وليس إعادة الاشتقاق الزمني عند الشفاء).
+      const storedFee = Number.isFinite(currentBooking.cancellationFeeOre)
+        ? (currentBooking.cancellationFeeOre as number) / 100
+        : cancellationFee;
+      const healResult = await applyCancellationPayment(
+        { ...currentBooking, savedPaymentMethod: booking.savedPaymentMethod },
+        storedFee
+      );
+      let healedStatus: string | null = null;
+      let healedExplanation: string | null = null;
+      if (healResult.success && healResult.refunded) {
+        healedStatus = 'REFUNDED';
+        healedExplanation = healResult.chargedFeeDkk > 0
+          ? `Cancellation fee ${healResult.chargedFeeDkk} DKK retained`
+          : 'Refunded - no cancellation fee';
+      } else if (healResult.success && healResult.chargedFeeDkk > 0) {
+        healedStatus = 'PAID';
+        healedExplanation = `Cancellation fee ${healResult.chargedFeeDkk} DKK charged`;
+      } else if (!healResult.success) {
+        healedStatus = storedFee > 0 ? 'UNPAID' : String(currentBooking.paymentStatus);
+        healedExplanation = `Cancellation payment handling failed: ${healResult.error || 'unknown error'}`;
+      }
+      if (healedStatus) {
+        // لا نكتب نتيجة قديمة فوق تسوية أحدث (PAID/REFUNDED/REFUNDING)
+        await prisma.ride.updateMany({
+          where: {
+            id: bookingId,
+            status: 'CANCELED',
+            canceledBy: 'user',
+            paymentStatus: { notIn: ['PAID', 'REFUNDED', 'REFUNDING'] },
+          },
+          data: {
+            paymentStatus: healedStatus,
+            explanation: healedExplanation || undefined,
+          },
+        });
+      }
+      return true;
+    };
+
+    // طلب مكرر: الرحلة ملغاة مسبقاً — نحاول فقط استئناف المعالجة المالية
+    // الناقصة (بمفاتيح Idempotency) دون أي تعديل آخر.
+    if (booking.status === 'CANCELED') {
+      await healCancellationPayment();
+      return NextResponse.json(
+        { ok: false, error: 'Booking is already cancelled' },
+        { status: 400 }
+      );
+    }
+
+    // =========================================================================
+    // المطالبة الذرية: فائز واحد فقط ينقل الرحلة إلى CANCELED — يمنع طلبين
+    // متزامنين (إلغاء+إلغاء أو إلغاء+إكمال) من تنفيذ التأثيرات المالية
+    // (Refund/رسوم) مرتين، ويحمي الحالات الطرفية (REFUNDING/REFUNDED) من
+    // المساس بها. رسوم الإلغاء تُسجَّل مع المطالبة لتقرأها مسارات التسوية
+    // المتأخرة. Stripe وMySQL لا يشتركان في معاملة — لذلك تُنفَّذ عمليات
+    // Stripe بمفاتيح Idempotency ثابتة لكل رحلة (payment-processor).
+    // =========================================================================
+    const claimed = await claimRideCancellation(prisma, bookingId, {
+      canceledBy: 'user',
+      cancellationReason: cancelReason || null,
+      cancellationFeeOre: Math.round(cancellationFee * 100),
+    });
+
+    if (!claimed.claimed) {
+      // طلب مكرر (أو حالة تشغيلية أحدث): لا آثار مالية إضافية — مع محاولة
+      // استئناف المعالجة المالية الناقصة عبر المسار نفسه أعلاه.
+      const healed = await healCancellationPayment();
+      if (healed) {
+        return NextResponse.json(
+          { ok: false, error: 'Booking is already cancelled' },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json(
+        { ok: false, error: 'Booking state changed - cannot cancel' },
+        { status: 400 }
+      );
+    }
 
     let paymentStatus: string | null = booking.paymentStatus;
     let paymentRef: string | null | undefined = booking.paymentRef;
@@ -182,17 +286,24 @@ export async function POST(
     }
 
     // Update booking status to cancelled and persist payment updates.
-    const updatedBooking = await prisma.ride.update({
-      where: { id: bookingId },
-      data: {
+    // (الانتقال الذري للحالة تم في المطالبة أعلاه — هنا تحديث شرطي لنتائج
+    // الدفع على الرحلة التي أُلغيَت بهذا الطلب فقط، ولا يكتب نتيجة قديمة
+    // فوق تسوية أحدث سجلها Webhook متزامن.)
+    await prisma.ride.updateMany({
+      where: {
+        id: bookingId,
         status: 'CANCELED',
         canceledBy: 'user',
-        cancellationReason: cancelReason || null,
+        paymentStatus: { notIn: ['PAID', 'REFUNDED', 'REFUNDING'] }
+      },
+      data: {
         paymentStatus: paymentStatus || undefined,
         paymentRef: paymentRef || undefined,
         explanation: paymentExplanation || undefined
       }
     });
+
+    const updatedBooking = { id: bookingId, status: 'CANCELED' };
 
     const io = getSocketServer();
 
@@ -245,6 +356,8 @@ export async function POST(
             rideAccepted: 0
           }
         });
+        // الرحلة المكدسة (سلسلة) لهذا السائق تعود للتوزيع بدل البقاء يتيمة
+        await releaseDriverAndRequeueQueuedRide(prisma, booking.driverId);
       }
 
       // If this booking was queued (chained) to a busy driver, release the queue.
@@ -277,6 +390,10 @@ export async function POST(
       (global as any).activeOffers.delete(bookingId);
       releaseOfferLock(bookingId, driverId);
     }
+
+    // تنظيف الحالات المؤقتة للرحلة (عروض مفتوحة/سلاسل) وتحديث قوائم السائقين
+    (global as any).clearPendingDispatchState?.(bookingId);
+    (global as any).emitScheduledUpcomingOffersUpdate?.();
 
     if (typeof (global as any).checkForNewRides === 'function') {
       (global as any).checkForNewRides().catch((error: any) => {

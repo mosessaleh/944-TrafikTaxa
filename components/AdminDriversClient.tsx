@@ -542,7 +542,7 @@ export default function AdminDriversClient({ initialDrivers, companies }: Props)
                   <td className="px-4 py-3">
                     {d.bannedUntil ? (
                       <span className="text-xs px-2 py-1 rounded-full bg-red-100 text-red-800">
-                        Banned until {new Date(d.bannedUntil).toLocaleDateString()}
+                        Banned until {new Date(d.bannedUntil).toLocaleDateString('en-GB')}
                       </span>
                     ) : (
                       <span className="text-xs px-2 py-1 rounded-full bg-green-100 text-green-800">
@@ -861,7 +861,7 @@ function BanDriverModal({ driver, onClose, onSave, loading }: BanModalProps) {
           {driver.bannedUntil ? (
             <div className="text-center">
               <p className="text-sm text-gray-700 mb-4">
-                This driver is currently banned until {new Date(driver.bannedUntil).toLocaleString()}.
+                This driver is currently banned until {new Date(driver.bannedUntil).toLocaleString('en-GB')}.
                 Are you sure you want to unban them?
               </p>
             </div>

@@ -15,36 +15,27 @@ import { detectLanguage, MSG, RESET_MSG, HELP_MSG, isGreeting, FAV_MSG, HIST_MSG
 import { logWAError, logWAWarning } from '@/lib/wa-logger';
 import { sendEmail } from '@/lib/email';
 import { safeEstimateDistance, safeEstimateDistanceFinal } from '@/lib/geocode-safe';
+import { signPriceQuote, verifyPriceQuote, normalizeAddressForMatch } from '@/lib/price-lock';
 import { handleRatingClick, handleRatingComplaintInput, handleComplaintConfirm, sendRatingButtons } from '@/lib/wa-rating';
 import { computePrice, computePriceWithDetails } from '@/lib/price';
 import { trackRegistrationCompleted, trackBookingCreated, trackBookingFailed } from '@/lib/wa-analytics';
 import { limitOrThrow } from '@/lib/rate-limit';
 import { getInternalApiKey } from '@/lib/internal-api';
 import { applyCancellationPayment } from '@/lib/payment-processor';
+import { claimRideCancellation, releaseDriverAndRequeueQueuedRide, resolveCancellationFeeDkk } from '@/lib/ride-cancellation';
 import { normalizeLang } from '@/lib/lang';
 import { emailVerifyCode } from '@/lib/customer-i18n';
 import { releaseOfferLock } from '@/lib/location-flush';
+import { findUserByPhone, handleMeterConfirmation, handleMeterDisputeInput } from '@/lib/wa-meter-handlers';
 
-// Idempotency guard: Meta may redeliver the same message. Track recently
-// processed message ids to avoid double-processing (double booking/charge).
-const processedMessageIds = new Map<string, number>();
-const MESSAGE_ID_TTL_MS = 5 * 60 * 1000;
-const MESSAGE_ID_MAX = 1000;
+// Idempotency guard: Meta may redeliver the same message. Track processed
+// message ids durably (Redis 24h + in-memory fallback) to avoid
+// double-processing (double booking/charge) — حتى بعد إعادة تشغيل الخادم.
+import waReplayGuard from '@/lib/wa-replay-guard';
 
-function isDuplicateMessageId(msgId?: string): boolean {
+async function isDuplicateMessageId(msgId?: string): Promise<boolean> {
   if (!msgId) return false;
-  const now = Date.now();
-
-  if (processedMessageIds.has(msgId)) return true;
-
-  if (processedMessageIds.size >= MESSAGE_ID_MAX) {
-    for (const [id, ts] of processedMessageIds) {
-      if (now - ts > MESSAGE_ID_TTL_MS) processedMessageIds.delete(id);
-    }
-    if (processedMessageIds.size >= MESSAGE_ID_MAX) processedMessageIds.clear();
-  }
-  processedMessageIds.set(msgId, now);
-  return false;
+  return waReplayGuard.checkAndMark(msgId);
 }
 
 const NEW_USER_PROMPT: Record<'ar' | 'dk' | 'en', string> = {
@@ -273,10 +264,6 @@ function validateName(value: string): string | null {
 // Users & Registration (مطابق للخادم)
 // ========================
 
-async function findUserByPhone(phone: string) {
-  try { return await prisma.user.findFirst({ where: { phone: phone.trim() } }); }
-  catch { return null; }
-}
 
 type WaLang = 'ar' | 'dk' | 'en';
 
@@ -373,9 +360,10 @@ async function doRegister(
 ): Promise<{ ok: boolean; uid?: number; error?: string }> {
   const l = lang === 'ar' ? 'ar' : lang === 'dk' ? 'dk' : 'en';
   const msg = {
-    ar: { emailExists: 'هذا البريد مسجل مسبقاً', failed: 'فشل التسجيل' },
-    dk: { emailExists: 'Denne email er allerede registreret', failed: 'Registrering mislykkedes' },
-    en: { emailExists: 'This email is already registered', failed: 'Registration failed' },
+    // رسالة عامة موحدة (بلا تمييز بين وجود البريد وعدمه) — منع تعداد المستخدمين
+    ar: { emailExists: 'إذا كان هذا البريد مسجلاً لدينا فسيصلك رمز التحقق. إذا كان لديك حساب بالفعل، سجّل الدخول بدلاً من ذلك.', failed: 'فشل التسجيل' },
+    dk: { emailExists: 'Hvis denne email er registreret, modtager du en bekræftelseskode. Hvis du allerede har en konto, skal du logge ind i stedet.', failed: 'Registrering mislykkedes' },
+    en: { emailExists: 'If this email is registered, a verification code will be sent to it. If you already have an account, please log in instead.', failed: 'Registration failed' },
   };
   try {
     const exists = await prisma.user.findUnique({ where: { email: email.trim() } });
@@ -574,118 +562,6 @@ async function reverseGeocode(lat: number, lon: number): Promise<string | null> 
 // Confirm booking handler (extracted for reuse)
 // ========================
 
-async function handleMeterConfirmation(phone: string, rideId: number, isYes: boolean) {
-  const user = await findUserByPhone(phone);
-  if (!user) return;
-
-  const ride = await (prisma as any).ride.findUnique({
-    where: { id: rideId },
-    select: { id: true, userId: true, meterPriceDriver: true, meterPriceStatus: true, status: true },
-  });
-  if (!ride || ride.userId !== user.id) return;
-
-  const driverPrice = ride.meterPriceDriver || 0;
-  const s = await getUserSession(phone);
-  const lang = (s?.collected?.['_language'] as 'ar' | 'dk' | 'en') || 'en';
-
-  if (!driverPrice || ride.meterPriceStatus !== 'PENDING') {
-    await sendWA(phone, lang === 'ar' ? 'لا يوجد سعر عداد معلّق للتأكيد.' : lang === 'dk' ? 'Ingen afventende taxameterpris at bekræfte.' : 'No pending meter price to confirm.');
-    return;
-  }
-
-  if (isYes) {
-    await (prisma as any).ride.update({
-      where: { id: rideId },
-      data: {
-        meterPriceRider: driverPrice,
-        meterPriceStatus: 'CONFIRMED',
-        meterPriceConfirmedAt: new Date(),
-        price: driverPrice,
-      },
-    });
-
-    // Keep the active invoice in sync with the confirmed meter price so the
-    // customer is billed the real amount instead of the booking estimate.
-    try {
-      const invoice = await prisma.invoice.findFirst({
-        where: { rideId, status: 1 },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (invoice) {
-        await prisma.invoice.update({
-          where: { id: invoice.id },
-          data: { paymentAmount: driverPrice },
-        });
-      }
-    } catch (e) {
-      logWAError('meter_confirm_invoice_update_failed', e);
-    }
-
-    await sendWA(phone, lang === 'ar' ? `✅ تم تأكيد السعر: ${driverPrice} DKK. شكراً لأمانتك!` : lang === 'dk' ? `✅ Pris bekræftet: ${driverPrice} DKK. Tak for din ærlighed!` : `✅ Price confirmed: ${driverPrice} DKK. Thank you for your honesty!`);
-    sendRatingButtons(phone, rideId).catch(() => {});
-    sendCommandList(phone, lang);
-  } else {
-    const sess = s || createSession(phone, { stage: 'booking', userId: user.id, userExists: true, firstName: user.firstName || '' });
-    sess.collected['_meterDisputeRideId'] = String(rideId);
-    sess.collected['_meterDisputeDriverPrice'] = String(driverPrice);
-    touchSession(sess);
-    await sendWA(phone, lang === 'ar' ? `❓ السائق أبلغ عن ${driverPrice} DKK. ما هو سعر العداد الفعلي؟ الرجاء إدخال المبلغ الصحيح بالكرون.` : lang === 'dk' ? `❓ Chaufføren oplyste ${driverPrice} DKK. Hvad var den faktiske taxameterpris? Indtast det korrekte beløb i DKK.` : `❓ The driver reported ${driverPrice} DKK. What was the actual meter price? Please enter the correct amount in DKK.`);
-  }
-}
-
-async function handleMeterDisputeInput(phone: string, msg: string) {
-  const s = await getUserSession(phone);
-  if (!s?.collected?.['_meterDisputeRideId']) return false;
-  const rideId = parseInt(s.collected['_meterDisputeRideId']);
-  const driverPrice = parseInt(s.collected['_meterDisputeDriverPrice'] || '0');
-  const entered = parseFloat(msg);
-  const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
-
-  if (isNaN(entered) || entered <= 0) {
-    await sendWA(phone, lang === 'ar' ? 'الرجاء إدخال مبلغ صحيح بالكرون.' : lang === 'dk' ? 'Indtast venligst et gyldigt beløb i DKK.' : 'Please enter a valid amount in DKK.');
-    return true;
-  }
-
-  await (prisma as any).ride.update({
-    where: { id: rideId },
-    data: {
-      meterPriceRider: entered,
-      meterPriceStatus: 'DISPUTED',
-    },
-  });
-
-  // Send email to admins
-  try {
-    const admins = await prisma.user.findMany({
-      where: { role: { in: ['ADMIN', 'SUPER_ADMIN'] }, emailVerified: true },
-      select: { email: true },
-    });
-    const adminEmails = admins.map(a => a.email).filter(Boolean);
-    if (adminEmails.length > 0) {
-      await Promise.all(adminEmails.map(email =>
-        sendEmail(email,
-          `URGENT: Meter Price Dispute - Ride #${rideId}`,
-          `<h2>Meter Price Dispute</h2>
-          <p><strong>Ride #${rideId}</strong></p>
-          <p><strong>Driver reported:</strong> ${driverPrice} DKK</p>
-          <p><strong>Rider reported:</strong> ${entered} DKK</p>
-          <p><strong>Difference:</strong> ${Math.abs(driverPrice - entered)} DKK</p>
-          <p><strong>Status:</strong> DISPUTED - Requires investigation</p>
-          <p>This may be an attempted overcharge. Please review immediately.</p>`).catch(() => {})
-      ));
-    }
-  } catch {}
-
-  delete s.collected['_meterDisputeRideId'];
-  delete s.collected['_meterDisputeDriverPrice'];
-  touchSession(s);
-
-  await sendWA(phone, lang === 'ar' ? `تم تسجيل السعر ${entered} DKK. سيقوم فريقنا بالتحقيق والتواصل معك عند الحاجة. شكراً لك.` : lang === 'dk' ? `Noteret. Prisen er registreret som ${entered} DKK. Vores team vil undersøge sagen og kontakte dig om nødvendigt. Tak.` : `Noted. The price has been recorded as ${entered} DKK. Our team will investigate and contact you if needed. Thank you.`);
-  sendRatingButtons(phone, rideId).catch(() => {});
-  sendCommandList(phone, lang);
-  return true;
-}
-
 async function handleEditRideAddress(phone: string, rideId: number) {
   const user = await findUserByPhone(phone);
   let s = await getUserSession(phone);
@@ -879,6 +755,9 @@ async function handleEditAddressInput(phone: string, msg: string) {
         : `\n\n💰 New estimated price: ${estimate.price} DKK (distance: ~${Math.round(estimate.distance * 10) / 10} km)\n(Previous price: ${ride.price} DKK)`;
     replyText += priceLine;
     s.collected['_estimatedPrice'] = String(estimate.price);
+    if (estimate.lockToken) {
+      s.collected['_priceLockToken'] = estimate.lockToken;
+    }
   } else {
     replyText += lang === 'ar'
       ? '\n\n⚠️ تعذر حساب السعر التقديري.'
@@ -966,6 +845,9 @@ async function handleRebook(phone: string, rideId: number) {
   const estimate = await computePriceEstimate(s);
   if (estimate) {
     s.collected['_estimatedPrice'] = String(estimate.price);
+    if (estimate.lockToken) {
+      s.collected['_priceLockToken'] = estimate.lockToken;
+    }
     s.collected['_awaitingConfirm'] = 'true';
     touchSession(s);
 
@@ -1202,7 +1084,7 @@ async function sendPickupEtaMessage(s: BotSession, phone: string, lang: 'ar' | '
   return true;
 }
 
-async function computePriceEstimate(s: BotSession): Promise<{ price: number; distance: number; vtName: string; minimumApplied: boolean; originalPrice: number; basePrice: number; trafficSurcharge: number } | null> {
+async function computePriceEstimate(s: BotSession): Promise<{ price: number; distance: number; vtName: string; minimumApplied: boolean; originalPrice: number; basePrice: number; trafficSurcharge: number; lockToken: string } | null> {
   const rawPickup = s.collected.pickupAddress || '';
   const rawDropoff = s.collected.dropoffAddress || '';
 
@@ -1328,9 +1210,28 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
   const basePrice = basePriceDetails.finalPrice;
   const trafficSurcharge = Math.max(0, price - basePrice);
 
+  // قفل السعر الموقّع: الحجز خلال الصلاحية يعتمد قيم العرض دون إعادة حساب
+  const lockToken = signPriceQuote({
+    distanceKm: dist,
+    durationMin: dur,
+    price,
+    vehicleTypeId: vid ?? 0,
+    isScheduled,
+    pickupTime: pTime.toISOString(),
+    pickupAddress: pickupResolved!.address,
+    dropoffAddress: dropoffResolved!.address,
+    stopAddress: stopResolved?.address || null,
+    pickupLat: pickupResolved!.lat ?? 0,
+    pickupLon: pickupResolved!.lon ?? 0,
+    dropoffLat: dropoffResolved!.lat ?? 0,
+    dropoffLon: dropoffResolved!.lon ?? 0,
+    stopLat: stopResolved?.lat ?? null,
+    stopLon: stopResolved?.lon ?? null,
+  });
+
   console.log('[WA estimate] price:', price, 'DKK, vehicle:', vtName, 'id:', vid, 'minApplied:', minimumApplied, 'original:', originalPrice, 'base:', basePrice, 'traffic:', trafficSurcharge);
 
-  return { price, distance: dist, vtName, minimumApplied, originalPrice, basePrice, trafficSurcharge };
+  return { price, distance: dist, vtName, minimumApplied, originalPrice, basePrice, trafficSurcharge, lockToken };
 }
 
 // Extra lines showing the traffic breakdown (only when there is a surcharge)
@@ -1799,10 +1700,30 @@ async function doCreateBooking(
   if (c.pickupTimeISO) { pTime = new Date(c.pickupTimeISO); if (isNaN(pTime.getTime())) pTime = new Date(); }
   else pTime = new Date();
 
+  // =========================================================================
+  // قفل السعر: توكن العرض الموقّع (من التقدير الأخير) يُعتمد إن كان صالحاً
+  // ومطابقاً — بلا إعادة استدعاء محركات المسافة/التسعير. أي عدم تطابق أو
+  // انتهاء صلاحية → الحساب الطبيعي كما كان.
+  // =========================================================================
+  const lockCandidate = c._priceLockToken ? verifyPriceQuote(String(c._priceLockToken)) : null;
+  const lockMatches = lockCandidate && (
+    lockCandidate.vehicleTypeId === vid &&
+    lockCandidate.isScheduled === isSched &&
+    normalizeAddressForMatch(lockCandidate.pickupAddress) === normalizeAddressForMatch(pickupResolved.address) &&
+    normalizeAddressForMatch(lockCandidate.dropoffAddress) === normalizeAddressForMatch(dropoffResolved.address) &&
+    normalizeAddressForMatch(lockCandidate.stopAddress || '') === normalizeAddressForMatch(stopResolved?.address || '') &&
+    // الوقت ملزم للمجدولة فقط — الفوري = الآن في العرض والتنفيذ معاً
+    (lockCandidate.isScheduled
+      ? Math.abs(pTime.getTime() - new Date(lockCandidate.pickupTime).getTime()) / 60000 <= 3
+      : true)
+  );
+  const lockedQuote = lockMatches ? lockCandidate : null;
+
   // Calculate distance — with stop if present (pickup → stop → dropoff).
   // Final stage before sending the confirmation with the price: in peak hours
   // this uses Google's traffic-aware matrix, otherwise the free OSRM engine.
   let dist = 0, dur = 0;
+  if (!lockedQuote) {
   try {
 
     if (stopResolved) {
@@ -1832,8 +1753,14 @@ async function doCreateBooking(
   } catch { return { ok: false, error: 'route_failed' }; }
 
   if (dist < 0.1) return { ok: false, error: 'distance_too_short' };
+  } else {
+    dist = lockedQuote.distanceKm;
+    dur = lockedQuote.durationMin;
+  }
 
-  const price = await computePrice(dist, dur, pTime, vid, { isScheduled: isSched });
+  const price = lockedQuote
+    ? lockedQuote.price
+    : await computePrice(dist, dur, pTime, vid, { isScheduled: isSched });
 
   const isMeter = paymentMethod === 'meter';
   const isInvoice = paymentMethod === 'invoice';
@@ -1867,6 +1794,7 @@ async function doCreateBooking(
       paymentMethod: dbPaymentMethod,
       explanation,
       driverNote: isMeter ? 'CASH - METER RIDE' : null,
+      bookingSource: 'whatsapp',
       vehicleTypeId: vid, driverQueue: [],
     },
     include: { vehicleType: { select: { title: true } } },
@@ -2014,18 +1942,31 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
 
   // The most recent ride determines the cancellation window.
   const latestRide = activeRides[0];
-  // Cancellation is allowed within 3 minutes of the DRIVER ACCEPTING the ride
-  // (not of booking). If no driver has accepted yet, cancellation is allowed.
+  const now = new Date();
+
+  // توحيد القواعد مع الويب: فورية → 3 دقائق من قبول السائق؛
+  // مجدولة → حتى موعد الالتقاط فقط (رسوم 50 ضمن آخر 30 دقيقة).
+  const isScheduled = Boolean(latestRide.scheduled);
   const acceptedAt = latestRide.acceptedAt;
   const elapsedSec = acceptedAt
-    ? (Date.now() - new Date(acceptedAt).getTime()) / 1000
+    ? (now.getTime() - new Date(acceptedAt).getTime()) / 1000
     : 0;
 
-  // More than 3 minutes since driver acceptance -> reject and ask to contact support.
-  if (elapsedSec > 180) {
+  if (!isScheduled && elapsedSec > 180) {
+    // More than 3 minutes since driver acceptance -> reject and ask to contact support.
     const supportPhone = await getSupportPhone();
     await sendWA(phone, MSG.cancelTooLate[lang] + '\n\n' + SUPPORT_CANCEL_HINT[lang](supportPhone));
     return;
+  }
+
+  if (isScheduled && latestRide.pickupTime) {
+    const pickupTime = new Date(latestRide.pickupTime);
+    if (now.getTime() >= pickupTime.getTime()) {
+      // بعد موعد الالتقاط لا يُلغى ذاتياً — دعم
+      const supportPhone = await getSupportPhone();
+      await sendWA(phone, MSG.cancelTooLate[lang] + '\n\n' + SUPPORT_CANCEL_HINT[lang](supportPhone));
+      return;
+    }
   }
 
   try {
@@ -2034,7 +1975,22 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
       const rideId = cancellationRide.id;
       const hasDriver = Boolean(cancellationRide.driverId);
 
-      // Refund card/invoice payment if present (no fee within 3 minutes).
+      // نفس قواعد الرسوم للويب: مجدولة ضمن آخر 30 دقيقة → 50 DKK،
+      // وإلا صفر — تُسجَّل مع المطالبة لتقرأها مسارات التسوية المتأخرة.
+      const feeDkk = resolveCancellationFeeDkk(cancellationRide, now);
+
+      // المطالبة الذرية المشتركة (ويب/واتسآب/طلب مكرر): فائز واحد فقط —
+      // لا إلغاء مزدوج ولا عمليات مالية مكررة ولا تحرير سائق مكرر.
+      const claim = await claimRideCancellation(prisma as any, rideId, {
+        canceledBy: 'user',
+        cancellationReason: 'whatsapp',
+        cancellationFeeOre: Math.round(feeDkk * 100),
+      });
+      if (!claim.claimed) {
+        continue;
+      }
+
+      // بعد المطالبة: معالجة الدفع (Refund/إلغاء تفويض) وفق الرسوم الموحدة
       let waPaymentStatus = cancellationRide.paymentStatus;
       if (cancellationRide.paymentMethod === 'card' || cancellationRide.paymentMethod === 'invoice') {
         const paymentResult = await applyCancellationPayment(
@@ -2042,7 +1998,7 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
             ...cancellationRide,
             savedPaymentMethod: cancellationRide.savedPaymentMethod,
           },
-          0
+          feeDkk
         ).catch((e: any) => {
           console.error('[wa] cancel refund failed', e);
           return null;
@@ -2052,17 +2008,23 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
         }
       }
 
-      await (prisma as any).ride.update({
-        where: { id: rideId },
-        data: {
+      // تحديث شرطي لحالة الدفع — على الرحلة التي طالبناها نحن فقط،
+      // ودون الكتابة فوق تسوية أحدث سجلها Webhook متزامن
+      // (PAID/REFUNDED/REFUNDING لا تُستبدل بنتيجة قديمة).
+      await (prisma as any).ride.updateMany({
+        where: {
+          id: rideId,
           status: 'CANCELED',
           canceledBy: 'user',
-          cancellationReason: 'whatsapp',
+          paymentStatus: { notIn: ['PAID', 'REFUNDED', 'REFUNDING'] },
+        },
+        data: {
           paymentStatus: waPaymentStatus,
         },
       });
 
       cleanupScheduledOffer(rideId);
+      (global as any).clearPendingDispatchState?.(rideId);
 
       if (hasDriver) {
         const io = (global as any).io;
@@ -2082,6 +2044,8 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
             where: { id: cancellationRide.driverId, currentRideId: rideId },
             data: { currentRideId: null, isBusy: false, rideAccepted: 0 },
           });
+          // الرحلة المكدسة (سلسلة) تعود للتوزيع بدل البقاء يتيمة
+          await releaseDriverAndRequeueQueuedRide(prisma as any, cancellationRide.driverId);
         } catch {}
         try {
           const driver = await prisma.comDriver.findUnique({ where: { id: cancellationRide.driverId }, select: { drPhone: true } });
@@ -2097,6 +2061,11 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
           }
         } catch {}
       }
+    }
+
+    // إعادة التوزيع بعد الإلغاء (رحلة مكدسة أُعيدت أو عروض مجدولة أُلغيت)
+    if (typeof (global as any).checkForNewRides === 'function') {
+      (global as any).checkForNewRides().catch(() => {});
     }
 
     if (existing) {
@@ -2332,6 +2301,9 @@ async function sendBookingSummaryAndConfirm(s: BotSession, phone: string, lang: 
   summary += waPriceBreakdown(lang, estimate);
 
   s.collected['_estimatedPrice'] = String(estimate.price);
+  if (estimate.lockToken) {
+    s.collected['_priceLockToken'] = estimate.lockToken;
+  }
   touchSession(s);
 
   const buttons: { id: string; title: string }[] = lang === 'ar'
@@ -2483,7 +2455,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
   if (meterYesMatch || meterNoMatch) {
     const rideId = parseInt(meterYesMatch ? meterYesMatch[1] : meterNoMatch![1]);
     const isYes = !!meterYesMatch;
-    await handleMeterConfirmation(phone, rideId, isYes);
+    await handleMeterConfirmation(phone, rideId, isYes, (lang) => sendCommandList(phone, lang as WaLang));
     return;
   }
 
@@ -2885,6 +2857,23 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     const methodKey = msg.slice(4);
     const VALID_PAYMENT_KEYS = ['meter', 'fixed', 'invoice', 'paypal', 'revolut'];
     if (VALID_PAYMENT_KEYS.includes(methodKey)) {
+      // عملاء واتسآب هم عملاء كل القنوات: نفس شرط الأهلية للدفع بالفاتورة
+      // (canPayByInvoice) — لا يتجاوز قائمة العرض بطلب مباشر.
+      if (methodKey === 'invoice') {
+        const invoiceUser = await findUserByPhone(phone);
+        if (invoiceUser?.canPayByInvoice !== true) {
+          const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
+          await sendWA(
+            phone,
+            lang === 'ar'
+              ? 'الدفع بالفاتورة غير متاح لحسابك حالياً. يرجى اختيار طريقة دفع أخرى.'
+              : lang === 'dk'
+                ? 'Fakturabetaling er ikke tilgængelig for din konto i øjeblikket. Vælg venligst en anden betalingsmetode.'
+                : 'Invoice payment is not available for your account right now. Please choose another payment method.'
+          );
+          return;
+        }
+      }
       delete s.collected['_awaitingPaymentMethod'];
       s.collected.paymentPreference = methodKey;
       touchSession(s);
@@ -2917,6 +2906,9 @@ async function handleMessage(phone: string, text: string, contactName: string) {
           + waPriceBreakdown(plang, estimate);
         replyText += priceLine;
         s.collected['_estimatedPrice'] = String(estimate.price);
+        if (estimate.lockToken) {
+          s.collected['_priceLockToken'] = estimate.lockToken;
+        }
         if (estimate.minimumApplied) {
           replyText += '\n' + MSG.minimumFareNote[plang](estimate.price);
         }
@@ -3033,7 +3025,7 @@ export async function POST(request: NextRequest) {
           if (!phone) continue;
 
           // Skip redelivered messages (Meta retries can cause duplicate charges)
-          if (isDuplicateMessageId(msg.id)) continue;
+          if (await isDuplicateMessageId(msg.id)) continue;
 
           // Per-phone rate limit to prevent cost-abuse (OpenAI) and DB spam
           try {

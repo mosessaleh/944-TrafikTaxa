@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { hashPassword, setSessionCookie, signToken } from '@/lib/auth';
+import { hashPassword } from '@/lib/auth';
 import { sendEmail } from '@/lib/email';
 import { validateRequestOrigin } from '@/lib/security-headers';
 import { normalizeLang } from '@/lib/lang';
@@ -37,7 +37,16 @@ export async function POST(req: Request){
     const data = parsed.data;
 
     const exists = await prisma.user.findUnique({ where: { email: data.email } });
-    if (exists) return NextResponse.json({ ok:false, error:'If this email is registered, you will receive a verification code' }, { status:200 });
+    if (exists) {
+      // استجابة موحدة مع حالة التسجيل الجديد (بلا تمييز) — منع تعداد البريد.
+      // لا يُرسل رمز تحقق لبريد مسجّل مسبقاً، ويستطيع المستخدم تسجيل الدخول
+      // أو طلب إعادة الرمز من صفحة التحقق.
+      return NextResponse.json({
+        ok: true,
+        mail: true,
+        next: `/verify?email=${encodeURIComponent(data.email)}`
+      }, { status: 200 });
+    }
 
     const hashedPassword = await hashPassword(data.password);
     const code = crypto.randomInt(100000, 999999).toString();
@@ -64,11 +73,9 @@ export async function POST(req: Request){
     const { subject, html } = emailVerifyCode(lang, user.firstName, code);
     const mail = await sendEmail(data.email, subject, html);
 
-    const token = signToken({ id: user.id, type: 'user', role: user.role });
-    await setSessionCookie(token);
-    const res = NextResponse.json({ ok:true, mail: mail.ok, next: `/verify?email=${encodeURIComponent(user.email)}` });
-
-    return res;
+    // أمنياً: لا جلسة قبل إثبات ملكية البريد — المستخدم يسجل الدخول
+    // بعد إدخال رمز التحقق (تطبيق العملاء والموقع يتجهان لتسجيل الدخول).
+    return NextResponse.json({ ok:true, mail: mail.ok, next: `/verify?email=${encodeURIComponent(user.email)}` });
   }catch(e:any){
     const errorMessage = process.env.NODE_ENV === 'production' ? 'Registration failed' : (e?.message || 'Invalid');
     return NextResponse.json({ ok:false, error: errorMessage }, { status:400 });

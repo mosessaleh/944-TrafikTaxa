@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
 import { getUserFromCookie } from '@/lib/auth';
-import { safeEstimateDistanceFinal } from '@/lib/geocode-safe';
+import { safeEstimateDistanceFinal, resolveVerifiedLocation } from '@/lib/geocode-safe';
 import { computePrice } from '@/lib/price';
 import { validateCSRFMiddleware } from '@/lib/csrf';
 import { clientIpKey, limitOrThrow, limitCSRFValidationFailures } from '@/lib/rate-limit';
@@ -12,6 +12,7 @@ import { calculateDistance } from '@/lib/distance';
 import { authorizeCardPayment } from '@/lib/payment-processor';
 import { notifyBookingConfirmedUnified } from '@/lib/notification-service';
 import { getInternalApiKey } from '@/lib/internal-api';
+import { verifyPriceQuote, normalizeAddressForMatch, type PriceQuotePayload } from '@/lib/price-lock';
 
 const prismaAny = prisma as any;
 
@@ -149,6 +150,8 @@ const createBookingSchema = z.object({
     .max(500, "Driver note is too long")
     .optional()
     .nullable(),
+  // قفل سعر موقّع من عرض سابق — إن كان صالحاً ومطابقاً تُعتمد قيمه دون إعادة حساب
+  quoteToken: z.string().max(4000).optional(),
 }).superRefine((data, ctx) => {
   const now = new Date();
   const maxFuture = new Date();
@@ -424,6 +427,8 @@ export async function POST(request: NextRequest) {
       scheduled: rawData.scheduled === 'true' || rawData.scheduled === true,
       pickupTime: rawData.pickupTime, // Keep as string for date validation
       driverNote: typeof rawData.driverNote === 'string' ? sanitizeInput(rawData.driverNote, 'text') : null,
+      // توكن قفل السعر: يُمرَّر كما هو (خاضع للتحقق بالتوقيع — لا تعقيم محتوى)
+      quoteToken: typeof rawData.quoteToken === 'string' ? rawData.quoteToken : undefined,
       longWaitAccepted: rawData.longWaitAccepted === 'true' || rawData.longWaitAccepted === true
     };
 
@@ -515,81 +520,156 @@ export async function POST(request: NextRequest) {
     // traffic is used; for immediate rides this resolves to live traffic ("now").
     const departureTime = new Date(validatedData.pickupTime);
 
-    let distanceKm: number, durationMin: number;
-    try {
-      if (validatedData.stopAddress) {
-        const firstLeg = await safeEstimateDistanceFinal(
-          {
-            address: validatedData.pickupAddress,
-            lat: validatedData.pickupLat || null,
-            lon: validatedData.pickupLon || null
-          },
-          {
-            address: validatedData.stopAddress,
-            lat: validatedData.stopLat || null,
-            lon: validatedData.stopLon || null
-          },
-          departureTime
-        );
-        const secondLeg = await safeEstimateDistanceFinal(
-          {
-            address: validatedData.stopAddress,
-            lat: validatedData.stopLat || null,
-            lon: validatedData.stopLon || null
-          },
-          {
-            address: validatedData.dropoffAddress,
-            lat: validatedData.dropoffLat || null,
-            lon: validatedData.dropoffLon || null
-          },
-          departureTime
-        );
-        distanceKm = firstLeg.distanceKm + secondLeg.distanceKm;
-        durationMin = firstLeg.durationMin + secondLeg.durationMin;
-      } else {
-        const result = await safeEstimateDistanceFinal(
-          {
-            address: validatedData.pickupAddress,
-            lat: validatedData.pickupLat || null,
-            lon: validatedData.pickupLon || null
-          },
-          {
-            address: validatedData.dropoffAddress,
-            lat: validatedData.dropoffLat || null,
-            lon: validatedData.dropoffLon || null
-          },
-          departureTime
-        );
-        distanceKm = result.distanceKm;
-        durationMin = result.durationMin;
+    // مواقع مُتحقق منها: إحداثيات العميل تُقبل فقط إذا كانت متسقة مع
+    // ترميز العنوان الخادمي (تفاوت ≤ 2كم) — منع خفض السعر بإحداثيات
+    // مزيفة، وضمان أن موقع الالتقاط المخزَّن للسائق مطابق للعنوان.
+    let pickupLoc: { lat: number; lon: number; source: string };
+    let dropoffLoc: { lat: number; lon: number; source: string };
+    let stopLoc: { lat: number; lon: number; source: string } | null = null;
+    let distanceKm: number;
+    let durationMin: number;
+    let price: number;
+    const pickupTime = departureTime;
+
+    // =========================================================================
+    // قفل السعر المعروض: إن وصل توكن صالح ومطابق (التوقيع سليم، غير منتهٍ،
+    // نفس المركبة/النوع/العناوين/الوقت) نعتمد قيم العرض كما هي — بلا
+    // إعادة استدعاء محركات المسافة/التسعير. أي عدم تطابق → الحساب الطبيعي.
+    // =========================================================================
+    let lockedQuote: PriceQuotePayload | null = null;
+    if (validatedData.quoteToken) {
+      const candidate = verifyPriceQuote(validatedData.quoteToken);
+      if (candidate) {
+        const sameVehicle = candidate.vehicleTypeId === validatedData.vehicleTypeId;
+        const sameMode = candidate.isScheduled === validatedData.scheduled;
+        const sameAddresses =
+          normalizeAddressForMatch(candidate.pickupAddress) === normalizeAddressForMatch(validatedData.pickupAddress) &&
+          normalizeAddressForMatch(candidate.dropoffAddress) === normalizeAddressForMatch(validatedData.dropoffAddress) &&
+          normalizeAddressForMatch(candidate.stopAddress || '') === normalizeAddressForMatch(validatedData.stopAddress || '');
+        // الوقت ملزم للمجدولة فقط: الفوري = "الآن" في العرض والتنفيذ معاً
+        // (الموقع يرسل وقتاً مستقبلياً بفارق دقائق للفوري — لا ينقض القفل)
+        const samePickupTime = candidate.isScheduled
+          ? Math.abs(
+              new Date(validatedData.pickupTime).getTime() - new Date(candidate.pickupTime).getTime()
+            ) / 60000 <= 3
+          : true;
+        if (sameVehicle && sameMode && sameAddresses && samePickupTime) {
+          lockedQuote = candidate;
+        }
       }
-    } catch (error: any) {
-      console.error('[API] Distance calculation failed:', error);
-      return NextResponse.json(
-        { ok: false, error: 'Unable to calculate route for the selected addresses. Please choose different pickup and dropoff locations.' },
-        { status: 400 }
+    }
+
+    if (lockedQuote) {
+      // اعتماد قيم العرض الموقّع — بلا ترميز ولا محركات مسافة/تسعير
+      pickupLoc = { lat: lockedQuote.pickupLat, lon: lockedQuote.pickupLon, source: 'quote_lock' };
+      dropoffLoc = { lat: lockedQuote.dropoffLat, lon: lockedQuote.dropoffLon, source: 'quote_lock' };
+      stopLoc = Number.isFinite(lockedQuote.stopLat as any) && Number.isFinite(lockedQuote.stopLon as any)
+        ? { lat: lockedQuote.stopLat as number, lon: lockedQuote.stopLon as number, source: 'quote_lock' }
+        : null;
+      distanceKm = lockedQuote.distanceKm;
+      durationMin = lockedQuote.durationMin;
+      price = lockedQuote.price;
+    } else {
+      try {
+        pickupLoc = await resolveVerifiedLocation({
+          address: validatedData.pickupAddress,
+          lat: validatedData.pickupLat ?? null,
+          lon: validatedData.pickupLon ?? null
+        });
+        dropoffLoc = await resolveVerifiedLocation({
+          address: validatedData.dropoffAddress,
+          lat: validatedData.dropoffLat ?? null,
+          lon: validatedData.dropoffLon ?? null
+        });
+        if (validatedData.stopAddress) {
+          stopLoc = await resolveVerifiedLocation({
+            address: validatedData.stopAddress,
+            lat: validatedData.stopLat ?? null,
+            lon: validatedData.stopLon ?? null
+          });
+        }
+      } catch (error: any) {
+        console.error('[API] Address verification failed:', error);
+        return NextResponse.json(
+          { ok: false, error: 'Unable to geocode the selected addresses. Please check them and try again.' },
+          { status: 400 }
+        );
+      }
+
+      try {
+        if (validatedData.stopAddress) {
+          const firstLeg = await safeEstimateDistanceFinal(
+            {
+              address: validatedData.pickupAddress,
+              lat: pickupLoc.lat,
+              lon: pickupLoc.lon
+            },
+            {
+              address: validatedData.stopAddress,
+              lat: stopLoc!.lat,
+              lon: stopLoc!.lon
+            },
+            departureTime
+          );
+          const secondLeg = await safeEstimateDistanceFinal(
+            {
+              address: validatedData.stopAddress,
+              lat: stopLoc!.lat,
+              lon: stopLoc!.lon
+            },
+            {
+              address: validatedData.dropoffAddress,
+              lat: dropoffLoc.lat,
+              lon: dropoffLoc.lon
+            },
+            departureTime
+          );
+          distanceKm = firstLeg.distanceKm + secondLeg.distanceKm;
+          durationMin = firstLeg.durationMin + secondLeg.durationMin;
+        } else {
+          const result = await safeEstimateDistanceFinal(
+            {
+              address: validatedData.pickupAddress,
+              lat: pickupLoc.lat,
+              lon: pickupLoc.lon
+            },
+            {
+              address: validatedData.dropoffAddress,
+              lat: dropoffLoc.lat,
+              lon: dropoffLoc.lon
+            },
+            departureTime
+          );
+          distanceKm = result.distanceKm;
+          durationMin = result.durationMin;
+        }
+      } catch (error: any) {
+        console.error('[API] Distance calculation failed:', error);
+        return NextResponse.json(
+          { ok: false, error: 'Unable to calculate route for the selected addresses. Please choose different pickup and dropoff locations.' },
+          { status: 400 }
+        );
+      }
+
+      // Check minimum distance
+      if (distanceKm < 0.1) {
+        return NextResponse.json(
+          { ok: false, error: 'Pickup and dropoff locations are too close. Please choose different addresses.' },
+          { status: 400 }
+        );
+      }
+
+      // Calculate price
+      price = await computePrice(
+        distanceKm,
+        durationMin,
+        pickupTime,
+        validatedData.vehicleTypeId,
+        { isScheduled: validatedData.scheduled }
       );
     }
 
     console.log('[DEBUG] Distance calculation result:', { distanceKm, durationMin });
-
-    // Check minimum distance
-    if (distanceKm < 0.1) {
-      return NextResponse.json(
-        { ok: false, error: 'Pickup and dropoff locations are too close. Please choose different addresses.' },
-        { status: 400 }
-      );
-    }
-
-    // Calculate price
-    const pickupTime = departureTime;
-    const price = await computePrice(
-      distanceKm,
-      durationMin,
-      pickupTime,
-      validatedData.vehicleTypeId,
-      { isScheduled: validatedData.scheduled }
-    );
 
     if (validatedData.scheduled && price < settingsMinControls.minScheduledPrice) {
       return NextResponse.json(
@@ -644,9 +724,19 @@ export async function POST(request: NextRequest) {
         pickupAddress: validatedData.pickupAddress,
         dropoffAddress: validatedData.dropoffAddress,
         stopAddress: validatedData.stopAddress || null,
-        startLatLon: validatedData.pickupLat && validatedData.pickupLon ? { lat: validatedData.pickupLat, lon: validatedData.pickupLon } : null,
-        stopLatLon: validatedData.stopLat && validatedData.stopLon ? { lat: validatedData.stopLat, lon: validatedData.stopLon } : null,
-        endLatLon: validatedData.dropoffLat && validatedData.dropoffLon ? { lat: validatedData.dropoffLat, lon: validatedData.dropoffLon } : null,
+        // الملاحة: دبوس العميل (إن وُجد) — نقطة التقائه الخاصة به؛
+        // التسعير يعتمد المواقع المتحقق منها أعلاه.
+        startLatLon: validatedData.pickupLat && validatedData.pickupLon
+          ? { lat: validatedData.pickupLat, lon: validatedData.pickupLon }
+          : { lat: pickupLoc.lat, lon: pickupLoc.lon },
+        stopLatLon: stopLoc
+          ? (validatedData.stopLat && validatedData.stopLon
+              ? { lat: validatedData.stopLat, lon: validatedData.stopLon }
+              : { lat: stopLoc.lat, lon: stopLoc.lon })
+          : null,
+        endLatLon: validatedData.dropoffLat && validatedData.dropoffLon
+          ? { lat: validatedData.dropoffLat, lon: validatedData.dropoffLon }
+          : { lat: dropoffLoc.lat, lon: dropoffLoc.lon },
         scheduled: validatedData.scheduled,
         pickupTime,
         distanceKm: Number(distanceKm.toFixed(2)),
@@ -920,9 +1010,14 @@ export async function POST(request: NextRequest) {
     }, { status: 201 });
 
   } catch (error) {
-    console.error('[API] Error creating booking:', error);
-    console.error('[API] Error stack:', (error as any)?.stack);
-    console.error('[API] Error message:', (error as any)?.message);
+    // تسجيل آمن: بعض كائنات الأخطاء تنهار أثناء util.inspect (تخفي السبب
+    // الحقيقي) — نسجل الرسالة والمكدس كنصوص صريحة.
+    try {
+      console.error('[API] Error creating booking:', String((error as any)?.message || error));
+      console.error('[API] Error stack:', String((error as any)?.stack || '').split('\n').slice(0, 4).join(' | '));
+    } catch {
+      console.error('[API] Error creating booking: (unprintable error object)');
+    }
 
     if (error instanceof z.ZodError) {
       return NextResponse.json(

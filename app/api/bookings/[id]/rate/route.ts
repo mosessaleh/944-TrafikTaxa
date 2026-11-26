@@ -4,6 +4,7 @@ import { getUserFromRequest } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { createNotification } from '@/lib/notification-service';
 import { validateCSRFForBrowserRequest } from '@/lib/csrf';
+import { sanitizeAddress } from '@/lib/sanitize';
 
 const prismaAny = prisma as any;
 
@@ -61,14 +62,24 @@ export async function POST(
       return NextResponse.json({ ok: false, error: 'This ride has already been rated' }, { status: 409 });
     }
 
-    const [updatedRide, driver] = await prismaAny.$transaction(async (tx: any) => {
-      const nextRide = await tx.ride.update({
-        where: { id: bookingId },
+    const result = await prismaAny.$transaction(async (tx: any) => {
+      // المطالبة الذرية: فائز واحد فقط يسجل التقييم — طلبان متزامنان لا
+      // يحتسبان التقييم مرتين (لا يتكرر تحديث متوسط تقييم السائق وعداده).
+      const claimed = await tx.ride.updateMany({
+        where: { id: bookingId, customerRating: null },
         data: {
           customerRating: body.rating,
-          customerReview: body.review?.trim() ? body.review.trim() : null,
+          customerReview: body.review?.trim() ? sanitizeAddress(body.review.trim()).slice(0, 500) : null,
           customerRatedAt: new Date(),
         },
+      });
+
+      if (claimed.count === 0) {
+        return { alreadyRated: true };
+      }
+
+      const nextRide = await tx.ride.findUnique({
+        where: { id: bookingId },
         select: {
           id: true,
           customerRating: true,
@@ -89,7 +100,7 @@ export async function POST(
       });
 
       if (!currentDriver) {
-        return [nextRide, null] as const;
+        return { nextRide, driver: null };
       }
 
       const currentRating = Number(currentDriver.rating || 5);
@@ -108,7 +119,7 @@ export async function POST(
           select: { id: true, rating: true, drFname: true },
         });
 
-        return [nextRide, updatedDriver] as const;
+        return { nextRide, driver: updatedDriver };
       }
 
       if (body.rating === 1) {
@@ -118,7 +129,7 @@ export async function POST(
           data: { rating: nextRating },
           select: { id: true, rating: true, drFname: true },
         });
-        return [nextRide, updatedDriver] as const;
+        return { nextRide, driver: updatedDriver };
       }
 
       if (body.rating === 2 || body.rating === 3) {
@@ -128,11 +139,17 @@ export async function POST(
           data: { rating: nextRating },
           select: { id: true, rating: true, drFname: true },
         });
-        return [nextRide, updatedDriver] as const;
+        return { nextRide, driver: updatedDriver };
       }
 
-      return [nextRide, null] as const;
+      return { nextRide, driver: null };
     });
+
+    if ((result as any)?.alreadyRated) {
+      return NextResponse.json({ ok: false, error: 'This ride has already been rated' }, { status: 409 });
+    }
+
+    const { nextRide: updatedRide, driver } = result as any;
 
     if (driver) {
       createNotification(user.id, {

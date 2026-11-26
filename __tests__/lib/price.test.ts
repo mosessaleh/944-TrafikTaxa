@@ -154,7 +154,7 @@ describe('computePrice', () => {
     const result = await computePrice(10, 20, date, 1);
 
     expect(result).toBe(300);
-    expect(mockCacheManager.getPriceCache).toHaveBeenCalledWith(10, 20, 1, false);
+    expect(mockCacheManager.getPriceCache).toHaveBeenCalledWith(10, 20, 1, false, 'day');
   });
 
   it('should calculate price with vehicle multiplier', async () => {
@@ -179,7 +179,7 @@ describe('computePrice', () => {
     const expected = Math.round(283 * 1.2); // 340
 
     expect(result).toBe(expected);
-    expect(mockCacheManager.setPriceCache).toHaveBeenCalledWith(10, 20, 1, expected, false);
+    expect(mockCacheManager.setPriceCache).toHaveBeenCalledWith(10, 20, 1, expected, false, 'day');
   });
 
   it('should apply global discount', async () => {

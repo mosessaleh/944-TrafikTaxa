@@ -181,9 +181,13 @@ export async function computePrice(
   const isScheduled = Boolean(options?.isScheduled);
   const enforceMinimum = options?.enforceMinimum !== false;
 
-  // Rate bucket — the price cache must NOT mix different rate periods
+  // Rate bucket — the price cache must NOT mix different rate periods.
+  // لصفوف surge: يضم المفتاح معاملات الصف الفعلية (basePrice/perKm/perMin)
+  // حتى لا يعيد كاش صف قديم سعره لصف surge مختلف خلال نفس فترة الصلاحية.
   const special = await getSpecialPricing(at);
-  const rateBucket = special ? 'surge' : isNightOrHoliday(at) ? 'night' : 'day';
+  const rateBucket = special
+    ? `surge:${Number(special.basePrice) || 0}:${Number(special.perKm) || 0}:${Number(special.perMin) || 0}`
+    : isNightOrHoliday(at) ? 'night' : 'day';
 
   // Check cache first
   if (vehicleTypeId) {

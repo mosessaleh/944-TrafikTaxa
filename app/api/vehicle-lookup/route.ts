@@ -49,7 +49,8 @@ export async function POST(req: Request) {
       }
 
       const apiData = await response.json();
-      console.log('MotorAPI response data:', apiData);
+      // لا تُسجَّل بيانات المركبة الكاملة (VIN/لوحة) — فقط تأكيد النجاح
+      console.log('MotorAPI vehicle data received');
 
       // Map MotorAPI response to our expected format
       // Adjust this mapping based on the actual MotorAPI response structure
@@ -64,7 +65,6 @@ export async function POST(req: Request) {
         vinNumber: apiData.vin || apiData.vin_number || apiData.chassis_number || '',
       };
 
-      console.log('Mapped vehicle data:', vehicleData);
       return NextResponse.json({ ok: true, data: vehicleData });
     } catch (error) {
       console.error('MotorAPI integration error:', error);

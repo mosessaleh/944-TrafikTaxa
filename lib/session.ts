@@ -23,9 +23,10 @@ export type CurrentUser = {
 export async function getCurrentUser(): Promise<CurrentUser | null> {
   // IMPORTANT:
   // This helper is based on an unsigned "me" cookie and is NOT safe for
-  // authenticating production traffic. To prevent privilege escalation by
-  // forging the cookie, we hard-disable it in production.
-  if (process.env.NODE_ENV === 'production') {
+  // authenticating production traffic. It is now disabled by default and
+  // activates ONLY in an explicit development environment (NODE_ENV ===
+  // 'development') — never when NODE_ENV is unset.
+  if (process.env.NODE_ENV !== 'development') {
     return null;
   }
 

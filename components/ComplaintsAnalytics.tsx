@@ -112,11 +112,10 @@ export default function ComplaintsAnalytics() {
               <div key={category} className="flex items-center justify-between">
                 <span className="text-sm font-medium text-gray-700 capitalize">{category}</span>
                 <div className="flex items-center gap-2">
-                  <div className="w-20 bg-gray-200 rounded-full h-2">
-                    <div
-                      className="bg-blue-600 h-2 rounded-full"
-                      style={{ width: `${(count / analytics.totalComplaints) * 100}%` }}
-                    ></div>
+                  <div className="w-20 h-2 bg-gray-200 rounded-full overflow-hidden">
+                    <svg viewBox="0 0 100 1" preserveAspectRatio="none" className="block w-full h-full">
+                      <rect x="0" y="0" width={(count / analytics.totalComplaints) * 100} height="1" fill="#2563eb" />
+                    </svg>
                   </div>
                   <span className="text-sm text-gray-500 w-8 text-right">{count}</span>
                 </div>
@@ -138,15 +137,20 @@ export default function ComplaintsAnalytics() {
                   {priority}
                 </span>
                 <div className="flex items-center gap-2">
-                  <div className="w-20 bg-gray-200 rounded-full h-2">
-                    <div
-                      className={`h-2 rounded-full ${
-                        priority === 'high' ? 'bg-red-600' :
-                        priority === 'medium' ? 'bg-yellow-600' :
-                        'bg-green-600'
-                      }`}
-                      style={{ width: `${(count / analytics.totalComplaints) * 100}%` }}
-                    ></div>
+                  <div className="w-20 h-2 bg-gray-200 rounded-full overflow-hidden">
+                    <svg viewBox="0 0 100 1" preserveAspectRatio="none" className="block w-full h-full">
+                      <rect
+                        x="0"
+                        y="0"
+                        width={(count / analytics.totalComplaints) * 100}
+                        height="1"
+                        fill={
+                          priority === 'high' ? '#dc2626' :
+                          priority === 'medium' ? '#ca8a04' :
+                          '#16a34a'
+                        }
+                      />
+                    </svg>
                   </div>
                   <span className="text-sm text-gray-500 w-8 text-right">{count}</span>
                 </div>
@@ -160,19 +164,21 @@ export default function ComplaintsAnalytics() {
       <div className="bg-white rounded-xl border border-gray-200 shadow-sm p-6">
         <h3 className="text-lg font-semibold text-gray-900 mb-4">Monthly Complaint Trend</h3>
         <div className="flex items-end gap-2 h-32">
-          {analytics.monthlyTrend.map((month, index) => (
+          {analytics.monthlyTrend.map((month, index) => {
+            const maxCount = Math.max(...analytics.monthlyTrend.map(m => m.count));
+            const pct = maxCount > 0 ? (month.count / maxCount) * 100 : 0;
+            return (
             <div key={month.month} className="flex-1 flex flex-col items-center gap-2">
-              <div
-                className="w-full bg-blue-600 rounded-t"
-                style={{
-                  height: `${(month.count / Math.max(...analytics.monthlyTrend.map(m => m.count))) * 100}%`,
-                  minHeight: month.count > 0 ? '8px' : '0px'
-                }}
-              ></div>
+              <div className="w-full h-24">
+                <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="block w-full h-full">
+                  <rect x="0" y={100 - Math.max(pct, month.count > 0 ? 4 : 0)} width="100" height={Math.max(pct, month.count > 0 ? 4 : 0)} rx="3" fill="#2563eb" />
+                </svg>
+              </div>
               <span className="text-xs text-gray-500">{month.month}</span>
               <span className="text-xs font-medium text-gray-700">{month.count}</span>
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </div>

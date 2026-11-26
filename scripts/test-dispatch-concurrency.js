@@ -27,7 +27,10 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { io } = require('socket.io-client');
 const { PrismaClient } = require('@prisma/client');
+const Redis = require('ioredis');
 const prisma = new PrismaClient({ datasources: { db: { url: DB_URL } } });
+const redisClient = new Redis(REDIS_URL, { lazyConnect: false, maxRetriesPerRequest: 1 });
+redisClient.on('error', () => {});
 
 const results = [];
 function record(name, pass, detail) {
@@ -308,7 +311,17 @@ async function main() {
     socket.emit('rideOfferRejected', { rideId: offersReceived[offersReceived.length - 1] });
   }
   await prisma.ride.updateMany({ where: { riderName: { startsWith: 'Conc Rider' } }, data: { status: 'CANCELED' } });
-  await sleep(1500);
+  // إطلاق قفل السائق المعلق في Redis (الرفض أعلاه no-op متعمد — الرفض الحقيقي
+  // يفرض حظراً دقيقتين). يبقى قفل السائق 120 ثانية بموجب التصميم؛ نحرره هنا
+  // حتى تستطيع T6 إنشاء عروض جديدة بموجب القواعد الموحدة.
+  try {
+    await redisClient.del(`offerl:driver:${DRIVER_ID}`);
+    const pendingKeys = await redisClient.keys('offerl:pend:*');
+    if (pendingKeys.length) await redisClient.del(...pendingKeys);
+    const rideKeys = await redisClient.keys('offerl:ride:*');
+    if (rideKeys.length) await redisClient.del(...rideKeys);
+  } catch (e) { /* ignore */ }
+  await sleep(1000);
 
   // ---------------------------------------------------------------------------
   // T6: سباق القبول — Socket acceptRide مقابل REST /api/rides/[id]/accept
@@ -317,6 +330,12 @@ async function main() {
   await prisma.ride.updateMany({ where: { riderName: { startsWith: 'Conc Rider' } }, data: { status: 'CANCELED' } });
   const raceA = await createConfirmedRide(rider.id, vehicleTypeId, 21);
   const raceB = await createConfirmedRide(rider.id, vehicleTypeId, 22);
+
+  // قواعد القبول الموحدة تتطلب سجل عرض معلق صالحاً (strictMissing):
+  // ننشئ عرضين حقيقيين — عرض لكل رحلة — ثم نتسابق على القبولين.
+  const dspA = await adminDispatch(raceA.id, DRIVER_ID);
+  const dspB = await adminDispatch(raceB.id, DRIVER_ID);
+  await sleep(500);
 
   const acceptViaRest = async (rideId) => {
     const res = await fetch(`${BASE}/api/rides/${rideId}/accept`, {
@@ -346,7 +365,7 @@ async function main() {
   record(
     'T6 سباق القبول → قبول واحد فقط ولا رحلة نشطة ثانية',
     oneWinner && loserDb.driverId === null && loserDb.status === 'CONFIRMED',
-    `فائز: ${finalRide} (socket=${socketAccepted ? 'yes' : socketFailed ? 'failed' : 'no'} / rest=${restSucceeded ? 'ok:' + restRes.status : 'fail:' + restRes.status}) | خاسر: ${loserRide.id} driverId=${loserDb.driverId}`
+    `عروض: ${dspA.status}/${dspB.status} | فائز: ${finalRide} (socket=${socketAccepted ? 'yes' : socketFailed ? 'failed' : 'no'} / rest=${restSucceeded ? 'ok:' + restRes.status : 'fail:' + restRes.status}) | خاسر: ${loserRide.id} driverId=${loserDb.driverId}`
   );
 
   // إلغاء رحلات T6 المتبقية حتى لا يتدخل التوزيع التلقائي الدوري في T7

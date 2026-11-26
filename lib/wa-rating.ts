@@ -135,10 +135,20 @@ export async function sendRatingButtons(phone: string, rideId: number) {
 export async function handleRatingClick(phone: string, rideId: number, rating: number) {
   if (rating < 1 || rating > 5) return;
 
-  const user = await prisma.user.findFirst({ where: { phone: phone.trim() } });
-  if (!user) return;
-
+  const s = await getUserSession(phone);
   const lang = await getLang(phone);
+
+  // حل المستخدم: رقم الواتسآب أولاً ثم جلسة العميل (قد يختلف الرقمان)
+  let user = await prisma.user.findFirst({ where: { phone: phone.trim() } });
+  if (!user && s?.userId) {
+    try {
+      user = await prisma.user.findUnique({ where: { id: s.userId } });
+    } catch {}
+  }
+  if (!user) {
+    console.error(`[wa-rating] rating aborted — user not resolved for phone ${phone}, ride ${rideId}`);
+    return;
+  }
 
   const ride = await (prisma as any).ride.findUnique({
     where: { id: rideId },
@@ -150,90 +160,78 @@ export async function handleRatingClick(phone: string, rideId: number, rating: n
     return;
   }
 
-  if (ride.customerRating) {
+  const driverId = ride.driverId;
+  if (!driverId) return;
+
+  // =========================================================================
+  // المطالبة الذرية: فائز واحد فقط يثبت التقييم (تطبيق/واتسآب/نقرة مكررة)
+  // — لا خصم مزدوج من تقييم السائق ولا سباق قراءة-ثم-كتابة.
+  // =========================================================================
+  const claimed = await (prisma as any).ride.updateMany({
+    where: { id: rideId, customerRating: null },
+    data: { customerRating: rating, customerRatedAt: new Date() },
+  });
+
+  if (claimed.count !== 1) {
     await sendWAText(phone, t('alreadyRated', lang));
     return;
   }
 
-  const driverId = ride.driverId;
-  if (!driverId) return;
+  // تحديث تقييم السائق داخل معاملة مع قراءة الحالة الراهنة داخلها
+  await (prisma as any).$transaction(async (tx: any) => {
+    const driver = await tx.comDriver.findUnique({
+      where: { id: driverId },
+      select: { id: true, rating: true, fiveStarCount: true },
+    });
+    if (!driver) return;
 
-  const driver = await (prisma as any).comDriver.findUnique({
-    where: { id: driverId },
-    select: { id: true, rating: true, fiveStarCount: true },
-  });
+    const currentRating = Number(driver.rating || 5);
+    const currentFiveStarCount = Number(driver.fiveStarCount || 0);
 
-  const currentRating = Number(driver?.rating || 5);
-  const currentFiveStarCount = Number(driver?.fiveStarCount || 0);
-
-  if (rating === 5) {
-    const newCount = currentFiveStarCount + 1;
-    const shouldIncrease = newCount >= 5;
-    const newRating = shouldIncrease
-      ? Math.min(5.0, Number((currentRating + 0.01).toFixed(2)))
-      : currentRating;
-    const finalCount = shouldIncrease ? 0 : newCount;
-
-    await (prisma as any).$transaction(async (tx: any) => {
-      await tx.ride.update({
-        where: { id: rideId },
-        data: { customerRating: rating, customerRatedAt: new Date() },
-      });
+    if (rating === 5) {
+      const newCount = currentFiveStarCount + 1;
+      const shouldIncrease = newCount >= 5;
+      const newRating = shouldIncrease
+        ? Math.min(5.0, Number((currentRating + 0.01).toFixed(2)))
+        : currentRating;
+      const finalCount = shouldIncrease ? 0 : newCount;
       await tx.comDriver.update({
         where: { id: driverId },
         data: { rating: newRating, fiveStarCount: finalCount },
       });
-    });
+    } else if (rating === 1) {
+      await tx.comDriver.update({
+        where: { id: driverId },
+        data: { rating: Math.max(0, Number((currentRating - 0.02).toFixed(2))) },
+      });
+    } else if (rating === 2 || rating === 3) {
+      await tx.comDriver.update({
+        where: { id: driverId },
+        data: { rating: Math.max(0, Number((currentRating - 0.01).toFixed(2))) },
+      });
+    }
+    // 4 نجوم: لا تغيير على متوسط السائق (نفس قاعدة التطبيق)
+  });
 
+  if (rating === 5) {
     await sendWAText(phone, t('thankYou5', lang, { '#RIDE': String(rideId) }));
     return;
   }
-
-  if (rating === 1) {
-    const newRating = Math.max(0, Number((currentRating - 0.02).toFixed(2)));
-    await (prisma as any).$transaction(async (tx: any) => {
-      await tx.ride.update({
-        where: { id: rideId },
-        data: { customerRating: rating, customerRatedAt: new Date() },
-      });
-      await tx.comDriver.update({
-        where: { id: driverId },
-        data: { rating: newRating },
-      });
-    });
-  } else if (rating === 2 || rating === 3) {
-    const newRating = Math.max(0, Number((currentRating - 0.01).toFixed(2)));
-    await (prisma as any).$transaction(async (tx: any) => {
-      await tx.ride.update({
-        where: { id: rideId },
-        data: { customerRating: rating, customerRatedAt: new Date() },
-      });
-      await tx.comDriver.update({
-        where: { id: driverId },
-        data: { rating: newRating },
-      });
-    });
-  } else if (rating === 4) {
-    await (prisma as any).$transaction(async (tx: any) => {
-      await tx.ride.update({
-        where: { id: rideId },
-        data: { customerRating: rating, customerRatedAt: new Date() },
-      });
-    });
+  if (rating === 4) {
     await sendWAText(phone, t('thankYou4', lang, { '#RIDE': String(rideId) }));
     return;
   }
 
-  let s = await getUserSession(phone);
-  if (!s) {
-    s = createSession(phone, { stage: 'menu', userId: user.id, userExists: true, firstName: user.firstName || '' });
-    s.collected['_language'] = lang;
+  let sess = s;
+  if (!sess) {
+    sess = createSession(phone, { stage: 'menu', userId: user.id, userExists: true, firstName: user.firstName || '' });
+    sess.collected['_language'] = lang;
   }
 
-  s.collected['_ratingRideId'] = String(rideId);
-  s.collected['_ratingValue'] = String(rating);
-  s.collected['_ratingAwaitingComplaint'] = 'true';
-  touchSession(s);
+  sess.collected['_ratingRideId'] = String(rideId);
+  sess.collected['_ratingValue'] = String(rating);
+  sess.collected['_ratingAwaitingComplaint'] = 'true';
+  touchSession(sess);
 
   await sendWAText(phone, t('problemPrompt', lang, { 'RATING': String(rating) }));
 }

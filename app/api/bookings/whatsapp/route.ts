@@ -1,15 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { safeEstimateDistance } from '@/lib/geocode-safe';
+import { safeEstimateDistanceFinal } from '@/lib/geocode-safe';
 import { computePrice } from '@/lib/price';
 import { sanitizeInput } from '@/lib/sanitize';
 import { notifyBookingConfirmedUnified } from '@/lib/notification-service';
 import { getUserSessionByToken } from '@/lib/wa-sessions';
+import { isInternalApiKeyValid } from '@/lib/internal-api';
 
 const prismaAny = prisma as any;
 
 const createBookingSchema = z.object({
+  userId: z.number().int().positive().optional(),
   riderName: z.string().min(2).max(100),
   pickupAddress: z.string().min(3).max(500),
   dropoffAddress: z.string().min(3).max(500),
@@ -26,6 +28,18 @@ const createBookingSchema = z.object({
 
 export async function POST(request: NextRequest) {
   try {
+    const rawData = await request.json().catch(() => null);
+    if (!rawData || typeof rawData !== 'object') {
+      return NextResponse.json({ ok: false, error: 'Invalid request body' }, { status: 400 });
+    }
+
+    // -------------------------------------------------------------------------
+    // الهوية: لا يُقبل أي معرّف مستخدم مرسل في Header كدليل هوية.
+    // الخياران الوحيدان:
+    //   1) جلسة WhatsApp موثقة (x-whatsapp-session-token) مرتبطة بمستخدم فعلي.
+    //   2) مصادقة داخلية بين خدمات الخادم (x-internal-api-key) مع userId في
+    //      نص الطلب — المفتاح الداخلي هو سند الثقة، لا قيمة المعرّف نفسها.
+    // -------------------------------------------------------------------------
     const sessionToken = request.headers.get('x-whatsapp-session-token');
     let userId: number;
 
@@ -39,13 +53,16 @@ export async function POST(request: NextRequest) {
       }
       userId = session.userId;
     } else {
-      userId = parseInt(request.headers.get('x-whatsapp-user-id') || '0');
-      if (!userId) {
+      const internalKey = request.headers.get('x-internal-api-key');
+      const keyIsValid = isInternalApiKeyValid(internalKey);
+      const bodyUserId = Number(rawData?.userId);
+      if (!keyIsValid || !Number.isInteger(bodyUserId) || bodyUserId <= 0) {
         return NextResponse.json(
           { ok: false, error: 'Missing authentication' },
           { status: 401 }
         );
       }
+      userId = bodyUserId;
     }
 
     const user = await prisma.user.findUnique({
@@ -59,8 +76,6 @@ export async function POST(request: NextRequest) {
         { status: 404 }
       );
     }
-
-    const rawData = await request.json();
 
     const sanitizedData = {
       riderName: sanitizeInput(rawData.riderName, 'text'),
@@ -92,10 +107,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Calculate distance and duration
+    // Calculate distance and duration — نفس محرك الويب/quote (Google traffic
+    // في أوقات الذروة) حتى يتطابق سعر واتسآب مع الأسعار المعروضة في كل مكان.
+    const pickupTime = new Date(validatedData.pickupTime);
     let distanceKm: number, durationMin: number;
     try {
-      const result = await safeEstimateDistance(
+      const result = await safeEstimateDistanceFinal(
         {
           address: validatedData.pickupAddress,
           lat: validatedData.pickupLat || null,
@@ -105,7 +122,8 @@ export async function POST(request: NextRequest) {
           address: validatedData.dropoffAddress,
           lat: validatedData.dropoffLat || null,
           lon: validatedData.dropoffLon || null,
-        }
+        },
+        pickupTime
       );
       distanceKm = result.distanceKm;
       durationMin = result.durationMin;
@@ -125,7 +143,6 @@ export async function POST(request: NextRequest) {
     }
 
     // Calculate price
-    const pickupTime = new Date(validatedData.pickupTime);
     const price = await computePrice(
       distanceKm,
       durationMin,
@@ -134,7 +151,8 @@ export async function POST(request: NextRequest) {
       { isScheduled: validatedData.scheduled }
     );
 
-    // Create booking
+    // Create booking — نقدي (يُدفع في السيارة) → CONFIRMED فوراً حتى يلتقطه
+    // الموزع (PENDING لا تُوزَّع أبداً — كان الحجز عالقاً).
     const booking = await prismaAny.ride.create({
       data: {
         userId: user.id,
@@ -154,10 +172,11 @@ export async function POST(request: NextRequest) {
         distanceKm: Number(distanceKm.toFixed(2)),
         durationMin,
         price,
-        status: 'PENDING',
+        status: 'CONFIRMED',
         paymentStatus: 'UNPAID',
         paymentMethod: 'cash',
         driverNote: validatedData.driverNote?.trim() || null,
+        bookingSource: 'whatsapp',
         vehicleTypeId: validatedData.vehicleTypeId,
         driverQueue: [],
       } as any,
@@ -169,6 +188,13 @@ export async function POST(request: NextRequest) {
     });
 
     console.log(`[WhatsApp Booking] Created booking #${booking.id} for user ${user.id}`);
+
+    // تشغيل الموزع (آمن للاستدعاء — الحلقة تفحص الحالة من جديد)
+    if (typeof (global as any).checkForNewRides === 'function') {
+      (global as any).checkForNewRides().catch((error: any) => {
+        console.error('[WhatsApp Booking] Dispatch trigger failed:', error);
+      });
+    }
 
     // Send notification (fire-and-forget)
     notifyBookingConfirmedUnified(

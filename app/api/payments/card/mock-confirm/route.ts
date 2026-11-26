@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getCurrentUser } from "@/lib/session";
+import { requireAdmin } from "@/lib/auth";
 import { notifyAdmin, notifyUserEmail } from "@/lib/notify";
 import { prisma } from "@/lib/db";
 
@@ -9,8 +9,8 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Not available" }, { status: 404 });
   }
 
-  const me = await getCurrentUser();
-  if (!me) return NextResponse.json({ error: "Unauthenticated" }, { status: 401 });
+  // مصادقة حقيقية (جلسة موظف) — لا كوكي "me" غير موقّع
+  const me: any = await requireAdmin();
 
   let body:any = {};
   try { body = await request.json(); } catch {}

@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { hashPassword, requireAdmin } from '@/lib/auth';
+import { hashPassword, requirePermission } from '@/lib/auth';
 import { validateRequestOrigin } from '@/lib/security-headers';
 import { encryptCPR, decryptCPR } from '@/lib/crypto';
 import { AuditLogger, AuditEvent } from '@/lib/audit-log';
@@ -34,8 +34,9 @@ const CreateSchema = z.object({
 
 export async function GET(request: Request) {
   try {
-    // Require admin authentication for viewing driver data (includes CPR)
-    const admin = await requireAdmin();
+    // صلاحية دقيقة بدل requireAdmin (كل الأدوار): قراءة بيانات السائقين
+    // وCPR محصورة بحاملي drivers.read
+    const admin = await requirePermission('drivers.read');
 
     const drivers = await prisma.comDriver.findMany({
       include: {
@@ -69,11 +70,21 @@ export async function GET(request: Request) {
             severity: 'high'
           });
 
-          return { ...driver, cpr: decryptedCPR };
+          // لا تُعاد أسرار السائق أبداً: هاش كلمة المرور وتوكن إعادة التعيين ومفتاح API
+          const safeDriver = { ...driver } as any;
+          delete safeDriver.drPass;
+          delete safeDriver.resetToken;
+          delete safeDriver.apiKey;
+
+          return { ...safeDriver, cpr: decryptedCPR };
         } catch (error) {
           console.error(`Failed to decrypt CPR for driver ${driver.id}:`, error);
           // Return masked CPR if decryption fails
-          return { ...driver, cpr: 'DECRYPTION_ERROR' };
+          const safeDriver = { ...driver } as any;
+          delete safeDriver.drPass;
+          delete safeDriver.resetToken;
+          delete safeDriver.apiKey;
+          return { ...safeDriver, cpr: 'DECRYPTION_ERROR' };
         }
       })
     );
@@ -90,7 +101,7 @@ export async function GET(request: Request) {
 
 export async function POST(req: Request) {
   try {
-    await requireAdmin();
+    await requirePermission('drivers.manage');
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(
@@ -166,7 +177,11 @@ export async function POST(req: Request) {
     });
 
     // Return driver data with decrypted CPR and API key for immediate display
-    const driverWithDecryptedCPR = { ...driver, cpr: data.cpr, apiKey: apiKey };
+    // (بلا هاش كلمة المرور ولا توكن إعادة التعيين)
+    const safeDriver = { ...driver } as any;
+    delete safeDriver.drPass;
+    delete safeDriver.resetToken;
+    const driverWithDecryptedCPR = { ...safeDriver, cpr: data.cpr, apiKey: apiKey };
 
     return NextResponse.json({ ok: true, data: driverWithDecryptedCPR }, { status: 201 });
   } catch (e: any) {

@@ -1,13 +1,13 @@
 import { NextResponse } from "next/server";
-import { getCurrentUser } from "@/lib/session";
+import { requireAdmin } from "@/lib/auth";
 import { notifyUserBookingConfirmation, notifyUserPaymentReceived, notifyAdmin } from "@/lib/notify";
 
 export async function POST(request: Request) {
   try {
-    const me = await getCurrentUser();
-    if (!me) return NextResponse.json({ error: "Unauthenticated" }, { status: 401 });
+    // مصادقة حقيقية (جلسة موظف) — لا كوكي "me" غير موقّع
+    const me: any = await requireAdmin();
 
-    if ((me as any).role !== 'ADMIN') {
+    if ((me as any).role !== 'ADMIN' && (me as any).role !== 'SUPER_ADMIN') {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 

@@ -70,7 +70,9 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     }
 
     // Assign ride to driver — إسناد ذري بشروط updateMany يمنع الإسناد المزدوج
-    // المتزامن (قبولان متوازيان أو قبول + إسناد من لوحة الإدارة)
+    // المتزامن (قبولان متوازيان أو قبول + إسناد من لوحة الإدارة).
+    // ملاحظة: الرحلات المسندة مسبقاً (مجدولة/متسلسلة) لا تمر بفحص Pending Offer
+    // الصارم (strictMissing) لأنها لا تُعرض كعروض فورية — قاعدة البيانات حكم نهائي.
     console.log(`[ACCEPT] Updating booking ${rideId} status to ONGOING for driver ${driverId} acceptance`);
     await prisma.$transaction(async (tx: any) => {
       const rideClaim = await tx.ride.updateMany({
@@ -87,7 +89,11 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
       }
 
       const driverClaim = await tx.comDriver.updateMany({
-        where: { id: driverId, currentRideId: rideId },
+        where: {
+          id: driverId,
+          currentRideId: rideId,
+          OR: [{ bannedUntil: null }, { bannedUntil: { lte: new Date() } }]
+        },
         data: {
           currentRideId: rideId, // Ensure currentRideId is set
           rideAccepted: 1, // Accepted

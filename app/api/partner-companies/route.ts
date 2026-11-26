@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { prisma } from '@/lib/db';
-import { hashPassword, requireAdmin } from '@/lib/auth';
+import { hashPassword, requirePermission } from '@/lib/auth';
 import { validateRequestOrigin } from '@/lib/security-headers';
 
 const CreateSchema = z.object({
@@ -21,7 +21,7 @@ const CreateSchema = z.object({
 
 export async function GET() {
   try {
-    await requireAdmin();
+    await requirePermission('partners.read');
 
     const partners = await prisma.partnerCompany.findMany({
       orderBy: { createdAt: 'desc' },
@@ -50,7 +50,7 @@ export async function GET() {
 
 export async function POST(req: Request) {
   try {
-    await requireAdmin();
+    await requirePermission('partners.manage');
     const originCheck = validateRequestOrigin(req);
     if (!originCheck.ok) {
       return NextResponse.json(
@@ -93,7 +93,11 @@ export async function POST(req: Request) {
       }
     });
 
-    return NextResponse.json({ ok: true, data: partner }, { status: 201 });
+    // لا يُعاد هاش كلمة مرور الشريك في الاستجابة
+    const safePartner = { ...partner } as any;
+    delete safePartner.comPass;
+
+    return NextResponse.json({ ok: true, data: safePartner }, { status: 201 });
   } catch (e: any) {
     return NextResponse.json({ ok: false, error: e?.message || 'Failed to create partner' }, { status: 500 });
   }

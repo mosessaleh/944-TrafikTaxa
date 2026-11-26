@@ -42,6 +42,104 @@ const statusStyles: Record<string, string> = {
   ONGOING: 'bg-sky-50 text-sky-700 border-sky-200',
 };
 
+// =============================================================================
+// كتلة فروقات الأسعار: عرض التصحيحات وتسجيل التسوية اليدوية (توثيق فقط —
+// لا ينفذ النظام أي دفع أو استرداد فعلي عند التسجيل).
+// =============================================================================
+function PriceAdjustmentBlock({ rideId, adjustments, onUpdated }: {
+  rideId: number;
+  adjustments: any[];
+  onUpdated: () => void;
+}) {
+  const [methods, setMethods] = useState<Record<number, string>>({});
+  const [refs, setRefs] = useState<Record<number, string>>({});
+  const [saving, setSaving] = useState<number | null>(null);
+
+  if (!adjustments || adjustments.length === 0) return null;
+
+  async function settle(id: number) {
+    const method = (methods[id] || '').trim();
+    if (!method) { alert('Please choose a settlement method'); return; }
+    if (!confirm(`Record adjustment #${id} as settled (${method})? This only documents a settlement made outside the system — no payment is executed.`)) return;
+
+    setSaving(id);
+    try {
+      const res = await fetch('/api/admin/bookings/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: rideId,
+          action: 'SETTLE_PRICE_ADJUSTMENT',
+          adjustmentId: id,
+          method,
+          reference: (refs[id] || '').trim() || undefined,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) { alert(body.error || 'Failed to record settlement'); return; }
+      onUpdated();
+    } finally {
+      setSaving(null);
+    }
+  }
+
+  return (
+    <section className="rounded-lg border border-purple-200 bg-purple-50 p-4">
+      <h3 className="text-sm font-semibold text-purple-900">Price adjustments</h3>
+      <div className="mt-2 space-y-2">
+        {adjustments.map((a) => (
+          <div key={a.id} className="rounded border border-purple-200 bg-white p-3 text-sm text-purple-900">
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              <span className="font-semibold">
+                {a.kind === 'CREDIT' ? 'Refund due to customer' : 'Additional due to company'}: {Math.abs(a.differenceOre / 100).toFixed(2)} DKK
+              </span>
+              <span>From {(a.previousAmountOre / 100).toFixed(2)} → {(a.newAmountOre / 100).toFixed(2)} DKK</span>
+              <span className="font-semibold">{a.status}</span>
+            </div>
+            {a.reason && <div className="mt-1 text-xs text-purple-700">Reason: {a.reason}</div>}
+            {a.status === 'SETTLED' ? (
+              <div className="mt-1 text-xs text-emerald-700">
+                Settled by admin #{a.settledById} via {a.settlementMethod} {a.settlementRef ? `(ref: ${a.settlementRef})` : ''} at {a.settledAt ? new Date(a.settledAt).toLocaleString() : '-'}
+              </div>
+            ) : (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <select
+                  value={methods[a.id] || ''}
+                  onChange={(e) => setMethods((p) => ({ ...p, [a.id]: e.target.value }))}
+                  className="rounded border border-gray-300 px-2 py-1 text-xs"
+                >
+                  <option value="">Settlement method…</option>
+                  <option value="cash">Cash</option>
+                  <option value="bank_transfer">Bank transfer</option>
+                  <option value="waived">Waived</option>
+                  <option value="other">Other</option>
+                </select>
+                <input
+                  type="text"
+                  placeholder="Reference (optional)"
+                  value={refs[a.id] || ''}
+                  onChange={(e) => setRefs((p) => ({ ...p, [a.id]: e.target.value }))}
+                  className="rounded border border-gray-300 px-2 py-1 text-xs"
+                />
+                <button
+                  onClick={() => settle(a.id)}
+                  disabled={saving === a.id}
+                  className="rounded bg-purple-600 px-2 py-1 text-xs font-medium text-white hover:bg-purple-700 disabled:opacity-50"
+                >
+                  {saving === a.id ? 'Saving…' : 'Mark as settled'}
+                </button>
+              </div>
+            )}
+          </div>
+        ))}
+        <p className="text-xs text-purple-700">
+          Marking as settled only documents that the difference was handled outside the system — it never executes a payment or refund.
+        </p>
+      </div>
+    </section>
+  );
+}
+
 export default function AdminBookings() {
   const { t, language } = useAdminTranslations();
   const { data, mutate, isLoading } = useSWR('/api/admin/bookings', fetcher, { refreshInterval: 20000 });
@@ -492,6 +590,7 @@ export default function AdminBookings() {
             await mutate();
             setSelectedRide((prev: any) => (prev && prev.id === updatedRide.id ? { ...prev, ...updatedRide } : prev));
           }}
+          onUpdated={() => mutate()}
         />
       )}
 
@@ -578,7 +677,7 @@ function QuickAction({ ride, t, onAction, onDispatch }: { ride: any; t: (path: s
   );
 }
 
-function BookingModal({ ride, t, language, onClose, onAction, onDispatch, onEdited }: { ride: any; t: (path: string, fallback?: string) => string; language: string; onClose: () => void; onAction: (id: number, action: string) => void; onDispatch: (ride: any) => void; onEdited: (ride: any) => void }) {
+function BookingModal({ ride, t, language, onClose, onAction, onDispatch, onEdited, onUpdated }: { ride: any; t: (path: string, fallback?: string) => string; language: string; onClose: () => void; onAction: (id: number, action: string) => void; onDispatch: (ride: any) => void; onEdited: (ride: any) => void; onUpdated?: () => void }) {
   const actions = getBookingActions(ride, t);
   const [editMode, setEditMode] = useState(false);
 
@@ -652,9 +751,59 @@ function BookingModal({ ride, t, language, onClose, onAction, onDispatch, onEdit
                       <div className="text-xs text-amber-700">{t('admin.bookings.meterPriceStatus', 'Meter status')}</div>
                       <div className="font-semibold">{ride.meterPriceStatus || '-'}</div>
                     </div>
+                    {ride.finalPrice != null && (
+                      <div>
+                        <div className="text-xs text-amber-700">{t('admin.bookings.finalPrice', 'Final price')}</div>
+                        <div className="font-semibold">{Number(ride.finalPrice).toFixed(2)} DKK</div>
+                      </div>
+                    )}
                   </div>
                 </section>
               )}
+
+              {ride.PriceDisputes && ride.PriceDisputes.length > 0 && (
+                <section className="rounded-lg border border-red-200 bg-red-50 p-4">
+                  <h3 className="text-sm font-semibold text-red-900">{t('admin.bookings.priceDispute', 'Price dispute')}</h3>
+                  {ride.PriceDisputes.map((d: any) => (
+                    <div key={d.id} className="mt-2 grid grid-cols-2 gap-3 text-sm text-red-900">
+                      <div>
+                        <div className="text-xs text-red-700">Estimated (øre)</div>
+                        <div className="font-semibold">{(d.estimatedPriceOre / 100).toFixed(2)} DKK</div>
+                      </div>
+                      <div>
+                        <div className="text-xs text-red-700">Driver (øre)</div>
+                        <div className="font-semibold">{(d.driverPriceOre / 100).toFixed(2)} DKK</div>
+                      </div>
+                      {d.customerPriceOre != null && (
+                        <div>
+                          <div className="text-xs text-red-700">Customer (øre)</div>
+                          <div className="font-semibold">{(d.customerPriceOre / 100).toFixed(2)} DKK</div>
+                        </div>
+                      )}
+                      <div>
+                        <div className="text-xs text-red-700">Decision</div>
+                        <div className="font-semibold">{d.decision}</div>
+                      </div>
+                      <div>
+                        <div className="text-xs text-red-700">Difference</div>
+                        <div className="font-semibold">{(d.differenceOre / 100).toFixed(2)} DKK</div>
+                      </div>
+                      {d.customerReply && (
+                        <div>
+                          <div className="text-xs text-red-700">Customer reply</div>
+                          <div className="font-semibold">{d.customerReply}</div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </section>
+              )}
+
+              <PriceAdjustmentBlock
+                rideId={ride.id}
+                adjustments={ride.PriceAdjustments || []}
+                onUpdated={() => (onUpdated ? onUpdated() : undefined)}
+              />
 
               <section className="rounded-lg border border-gray-200 p-4">
                 <h3 className="text-sm font-semibold text-gray-900">{t('admin.bookings.route')}</h3>
@@ -881,6 +1030,7 @@ function EditBookingForm({ ride, t, onCancel, onSaved }: { ride: any; t: (path: 
             <option value="PENDING">PENDING</option>
             <option value="CONFIRMED">CONFIRMED</option>
             <option value="DISPUTED">DISPUTED</option>
+            <option value="NO_RESPONSE">NO_RESPONSE</option>
           </select>
         ))}
       </div>

@@ -92,12 +92,16 @@ export async function POST(request: NextRequest) {
       },
       select: {
         price: true,
+        finalPriceOre: true,
         distanceKm: true
       }
     });
 
-    // Calculate total salary from rides
-    const totalSalary = shiftRides.reduce((sum, ride) => sum + ride.price, 0);
+    // Calculate total salary from rides — الإيراد الفعلي (السعر النهائي أولاً)
+    const totalSalary = shiftRides.reduce((sum, ride) => {
+      const ore = Number((ride as any).finalPriceOre);
+      return sum + (Number.isFinite(ore) && ore > 0 ? ore / 100 : ride.price);
+    }, 0);
 
     // Calculate total distance from rides
     const totalRideDistance = shiftRides.reduce((sum, ride) => sum + (ride.distanceKm || 0), 0);

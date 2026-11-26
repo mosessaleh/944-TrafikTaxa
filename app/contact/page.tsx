@@ -105,7 +105,7 @@ export default async function ContactPage() {
                 src="https://www.google.com/maps/embed?pb=!1m18!1m12!1m3!1d2269.0!2d12.0689!3d55.8331!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!3m3!1m2!1s0x46525b8c8c8c8c8c%3A0x0!2zNTXCsDQ5JzU5LjIiTiAxMsKwMDQnMDguMCJF!5e0!3m2!1sen!2sdk!4v1635000000000!5m2!1sen!2sdk"
                 width="100%"
                 height="100%"
-                style={{ border: 0 }}
+                className="border-0"
                 allowFullScreen
                 loading="lazy"
                 referrerPolicy="no-referrer-when-downgrade"

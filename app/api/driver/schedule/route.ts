@@ -15,7 +15,8 @@ const {
   upsertDriverScheduleTemplate,
   upsertDriverScheduleException,
   deleteDriverScheduleException,
-  isTemplateEditLocked
+  isTemplateEditLocked,
+  validateWeeklyScheduleNoOverlap
 } = require('@/lib/driver-schedule');
 
 type ScheduleWindowInput = {
@@ -308,6 +309,16 @@ export async function POST(req: NextRequest) {
           endMinute: window.endMinute,
           isActive: window.isActive !== false
         })));
+
+      // تحقق التداخل عبر الأيام (النوافذ الليلية المتجاوزة لليوم التالي)
+      const weeklyOverlap = validateWeeklyScheduleNoOverlap(finalRows);
+      if (!weeklyOverlap.ok) {
+        return buildError(
+          'Schedule windows overlap across days. Please adjust times.',
+          400,
+          weeklyOverlap.conflict || null
+        );
+      }
 
       const saved = await upsertDriverScheduleTemplate(prisma, driver.id, finalRows);
       const snapshot = await getDriverScheduleSnapshot(prisma, driver.id, now);

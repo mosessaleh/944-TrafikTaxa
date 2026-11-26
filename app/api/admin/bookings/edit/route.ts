@@ -18,7 +18,7 @@ const EditSchema = z.object({
   driverNote: z.string().max(1000).nullable().optional(),
   meterPriceDriver: z.number().positive().nullable().optional(),
   meterPriceRider: z.number().positive().nullable().optional(),
-  meterPriceStatus: z.enum(['PENDING', 'CONFIRMED', 'DISPUTED']).nullable().optional(),
+  meterPriceStatus: z.enum(['PENDING', 'CONFIRMED', 'DISPUTED', 'NO_RESPONSE']).nullable().optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -41,6 +41,39 @@ export async function POST(req: NextRequest) {
     const ride = await prisma.ride.findUnique({ where: { id } });
     if (!ride) {
       return NextResponse.json({ ok: false, error: 'Ride not found' }, { status: 404 });
+    }
+
+    // =========================================================================
+    // حماية قرارات الأسعار: بعد قرار عميل محفوظ (APPROVED/DISPUTED/NO_RESPONSE)
+    // أو قضية محسومة إدارياً، لا يُعدَّل meterPriceDriver/meterPriceRider/
+    // meterPriceStatus مباشرة — التصحيح يمر عبر الإجراء الموثق
+    // (RESOLVE_PRICE_DISPUTE). قبل القرار (PENDING) يُسمح بالتصحيح الإداري.
+    // =========================================================================
+    const meterFieldsRequested =
+      fields.meterPriceDriver !== undefined ||
+      fields.meterPriceRider !== undefined ||
+      fields.meterPriceStatus !== undefined;
+
+    if (meterFieldsRequested) {
+      const decisionLocked =
+        (ride as any).meterPriceDecision === 'APPROVED' ||
+        (ride as any).meterPriceDecision === 'DISPUTED' ||
+        (ride as any).meterPriceDecision === 'NO_RESPONSE';
+
+      const disputeResolved = await prisma.priceDispute.findFirst({
+        where: { rideId: id, decision: 'RESOLVED' },
+        select: { id: true },
+      });
+
+      if (decisionLocked || disputeResolved) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: 'Meter price fields are locked after a customer decision or resolved dispute — use the documented price dispute resolution instead.',
+          },
+          { status: 409 }
+        );
+      }
     }
 
     const updateData: any = {};
@@ -78,17 +111,30 @@ export async function POST(req: NextRequest) {
 
     // Keep the active invoice amount in sync when the price changes so the
     // invoice reflects the verified amount even after the ride is finished.
+    // الحماية المركزية: فاتورة مدفوعة لا تُعدَّل أبداً (تحديث شرطي ذري)،
+    // والمبلغ المعتمد = السعر النهائي (finalPriceOre) إن وُجد وإلا التقدير.
     if (roundedPrice !== undefined) {
       try {
         const invoice = await prisma.invoice.findFirst({
           where: { rideId: id, status: 1 },
           orderBy: { createdAt: 'desc' },
         });
-        if (invoice) {
-          await prisma.invoice.update({
-            where: { id: invoice.id },
-            data: { paymentAmount: roundedPrice },
+        if (invoice && invoice.paymentStatus !== 'PAID') {
+          const finalAmountDkk =
+            typeof updatedRide.finalPriceOre === 'number' && updatedRide.finalPriceOre >= 0
+              ? updatedRide.finalPriceOre / 100
+              : roundedPrice;
+
+          const claimed = await prisma.invoice.updateMany({
+            where: { id: invoice.id, paymentStatus: { not: 'PAID' } },
+            data: { paymentAmount: finalAmountDkk },
           });
+          if (claimed.count === 0) {
+            console.warn('[admin] invoice became paid during ride edit — amount untouched', { rideId: id, invoiceId: invoice.id });
+          }
+        } else if (invoice && invoice.paymentStatus === 'PAID') {
+          // فاتورة مدفوعة: لا مساس مباشر — التصحيح عبر RESOLVE_PRICE_DISPUTE
+          console.warn('[admin] skipped invoice amount sync for paid invoice on ride edit', { rideId: id, invoiceId: invoice.id });
         }
       } catch (e) {
         console.warn('[admin] failed to sync invoice amount on ride edit', e);

@@ -59,16 +59,20 @@ export async function POST(req: NextRequest, { params }: { params: { driverId: s
       return NextResponse.json({ ok: false, error: 'Ride already accepted' }, { status: 400 });
     }
 
-    // Update the ride with driver info and change status to ONGOING
-    await prisma.ride.update({
-      where: { id: rideId },
+    // Update the ride with driver info and change status to ONGOING —
+    // شرط ذري: لا انتقال فوق حالة تغيرت (قبول موازٍ/إلغاء)
+    const claimed = await prisma.ride.updateMany({
+      where: { id: rideId, status: { in: ['CONFIRMED', 'DISPATCHED'] }, driverId: driverId },
       data: {
-        driverId: driverId,
         car: driver.car,
         status: 'ONGOING',
         acceptedAt: new Date()
       },
     });
+
+    if (claimed.count !== 1) {
+      return NextResponse.json({ ok: false, error: 'Ride state changed - cannot accept' }, { status: 400 });
+    }
 
     // Update the driver to mark ride as accepted and set busy
     const updatedDriver = await prisma.comDriver.update({

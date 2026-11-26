@@ -31,8 +31,14 @@ export async function checkTokenBlacklist(jti?: string): Promise<boolean> {
   try {
     const entry = await prisma.tokenBlacklist.findUnique({ where: { jti } });
     return Boolean(entry);
-  } catch {
-    return false;
+  } catch (error: any) {
+    // إغلاق آمن: تعذر التحقق من قائمة الإلغاء يعني تعذر الوثوق بالجلسة —
+    // الرمز الملغى يجب ألا يتجاوز المصادقة في العمليات الحساسة.
+    // (كل مسارات المصادقة تقرأ قاعدة البيانات مباشرة بعد هذا الفحص نفسه،
+    // فلا خسارة إضافية على التوافر — والجلسات الصالحة تُرفض مؤقتاً فقط
+    // في نافذة الخطأ نفسه بدلاً من السماح بجلسة ملغاة).
+    console.error('[auth] token blacklist check failed — rejecting session:', error?.message);
+    throw Object.assign(new Error('Authentication check temporarily unavailable'), { status: 503 });
   }
 }
 
@@ -56,8 +62,10 @@ export async function isUserSessionRevoked(userId: number, iat?: number): Promis
     if (!entry) return false;
     const revokedAt = Math.floor(entry.createdAt.getTime() / 1000);
     return iat < revokedAt;
-  } catch {
-    return false;
+  } catch (error: any) {
+    // نفس سياسة checkTokenBlacklist: إغلاق آمن — لا جلسة غير موثوقة
+    console.error('[auth] session revocation check failed — rejecting session:', error?.message);
+    throw Object.assign(new Error('Authentication check temporarily unavailable'), { status: 503 });
   }
 }
 
@@ -256,6 +264,51 @@ export async function getUserFromCookie(){
   }
 }
 
+// =============================================================================
+// توكن دفع واتسآب (scope: wa_payment) — جلسة مقيدة، لا جلسة كاملة:
+// يُقبل فقط على المسارات التي تحتاجها صفحة الدفع /pay، ولا يمنح وصولاً
+// للحساب الكامل (الملف الشخصي/الرحلات/الإلغاء/التقييم...).
+// =============================================================================
+const WA_PAYMENT_SCOPE = 'wa_payment';
+
+function isWaPaymentScopeAllowed(request: Request): boolean {
+  try {
+    const pathname = new URL(request.url).pathname;
+    const method = (request.method || 'GET').toUpperCase();
+
+    const allowedGets = [
+      '/api/csrf',
+      '/api/invoices/',
+      '/api/bookings/',
+      '/api/profile',
+      '/api/payments/',
+      '/api/user/payment-methods',
+      '/api/crypto/',
+    ];
+    const allowedPosts = [
+      '/api/payments/',
+    ];
+
+    if (allowedGets.some((p) => pathname.startsWith(p)) && method === 'GET') {
+      return true;
+    }
+    if (allowedPosts.some((p) => pathname.startsWith(p)) && method === 'POST') {
+      return true;
+    }
+    // تغيير وسيلة دفع الحجز فقط من مسارات /api/bookings POST
+    if (
+      method === 'POST' &&
+      pathname.startsWith('/api/bookings/') &&
+      pathname.endsWith('/payment-method')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export async function getUserFromBearerToken(request: Request) {
   const authHeader = request.headers.get('authorization');
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -269,6 +322,13 @@ export async function getUserFromBearerToken(request: Request) {
 
     if (!decoded?.id || decoded?.type !== 'user') {
       return null;
+    }
+
+    // توكن مقيّد النطاق: يُرفض خارج المسارات المسموحة لصفحة الدفع
+    if (decoded?.scope && decoded.scope !== 'user') {
+      if (decoded.scope !== WA_PAYMENT_SCOPE || !isWaPaymentScopeAllowed(request)) {
+        return null;
+      }
     }
 
     const user = await prisma.user.findUnique({
@@ -325,6 +385,25 @@ export async function requirePermission(permission: Permission){
     throw Object.assign(new Error('Forbidden'), { status: 403 });
   }
   return u;
+}
+
+/**
+ * فحص نشاط السائق (isActive + حالة الشركة) — للطرق التي تتحقق من JWT
+ * محلياً بلا requireDriverByJWT، حتى لا يقرأ سائق معطَّل بياناته.
+ */
+export async function isDriverActive(driverId: number): Promise<boolean> {
+  try {
+    const driver = await prisma.comDriver.findUnique({
+      where: { id: driverId },
+      select: {
+        isActive: true,
+        company: { select: { comStatus: true } },
+      },
+    });
+    return Boolean(driver && driver.isActive && driver.company?.comStatus);
+  } catch {
+    return false;
+  }
 }
 
 export async function requireDriver(){

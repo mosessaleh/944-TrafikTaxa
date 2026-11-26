@@ -337,7 +337,9 @@ function PaymentMethodItem({ label, value, icon, percent }: any) {
                 <span className="font-bold text-gray-900">{value}</span>
             </div>
             <div className="w-full bg-gray-100 rounded-full h-2 overflow-hidden">
-                <div className="bg-blue-600 h-2 rounded-full" style={{ width: `${percent}%` }}></div>
+                <svg viewBox="0 0 100 1" preserveAspectRatio="none" className="block w-full h-full">
+                    <rect x="0" y="0" width={percent} height="1" fill="#2563eb" />
+                </svg>
             </div>
         </div>
     )

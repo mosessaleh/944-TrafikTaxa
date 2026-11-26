@@ -11,6 +11,7 @@ function BookingConfirmedContent() {
   const searchParams = useSearchParams();
   const bookingId = searchParams.get("id");
   const sessionId = searchParams.get("session_id");
+  const token = searchParams.get("token");
   const [status, setStatus] = useState<Status>("confirming");
 
   useEffect(() => {
@@ -25,7 +26,10 @@ function BookingConfirmedContent() {
       try {
         const res = await fetch("/api/payments/stripe/confirm-whatsapp", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
           body: JSON.stringify({ bookingId: Number(bookingId), sessionId }),
         });
         const data = await res.json().catch(() => ({}));

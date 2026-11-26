@@ -27,6 +27,12 @@ export async function sendEmail(to: string, subject: string, html: string, attac
     }
   }
 
+  // مفتاح إيقاف تشغيلي: يمنع إرسال أي بريد حقيقي (اختبارات/مراحل تجريبية)
+  if (process.env.EMAIL_SENDING_ENABLED === '0') {
+    console.log('[email] sending disabled — message not sent:', { to, subject });
+    return { ok: false, reason: 'email_disabled' };
+  }
+
   if (!host || !user || !pass || !from) {
     console.warn("[email] SMTP not configured. Printing email to console instead.");
     console.log({ to, subject, html });
