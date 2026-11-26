@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getUserFromRequest } from '@/lib/auth';
+import { validateCSRFMiddleware } from '@/lib/csrf';
+import { clientIpKey, limitOrThrow, limitCSRFValidationFailures } from '@/lib/rate-limit';
+import { parseComplaintConversation } from '@/lib/complaint-helpers';
 
 /**
  * POST /api/complaints/[id]/reply - Add reply to complaint conversation
@@ -10,12 +13,37 @@ export async function POST(
   { params }: { params: { id: string } }
 ) {
   try {
+    // Rate limiting (نفس سياسة إنشاء الشكوى)
+    await limitOrThrow('complaints-reply:' + clientIpKey(request), { points: 10, durationSec: 300 });
+  } catch (error: any) {
+    return NextResponse.json(
+      { ok: false, error: 'Too many requests, try again later.' },
+      { status: error?.status || 429 }
+    );
+  }
+
+  try {
     const user = await getUserFromRequest(request);
     if (!user) {
       return NextResponse.json(
         { ok: false, error: 'Authentication required' },
         { status: 401 }
       );
+    }
+
+    // CSRF (المسار يغيّر حالة الشكوى — كان بلا حماية سابقاً)
+    const isValidCSRF = await validateCSRFMiddleware(request, user.id);
+    if (!isValidCSRF) {
+      const clientKey = clientIpKey(request);
+      try {
+        await limitCSRFValidationFailures(clientKey);
+      } catch (rateLimitError: any) {
+        return NextResponse.json(
+          { ok: false, error: 'Too many failed requests. Please try again later.' },
+          { status: 429, headers: { 'Retry-After': rateLimitError.retryAfter?.toString() || '900' } }
+        );
+      }
+      return NextResponse.json({ ok: false, error: 'Invalid CSRF token' }, { status: 403 });
     }
 
     const complaintId = params.id;
@@ -39,7 +67,7 @@ export async function POST(
     }
 
     // Check if user is admin or the complaint owner
-    const isAdmin = user.type === 'user' && (user as any).role === 'ADMIN';
+    const isAdmin = user.type === 'user' && ['ADMIN', 'SUPER_ADMIN'].includes((user as any).role);
     const isOwner = complaint.userId === user.id;
     if (!isAdmin && !isOwner) {
       console.warn('complaints/reply: access denied', { complaintId: complaint.id, userId: user.id });
@@ -65,8 +93,9 @@ export async function POST(
       );
     }
 
-    // Get current conversation - parse JSON
-    const currentConversation = JSON.parse(complaint.complaint);
+    // قراءة المحادثة بصيغتيها (JSON الجديدة والنص القديم) — سابقاً كانت
+    // JSON.parse المباشرة تكسر الرد على الشكاوى القديمة برسالة 500.
+    const currentConversation = parseComplaintConversation(complaint.complaint);
 
     // Add reply based on user type
     if (isOwner) {

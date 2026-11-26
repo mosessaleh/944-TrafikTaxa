@@ -350,12 +350,12 @@ export async function POST(request: NextRequest) {
     // a car that will never accept the ride.
     const driverPreferences: any[] = await (prisma as any).driver_ride_preferences.findMany({
       where: { driverId: { in: driverRecords.map((d) => d.id) } },
-      select: { driverId: true, minDistanceKm: true, minTimeMinutes: true },
+      select: { driverId: true, maxPickupDistanceKm: true, maxPickupTimeMinutes: true },
     });
-    const preferenceMap = new Map<number, { minDistanceKm: number; minTimeMinutes: number }>(
+    const preferenceMap = new Map<number, { maxPickupDistanceKm: number; maxPickupTimeMinutes: number }>(
       driverPreferences.map((p) => [
         p.driverId,
-        { minDistanceKm: Number(p.minDistanceKm || 0), minTimeMinutes: Number(p.minTimeMinutes || 0) },
+        { maxPickupDistanceKm: Number(p.maxPickupDistanceKm || 0), maxPickupTimeMinutes: Number(p.maxPickupTimeMinutes || 0) },
       ])
     );
 
@@ -466,12 +466,12 @@ export async function POST(request: NextRequest) {
         if (relaxedPreference) {
           // Relaxed mode (phase 2): allow drivers whose pickup distance/time
           // slightly exceeds their configured preference (by relaxMinutes or relaxKm).
-          const exceedsTime = preference.minTimeMinutes > 0 && etaMinutes > preference.minTimeMinutes + relaxMinutes;
-          const exceedsDistance = preference.minDistanceKm > 0 && distanceKm > preference.minDistanceKm + relaxKm;
+          const exceedsTime = preference.maxPickupTimeMinutes > 0 && etaMinutes > preference.maxPickupTimeMinutes + relaxMinutes;
+          const exceedsDistance = preference.maxPickupDistanceKm > 0 && distanceKm > preference.maxPickupDistanceKm + relaxKm;
           if (exceedsTime || exceedsDistance) continue;
         } else {
-          const exceedsTime = preference.minTimeMinutes > 0 && etaMinutes > preference.minTimeMinutes;
-          const exceedsDistance = preference.minDistanceKm > 0 && distanceKm > preference.minDistanceKm;
+          const exceedsTime = preference.maxPickupTimeMinutes > 0 && etaMinutes > preference.maxPickupTimeMinutes;
+          const exceedsDistance = preference.maxPickupDistanceKm > 0 && distanceKm > preference.maxPickupDistanceKm;
           if (exceedsTime || exceedsDistance) continue;
         }
       }

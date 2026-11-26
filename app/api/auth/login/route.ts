@@ -59,6 +59,14 @@ export async function POST(req: Request){
         return NextResponse.json({ ok:false, error:'Invalid username or password' }, { status:401 });
       }
 
+      // الشركة غير النشطة لا تدخل — نفس الراية (comStatus) التي تحجب
+      // دخول سائقيها في مسار دخول السائق؛ كانت تُتجاهل هنا فتدخل شركة
+      // مُعطَّلة إدارياً وتنال توكن شريك كامل الصلاحية.
+      if (partner.comStatus !== true) {
+        await AuditLogger.logLoginFailed(username, rl.clientIpKey(req), req.headers.get('user-agent') || '');
+        return NextResponse.json({ ok:false, error:'Invalid username or password' }, { status:401 });
+      }
+
       authenticatedUser = {
         id: partner.id,
         username: partner.comUserName,

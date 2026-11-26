@@ -9,6 +9,9 @@ const {
   getDriverScheduleSuggestions
 } = require('@/lib/driver-schedule');
 
+// كاش اقتراحات الجدول (لكل سائق، TTL قصير) — يخفف أثقل استعلام في المسار
+const suggestionsCache = new Map<string, { fetchedAt: number; value: any }>();
+
 const JWT_SECRET = getAuthSecret();
 
 export async function GET(request: NextRequest) {
@@ -166,10 +169,22 @@ export async function GET(request: NextRequest) {
     }));
 
     const scheduleSnapshot = await getDriverScheduleSnapshot(prisma, driverId, now);
-    const scheduleSuggestions = await getDriverScheduleSuggestions(prisma, driverId, {
-      now,
-      daysBack: 42
-    });
+
+    // الاقتراحات تمسح 42 يوماً من النوافذ والرحلات — أغلى جزء في المسار.
+    // كاش 5 دقائق لكل سائق (اقتراحات غير مالية فلا يضر تأخر بسيط).
+    const SUGGESTIONS_CACHE_TTL_MS = 5 * 60 * 1000;
+    const cacheKey = `${driverId}`;
+    const cached = suggestionsCache.get(cacheKey);
+    let scheduleSuggestions;
+    if (cached && Date.now() - cached.fetchedAt < SUGGESTIONS_CACHE_TTL_MS) {
+      scheduleSuggestions = cached.value;
+    } else {
+      scheduleSuggestions = await getDriverScheduleSuggestions(prisma, driverId, {
+        now,
+        daysBack: 42
+      });
+      suggestionsCache.set(cacheKey, { fetchedAt: Date.now(), value: scheduleSuggestions });
+    }
 
     const analytics = {
       period,

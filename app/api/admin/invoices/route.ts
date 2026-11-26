@@ -156,6 +156,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invoice not found' }, { status: 404 });
     }
 
+    // حارس الحالة: التذكير والرسوم المتأخرة على الفواتير النشطة غير المدفوعة فقط —
+    // كان يمكن إرسال تذكير/رسوم لفاتورة مدفوعة أو ملغاة (مطالبة مالية خاطئة).
+    const isReminderOrFee = action === 'send_reminder' || action === 'send_late_fee';
+    if (isReminderOrFee && invoice.status !== 1) {
+      return NextResponse.json({ error: 'Invoice is cancelled' }, { status: 400 });
+    }
+    if (isReminderOrFee && ['PAID', 'REFUNDED', 'REFUNDING'].includes(String(invoice.paymentStatus || ''))) {
+      return NextResponse.json({ error: 'Invoice is already paid' }, { status: 400 });
+    }
+
     switch (action) {
       case 'confirm_payment': {
         // الخدمة المركزية الموحدة (بلا تغيير للحالة التشغيلية وبلا تحصيل جديد)

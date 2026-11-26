@@ -32,6 +32,13 @@ import { findUserByPhone, handleMeterConfirmation, handleMeterDisputeInput } fro
 // message ids durably (Redis 24h + in-memory fallback) to avoid
 // double-processing (double booking/charge) — حتى بعد إعادة تشغيل الخادم.
 import waReplayGuard from '@/lib/wa-replay-guard';
+import {
+  selectRidesToCancel,
+  canConfirmRideEdit,
+  resolveWaUser,
+  needsScheduledTimePrompt,
+  isPaymentMethodAvailable,
+} from '@/lib/wa-flow-guards';
 
 async function isDuplicateMessageId(msgId?: string): Promise<boolean> {
   if (!msgId) return false;
@@ -189,6 +196,9 @@ function parseRelativeDate(rawText: string): Date | null {
       const mon = MONTH_NAMES[monthNameMatch[2].toLowerCase()];
       if (mon !== undefined && d >= 1 && d <= 31) {
         target.setMonth(mon, d);
+        // تاريخ ماضٍ (مثل "25 يوليو" في نوفمبر) → العام القادم،
+        // كما في فرع التاريخ الرقمي — وليس +1 يوم خاطئ.
+        if (target < now) target.setFullYear(target.getFullYear() + 1);
         dateSet = true;
       }
     }
@@ -563,13 +573,13 @@ async function reverseGeocode(lat: number, lon: number): Promise<string | null> 
 // ========================
 
 async function handleEditRideAddress(phone: string, rideId: number) {
-  const user = await findUserByPhone(phone);
   let s = await getUserSession(phone);
   const lang = (s?.collected?.['_language'] as 'ar' | 'dk' | 'en') || 'en';
   if (!s) {
-    s = createSession(phone, { stage: 'booking', userId: user?.id || null, userExists: !!user, firstName: user?.firstName || '', collected: { _language: lang } });
+    s = createSession(phone, { stage: 'booking', userId: null, userExists: false, firstName: '', collected: { _language: lang } });
     touchSession(s);
   }
+  const user = await resolveWaUser(prisma as any, phone, s.userId);
   if (!user) { await sendWA(phone, 'Not registered.'); return; }
 
   const ride = await (prisma as any).ride.findUnique({
@@ -623,9 +633,9 @@ async function handleEditRideAddress(phone: string, rideId: number) {
 }
 
 async function handleEditActiveRide(phone: string) {
-  const user = await findUserByPhone(phone);
   let s = await getUserSession(phone);
   const lang = (s?.collected?.['_language'] as 'ar' | 'dk' | 'en') || 'en';
+  const user = await resolveWaUser(prisma as any, phone, s?.userId);
   if (!user) {
     await sendWA(phone, lang === 'ar' ? '❌ غير مسجل.' : lang === 'dk' ? '❌ Ikke registreret.' : '❌ Not registered.');
     return;
@@ -785,6 +795,43 @@ async function handleEditRideConfirm(phone: string) {
   const field = s.collected['_editNewField'];
   const estimatedPrice = s.collected['_estimatedPrice'];
 
+  const cleanupEditState = () => {
+    delete s.collected['_editRideId']; delete s.collected['_editNewAddress'];
+    delete s.collected['_editNewField']; delete s.collected['_editOriginalPickup'];
+    delete s.collected['_editOriginalDropoff']; delete s.collected['_editOriginalStop'];
+    delete s.collected['_estimatedPrice'];
+    s.stage = 'booking';
+    touchSession(s);
+  };
+
+  const user = await resolveWaUser(prisma as any, phone, s.userId);
+  if (!user) {
+    cleanupEditState();
+    await sendWA(phone, lang === 'ar' ? '❌ غير مسجل.' : lang === 'dk' ? '❌ Ikke registreret.' : '❌ Not registered.');
+    return;
+  }
+
+  // إعادة التحقق لحظة التأكيد: نفس شروط بدء التعديل — الحالة قد تكون تغيرت
+  // (سائق أُسند، رحلة أُلغيت، أو اقترب موعد الانطلاق) بين اختيار الحقل والتأكيد.
+  const ride = await (prisma as any).ride.findUnique({
+    where: { id: rideId },
+    select: { id: true, userId: true, driverId: true, status: true, pickupTime: true },
+  });
+
+  const editCheck = canConfirmRideEdit(ride, user.id, new Date());
+  if (!editCheck.ok) {
+    cleanupEditState();
+    const reasonMsgs: Record<string, string> = {
+      NOT_FOUND: lang === 'ar' ? '❌ الحجز غير موجود.' : lang === 'dk' ? '❌ Bookingen findes ikke.' : '❌ Ride not found.',
+      NOT_YOURS: lang === 'ar' ? '❌ هذا الحجز ليس لك.' : lang === 'dk' ? '❌ Denne booking er ikke din.' : '❌ This is not your ride.',
+      DRIVER_ASSIGNED: lang === 'ar' ? '❌ لا يمكن تعديل عنوان الرحلة بعد تعيين سائق.' : lang === 'dk' ? '❌ Kan ikke ændre adresse efter en chauffør er tildelt.' : '❌ Cannot change address after a driver is assigned.',
+      INVALID_STATUS: lang === 'ar' ? '❌ لا يمكن تعديل الرحلة في حالتها الحالية.' : lang === 'dk' ? '❌ Kan ikke ændre bookingen i dens nuværende tilstand.' : '❌ Cannot modify this ride in its current status.',
+      TOO_CLOSE_TO_PICKUP: lang === 'ar' ? '❌ لا يمكن تعديل الرحلة قبل أقل من ساعة من موعد الانطلاق.' : lang === 'dk' ? '❌ Kan ikke ændre bookingen mindre end en time før afhentning.' : '❌ Cannot modify the ride less than 1 hour before pickup.',
+    };
+    await sendWA(phone, reasonMsgs[editCheck.reason || 'INVALID_STATUS']);
+    return;
+  }
+
   const updateData: any = {};
   if (field === 'pickup') updateData.pickupAddress = newAddress;
   else if (field === 'dropoff') updateData.dropoffAddress = newAddress;
@@ -801,12 +848,7 @@ async function handleEditRideConfirm(phone: string) {
     await sendWA(phone, errMsg);
   }
 
-  delete s.collected['_editRideId']; delete s.collected['_editNewAddress'];
-  delete s.collected['_editNewField']; delete s.collected['_editOriginalPickup'];
-  delete s.collected['_editOriginalDropoff']; delete s.collected['_editOriginalStop'];
-  delete s.collected['_estimatedPrice'];
-  s.stage = 'booking';
-  touchSession(s);
+  cleanupEditState();
 }
 
 async function handleRebook(phone: string, rideId: number) {
@@ -819,14 +861,14 @@ async function handleRebook(phone: string, rideId: number) {
     return;
   }
 
-  const user = await findUserByPhone(phone);
+  const existing = await getUserSession(phone);
+  const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || 'en';
+
+  const user = await resolveWaUser(prisma as any, phone, existing?.userId);
   if (!user || ride.userId !== user.id) {
     await sendWA(phone, '❌ This is not your ride.');
     return;
   }
-
-  const existing = await getUserSession(phone);
-  const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || 'en';
 
   const s = createSession(phone, {
     stage: 'booking',
@@ -876,9 +918,9 @@ async function handleRebook(phone: string, rideId: number) {
 const MAX_FAVORITES = 10;
 
 async function handleFavoritesList(phone: string, msg: string) {
-  const user = await findUserByPhone(phone);
   const existing = await getUserSession(phone);
   const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
+  const user = await resolveWaUser(prisma as any, phone, existing?.userId);
   if (!user) { await sendWA(phone, lang === 'ar' ? 'سجل أولاً.' : 'Register first.'); return; }
 
   try {
@@ -906,9 +948,9 @@ async function handleFavoritesList(phone: string, msg: string) {
 }
 
 async function handleFavoriteSave(phone: string, label: string, address: string) {
-  const user = await findUserByPhone(phone);
   const existing = await getUserSession(phone);
   const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || 'en';
+  const user = await resolveWaUser(prisma as any, phone, existing?.userId);
   if (!user) { await sendWA(phone, lang === 'ar' ? 'سجل أولاً.' : 'Register first.'); return; }
 
   try {
@@ -943,9 +985,9 @@ async function handleFavoriteSave(phone: string, label: string, address: string)
 }
 
 async function handleFavoriteDelete(phone: string, index: number) {
-  const user = await findUserByPhone(phone);
   const existing = await getUserSession(phone);
   const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || 'en';
+  const user = await resolveWaUser(prisma as any, phone, existing?.userId);
   if (!user) { await sendWA(phone, lang === 'ar' ? 'سجل أولاً.' : 'Register first.'); return; }
 
   try {
@@ -974,9 +1016,9 @@ async function handleFavoriteDelete(phone: string, index: number) {
 // ========================
 
 async function handleRideHistory(phone: string, msg: string) {
-  const user = await findUserByPhone(phone);
   const existing = await getUserSession(phone);
   const lang = (existing?.collected?.['_language'] as 'ar' | 'dk' | 'en') || detectLanguage(msg);
+  const user = await resolveWaUser(prisma as any, phone, existing?.userId);
   if (!user) { await sendWA(phone, lang === 'ar' ? 'سجل أولاً.' : 'Register first.'); return; }
 
   try {
@@ -1015,7 +1057,7 @@ async function handleRideHistory(phone: string, msg: string) {
 
 async function fetchPickupEtaMinutes(pickupLat: number, pickupLon: number, vehicleTypeId: number): Promise<number | null> {
   try {
-    const base = 'http://localhost:3000';
+    const base = process.env.INTERNAL_API_BASE_URL || `http://localhost:${process.env.PORT || '3000'}`;
     const res = await fetch(`${base}/api/vehicle-selection`, {
       method: 'POST',
       headers: {
@@ -1247,6 +1289,27 @@ function waPriceBreakdown(lang: 'ar' | 'dk' | 'en', est: { basePrice?: number; t
 
 async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | 'dk' | 'en') {
   const paymentChoice = s.collected.paymentPreference || 'meter';
+
+  // حماية عمق: لا يُعتمد أي اختيار دفع إلا من قائمة الطرق المتاحة والنشطة
+  // (قد يصل الاختيار من مسار الذكاء الاصطناعي أو نصاً يدوياً خارج القائمة).
+  const confirmUser = await resolveWaUser(prisma as any, phone, s.userId);
+  if (!confirmUser) {
+    await sendWA(phone, lang === 'ar' ? '❌ لم نتمكن من ربط هذا الطلب بحسابك.' : lang === 'dk' ? '❌ Vi kunne ikke knytte dette til din konto.' : '❌ We could not link this request to your account.');
+    return;
+  }
+  const confirmAvailableMethods = await getAvailablePaymentMethodsForUser(confirmUser.id);
+  const confirmAvailableKeys = confirmAvailableMethods.map((m) => m.key);
+  if (!isPaymentMethodAvailable(confirmAvailableKeys, paymentChoice)) {
+    await sendWA(
+      phone,
+      lang === 'ar'
+        ? 'طريقة الدفع المختارة غير متاحة لحسابك حالياً. يرجى اختيار طريقة دفع أخرى.'
+        : lang === 'dk'
+          ? 'Den valgte betalingsmetode er ikke tilgængelig for din konto i øjeblikket. Vælg venligst en anden betalingsmetode.'
+          : 'The selected payment method is not available for your account right now. Please choose another payment method.'
+    );
+    return;
+  }
 
   const errorMessages: Record<string, Record<string, string>> = {
     route_failed: { ar: '❌ تعذر حساب المسار. تحقق من العناوين.', dk: '❌ Kunne ikke beregne rute. Tjek adresserne.', en: '❌ Could not calculate route. Please check addresses.' },
@@ -1907,7 +1970,7 @@ function cleanupScheduledOffer(rideId: number) {
   console.log(`[cleanupScheduledOffer] cleaned up scheduled offer for ride ${rideId}`);
 }
 
-async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
+async function runCancelFlow(phone: string, lang: WaLang, existing?: any, specificRideId?: number | null) {
   // If awaiting confirm but not yet booked, just discard
   if (existing?.collected?.['_awaitingConfirm'] === 'true') {
     existing.collected = { _language: lang };
@@ -1920,7 +1983,7 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
     return;
   }
 
-  const dbUser = await findUserByPhone(phone);
+  const dbUser = await resolveWaUser(prisma as any, phone, existing?.userId);
   if (!dbUser) {
     await sendWA(phone, MSG.noBookingToCancel[lang]);
     return;
@@ -1940,8 +2003,17 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
     return;
   }
 
+  // نطاق الإلغاء: زر مرتبط برحلة محددة يلغي هدفه فقط (+ المسودات اليتيمة)،
+  // وأمر "إلغاء" النصي بلا رقم يبقي سلوكه التاريخي (كل الرحلات النشطة).
+  const selection = selectRidesToCancel<any>(activeRides, specificRideId);
+  if (!selection.primary) {
+    await sendWA(phone, MSG.noBookingToCancel[lang]);
+    return;
+  }
+  const ridesToCancel = selection.rides;
+
   // The most recent ride determines the cancellation window.
-  const latestRide = activeRides[0];
+  const latestRide = selection.primary;
   const now = new Date();
 
   // توحيد القواعد مع الويب: فورية → 3 دقائق من قبول السائق؛
@@ -1970,8 +2042,8 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any) {
   }
 
   try {
-    // Cancel every active ride (also clears orphaned pending drafts).
-    for (const cancellationRide of activeRides) {
+    // إلغاء الرحلات ضمن النطاق المحدد (هدف محدد أو كل النشطة كسلوك تاريخي).
+    for (const cancellationRide of ridesToCancel) {
       const rideId = cancellationRide.id;
       const hasDriver = Boolean(cancellationRide.driverId);
 
@@ -2199,9 +2271,24 @@ async function finishBookingSubmission(s: BotSession, phone: string, lang: 'ar' 
   }
 
   if (when === 'schedule' || when === 'later' || when === 'جدولة' || when === 'لاحقاً' || when === 'لاحقا' || when === 'senere') {
-    if (scheduledTime && !/^(now|nu|الآن|الان)$/i.test(scheduledTime)) {
-      s.collected.pickupTime = scheduledTime;
-      const parsed = parseRelativeDate(scheduledTime);
+    // الوقت الفعلي: ما أدخله العميل بعد سؤالنا يسبق قيمة النموذج
+    const effectiveTime = (s.collected.pickupTime && s.collected.pickupTime !== 'now')
+      ? s.collected.pickupTime
+      : scheduledTime;
+    if (needsScheduledTimePrompt(when, effectiveTime)) {
+      // طلب جدولة بدون وقت: نسأل عن الموعد بدل التحويل الصامت إلى رحلة فورية.
+      s.collected['_awaitingScheduledTime'] = 'true';
+      touchSession(s);
+      await sendWA(phone, lang === 'ar'
+        ? '🕐 متى تريد الرحلة؟ اكتب التاريخ والوقت (مثل: غداً 08:00) أو "الآن" لرحلة فورية.'
+        : lang === 'dk'
+          ? '🕐 Hvornår ønsker du turen? Skriv dato og tid (f.eks. i morgen kl. 08:00) eller "nu" for straks.'
+          : '🕐 When would you like the ride? Write the date and time (e.g. tomorrow 08:00) or "now" for an immediate ride.');
+      return;
+    }
+    if (effectiveTime && !/^(now|nu|الآن|الان)$/i.test(effectiveTime)) {
+      s.collected.pickupTime = effectiveTime;
+      const parsed = parseRelativeDate(effectiveTime);
       if (parsed) s.collected.pickupTimeISO = formatDateISO(parsed);
       else delete s.collected.pickupTimeISO;
     } else {
@@ -2348,13 +2435,8 @@ async function handleRegistrationFlowSubmission(phone: string, flowData: Record<
     return;
   }
 
-  const dup = await prisma.user.findUnique({ where: { email } });
-  if (dup) {
-    await sendWA(phone, lang === 'ar' ? 'هذا البريد مسجل مسبقاً. استخدم بريداً آخر.' : lang === 'dk' ? 'Denne email er allerede registreret. Brug en anden.' : 'This email is already registered. Please use a different email.');
-    await sendWARegistrationFlow(phone, lang);
-    return;
-  }
-
+  // لا فحص مسبق للبريد هنا: doRegister يعيد الرسالة العامة الموحدة نفسها
+  // (بلا تمييز بين وجود البريد وعدمه) — منع تعداد المستخدمين عبر فلو التسجيل.
   const reg = await doRegister(email, firstName, lastName, phone, address, lang);
   if (!reg.ok) {
     await sendWA(phone, reg.error || 'Registration failed.');
@@ -2514,7 +2596,7 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     if (cancelBtnMatch) {
       const existing = await getUserSession(phone);
       const lang = (existing?.collected?.['_language'] as WaLang) || detectLanguage(msg);
-      await runCancelFlow(phone, lang, existing);
+      await runCancelFlow(phone, lang, existing, parseInt(cancelBtnMatch[1], 10));
       return;
     }
   }
@@ -2756,6 +2838,34 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     return;
   }
 
+  // ---- Scheduled time asked after flow submission (when=schedule بدون وقت) ----
+  if (s.collected['_awaitingScheduledTime'] === 'true') {
+    const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
+    if (/^(now|nu|الآن|الان)$/i.test(msg.trim())) {
+      delete s.collected['_awaitingScheduledTime'];
+      s.collected.pickupTime = 'now';
+      delete s.collected.pickupTimeISO;
+      touchSession(s);
+      await finishBookingSubmission(s, phone, lang, s.userId!);
+      return;
+    }
+    const parsed = parseRelativeDate(msg);
+    if (parsed) {
+      delete s.collected['_awaitingScheduledTime'];
+      s.collected.pickupTime = msg.trim();
+      s.collected.pickupTimeISO = formatDateISO(parsed);
+      touchSession(s);
+      await finishBookingSubmission(s, phone, lang, s.userId!);
+      return;
+    }
+    await sendWA(phone, lang === 'ar'
+      ? '❌ لم أفهم الموعد. اكتب التاريخ والوقت (مثل: غداً 08:00) أو "الآن".'
+      : lang === 'dk'
+        ? '❌ Jeg forstod ikke tidspunktet. Skriv dato og tid (f.eks. i morgen kl. 08:00) eller "nu".'
+        : '❌ I did not understand the time. Write the date and time (e.g. tomorrow 08:00) or "now".');
+    return;
+  }
+
   // ---- Unregistered user guard: route to registration form ----
   if (!s.userExists && s.stage !== 'verify_email') {
     const lang = detectLanguage(msg);
@@ -2857,27 +2967,38 @@ async function handleMessage(phone: string, text: string, contactName: string) {
     const methodKey = msg.slice(4);
     const VALID_PAYMENT_KEYS = ['meter', 'fixed', 'invoice', 'paypal', 'revolut'];
     if (VALID_PAYMENT_KEYS.includes(methodKey)) {
-      // عملاء واتسآب هم عملاء كل القنوات: نفس شرط الأهلية للدفع بالفاتورة
-      // (canPayByInvoice) — لا يتجاوز قائمة العرض بطلب مباشر.
-      if (methodKey === 'invoice') {
-        const invoiceUser = await findUserByPhone(phone);
-        if (invoiceUser?.canPayByInvoice !== true) {
-          const lang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
-          await sendWA(
-            phone,
-            lang === 'ar'
-              ? 'الدفع بالفاتورة غير متاح لحسابك حالياً. يرجى اختيار طريقة دفع أخرى.'
-              : lang === 'dk'
-                ? 'Fakturabetaling er ikke tilgængelig for din konto i øjeblikket. Vælg venligst en anden betalingsmetode.'
-                : 'Invoice payment is not available for your account right now. Please choose another payment method.'
-          );
-          return;
-        }
+      const plang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
+
+      // اعتماد طريقة الدفع فقط من قائمة الطرق المتاحة والنشطة لهذا العميل:
+      // أي مفتاح يُكتب يدوياً وغير معروض في القائمة يُرفض ولا يُعتمد إطلاقاً.
+      const paymentUser = await resolveWaUser(prisma as any, phone, s.userId);
+      if (!paymentUser) {
+        await sendWA(
+          phone,
+          plang === 'ar'
+            ? '❌ لم نتمكن من ربط هذا الطلب بحسابك.'
+            : plang === 'dk'
+              ? '❌ Vi kunne ikke knytte dette til din konto.'
+              : '❌ We could not link this request to your account.'
+        );
+        return;
+      }
+      const availableMethods = await getAvailablePaymentMethodsForUser(paymentUser.id);
+      const availableKeys = availableMethods.map((m) => m.key);
+      if (!isPaymentMethodAvailable(availableKeys, methodKey)) {
+        await sendWA(
+          phone,
+          plang === 'ar'
+            ? 'طريقة الدفع هذه غير متاحة لحسابك حالياً. يرجى اختيار طريقة دفع أخرى.'
+            : plang === 'dk'
+              ? 'Denne betalingsmetode er ikke tilgængelig for din konto i øjeblikket. Vælg venligst en anden betalingsmetode.'
+              : 'This payment method is not available for your account right now. Please choose another payment method.'
+        );
+        return;
       }
       delete s.collected['_awaitingPaymentMethod'];
       s.collected.paymentPreference = methodKey;
       touchSession(s);
-      const plang = (s.collected['_language'] as 'ar' | 'dk' | 'en') || 'en';
       await sendBookingSummaryAndConfirm(s, phone, plang);
       return;
     }
@@ -3095,4 +3216,19 @@ export async function POST(request: NextRequest) {
     logWAError('webhook_fatal', error);
     return NextResponse.json({ status: 'error' }, { status: 500 });
   }
+}
+
+// خطاف اختبارات السيناريو (scripts/test-whatsapp-scenarios.ts):
+// لا يُستخدم تصدير إضافي لأن أنواع Next المولدة ترفض أي تصدير غير HTTP.
+if (process.env.NODE_ENV !== 'production') {
+  (globalThis as any).__waScenarioHandlers = {
+    runCancelFlow,
+    handleEditRideConfirm,
+    finishBookingSubmission,
+    handleMessage,
+    handleRegistrationFlowSubmission,
+    handleRideHistory,
+    handleRebook,
+    parseRelativeDate,
+  };
 }

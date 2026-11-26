@@ -31,6 +31,7 @@ const {
   invalidateDriverScheduleCache,
   toLocalDateString
 } = require('./lib/driver-schedule');
+const { decidePreferenceSkip } = require('./lib/driver-preference-guards');
 const Holidays = require('date-holidays');
 
 const dev = process.env.NODE_ENV !== 'production';
@@ -1081,7 +1082,7 @@ async function getDriverRidePreferences(driverId) {
   try {
     return await prisma.driver_ride_preferences.findUnique({
       where: { driverId },
-      select: { minDistanceKm: true, minTimeMinutes: true }
+      select: { maxPickupDistanceKm: true, maxPickupTimeMinutes: true }
     });
   } catch (error) {
     console.error(`Error fetching ride preferences for driver ${driverId}:`, error);
@@ -1095,42 +1096,34 @@ async function shouldSkipDriverByPreferences(driverId, ride, timeMinutes) {
     if (!prefs) {
       return false;
     }
-    const hasMaxDistance = prefs.minDistanceKm > 0;
-    const hasMaxTime = prefs.minTimeMinutes > 0;
-    if (!hasMaxDistance && !hasMaxTime) return false;
-    if (hasMaxTime && timeMinutes > prefs.minTimeMinutes) {
-      // (removed verbose log)
-      // original: console.log(`Skipping driver ${driverId} - ETA ${timeMinutes}min > pref maxTime ${prefs.minTimeMinutes}min`);
-      return true;
-    }
-    if (hasMaxDistance) {
-      const connectedDriver = connectedDrivers?.get(driverId);
-      let driverLat = null, driverLon = null;
-      if (connectedDriver?.location) {
-        driverLat = connectedDriver.location.lat;
-        driverLon = connectedDriver.location.lng;
-      } else {
-        const driverData = await prisma.comDriver.findUnique({ where: { id: driverId }, select: { lastLocation: true } });
-        if (driverData?.lastLocation && Array.isArray(driverData.lastLocation)) {
-          driverLat = driverData.lastLocation[0];
-          driverLon = driverData.lastLocation[1];
-        }
-      }
-      if (driverLat != null && driverLon != null && ride.startLatLon) {
-        const p = ride.startLatLon;
-        const pickupLat = typeof p === 'object' ? (p.lat ?? p[0]) : p[0];
-        const pickupLon = typeof p === 'object' ? (p.lon ?? p[1]) : p[1];
-        if (pickupLat != null && pickupLon != null) {
-          const distanceKm = calculateDistanceKm(driverLat, driverLon, pickupLat, pickupLon);
-          if (distanceKm > prefs.minDistanceKm) {
-            // (removed verbose log)
-            // original: console.log(`Skipping driver ${driverId} - distance ${distanceKm.toFixed(1)}km > pref maxDistance ${prefs.minDistanceKm}km`);
-            return true;
-          }
-        }
-      }
-    }
-    return false;
+
+    // الموقع من المصدر الحي (خريطة المتصلين/Redis) حصراً — بلا قراءة من
+    // قاعدة البيانات: موقع مجهول أو أقدم من دقيقتين → تجاهل السائق كلياً
+    // والبحث عن غيره (قرار العمل المؤكد). التفضيلات تُطبق على الرحلات
+    // الفورية فقط؛ المجدولة تُعرض للسائق وله القرار.
+    const liveEntry = connectedDrivers?.get(driverId) || null;
+
+    const pickupLatLon = ride.startLatLon
+      ? (typeof ride.startLatLon === 'object'
+        ? { lat: ride.startLatLon.lat ?? ride.startLatLon[0], lon: ride.startLatLon.lon ?? ride.startLatLon[1] }
+        : { lat: ride.startLatLon[0], lon: ride.startLatLon[1] })
+      : null;
+
+    const decision = decidePreferenceSkip({
+      preferences: {
+        maxPickupDistanceKm: Number(prefs.maxPickupDistanceKm) || 0,
+        maxPickupTimeMinutes: Number(prefs.maxPickupTimeMinutes) || 0
+      },
+      liveEntry: liveEntry
+        ? { location: liveEntry.location || null, lastUpdate: liveEntry.lastUpdate ?? null }
+        : null,
+      nowMs: Date.now(),
+      timeMinutes: Number(timeMinutes) || 0,
+      pickupLat: pickupLatLon?.lat ?? null,
+      pickupLon: pickupLatLon?.lon ?? null
+    });
+
+    return decision.skip;
   } catch (error) {
     console.error(`Error checking ride preferences for driver ${driverId}:`, error);
     return false;
@@ -4123,8 +4116,8 @@ async function findChainCandidates(ride) {
 
     const prefs = await getDriverRidePreferences(driver.id);
     if (prefs) {
-      if (prefs.minTimeMinutes > 0 && chainEtaMinutes > prefs.minTimeMinutes) continue;
-      if (prefs.minDistanceKm > 0 && chainDistanceKm > prefs.minDistanceKm) continue;
+      if (prefs.maxPickupTimeMinutes > 0 && chainEtaMinutes > prefs.maxPickupTimeMinutes) continue;
+      if (prefs.maxPickupDistanceKm > 0 && chainDistanceKm > prefs.maxPickupDistanceKm) continue;
     }
 
     // Shift check: finish current + travel + deliver new must fit in the shift.

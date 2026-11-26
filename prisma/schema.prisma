@@ -724,12 +724,12 @@ model comDriver {
 }
 
 model driver_ride_preferences {
-  id              Int      @id @default(autoincrement())
-  driverId        Int      @unique
-  minDistanceKm   Float    @default(0)
-  minTimeMinutes  Int      @default(0)
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
+  id                    Int      @id @default(autoincrement())
+  driverId              Int      @unique
+  maxPickupDistanceKm   Float    @default(0)
+  maxPickupTimeMinutes  Int      @default(0)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
 
   driver comDriver @relation(fields: [driverId], references: [id])
 

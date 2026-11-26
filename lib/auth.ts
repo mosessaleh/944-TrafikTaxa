@@ -475,6 +475,22 @@ export async function requireDriverByJWT(req: Request){
         console.log('requireDriverByJWT - Token is blacklisted');
         throw Object.assign(new Error('Token has been revoked'), { status: 401 });
       }
+
+      // جلسة ملغاة (تسجيل دخول آخر استبدلها أو خروج) تبطل التوكن فوراً —
+      // إلغاء صف الجلسة وحده لم يكن يمنع بقاء توكن الوصول صالحاً 24 ساعة.
+      try {
+        const sessionEntry = await prisma.driverSession.findUnique({
+          where: { jti },
+          select: { isRevoked: true },
+        });
+        if (sessionEntry?.isRevoked) {
+          console.log('requireDriverByJWT - Token session is revoked');
+          throw Object.assign(new Error('Session has been revoked'), { status: 401 });
+        }
+      } catch (sessionError: any) {
+        if (sessionError?.status === 401) throw sessionError;
+        console.warn('requireDriverByJWT - session revocation check failed:', sessionError?.message);
+      }
     }
 
     const driver = await prisma.comDriver.findUnique({

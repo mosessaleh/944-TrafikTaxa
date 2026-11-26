@@ -247,12 +247,15 @@ export async function POST(request: NextRequest) {
     }
 
     // Create complaint as array for conversation
+    // بدء ساعة SLA عند الإنشاء مباشرة (72 ساعة قاعدة العمل) — كانت null سابقاً
+    // فلا تُحتسب الشكوى متأخرة أبداً في sla-alerts/auto-escalate حتى يعدّلها أدمن.
     const complaint = await (prisma as any).complaint.create({
       data: {
         userId: user.id,
         rideId: validatedData.rideId,
         complaint: JSON.stringify([`Me: ${validatedData.complaint}`]), // Store as JSON string
         status: 'OPEN',
+        slaDeadline: new Date(Date.now() + 72 * 60 * 60 * 1000),
       },
     });
 

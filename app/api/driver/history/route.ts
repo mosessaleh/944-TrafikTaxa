@@ -2,13 +2,15 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requireDriverByJWT } from '@/lib/auth';
 
-const COMPLETED_HISTORY_STATUSES = ['COMPLETED', 'CANCELED'] as const;
+const COMPLETED_HISTORY_STATUSES = ['COMPLETED', 'CANCELED', 'CANCELLED'] as const;
 const RECENT_RIDE_STATUSES = [
   'DISPATCHED',
   'ONGOING',
   'PICKED_UP',
   'IN_PROGRESS',
   'COMPLETED',
+  'CANCELED',
+  'CANCELLED',
 ] as const;
 
 export async function GET(req: NextRequest) {
@@ -23,7 +25,8 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const startDate = searchParams.get('startDate');
     const endDate = searchParams.get('endDate');
-    const allDrivers = searchParams.get('all') === 'true';
+    // ملاحظة: وسيط all=true السابق (سجل كل السائقين) أُزيل — كان أي سائق
+    // يستطيع به جلب رحلات النظام كاملة بأسماء وأرقام العملاء.
     const includeActive = searchParams.get('includeActive') === 'true';
     const historyStatuses = includeActive ? RECENT_RIDE_STATUSES : COMPLETED_HISTORY_STATUSES;
 
@@ -43,7 +46,7 @@ export async function GET(req: NextRequest) {
 
     const rides = await prisma.ride.findMany({
       where: {
-        ...(allDrivers ? {} : { driverId: driver.id }),
+        driverId: driver.id,
         status: { in: [...historyStatuses] },
         ...dateFilter,
       },

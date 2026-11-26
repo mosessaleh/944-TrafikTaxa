@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getUserFromRequest } from '@/lib/auth';
 import { notifyUserInvoiceReady } from '@/lib/notify';
+import { escapeHtml, resolveInvoiceDueDate } from '@/lib/invoice-helpers';
 import fs from 'fs';
 import path from 'path';
 import puppeteer from 'puppeteer';
@@ -164,16 +165,17 @@ export async function GET(
     }
 
     // Generate professional HTML invoice
+    // حقن قيم المستخدم في HTML بعد الهروب (منع XSS مخزَّن يُعرض لصفحة الأدمن)
     const invoiceData = {
       invoiceNumber,
       date: new Date().toLocaleDateString(),
-      dueDate: new Date(Date.now() + 8 * 24 * 60 * 60 * 1000).toLocaleDateString(),
-      customerName: `${booking.user.firstName} ${booking.user.lastName}`,
-      customerAddress: booking.user.address || booking.pickupAddress,
-      vehicleType: booking.vehicleType.title,
-      pickupAddress: booking.pickupAddress,
-      stopAddress: booking.stopAddress || null,
-      dropoffAddress: booking.dropoffAddress,
+      dueDate: resolveInvoiceDueDate(existingInvoice).toLocaleDateString('da-DK'),
+      customerName: escapeHtml(`${booking.user.firstName} ${booking.user.lastName}`),
+      customerAddress: escapeHtml(booking.user.address || booking.pickupAddress),
+      vehicleType: escapeHtml(booking.vehicleType.title),
+      pickupAddress: escapeHtml(booking.pickupAddress),
+      stopAddress: booking.stopAddress ? escapeHtml(booking.stopAddress) : null,
+      dropoffAddress: escapeHtml(booking.dropoffAddress),
       price: booking.price,
       bookingId: booking.id
     };

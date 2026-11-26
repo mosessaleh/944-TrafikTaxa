@@ -208,7 +208,7 @@ export async function POST(
     
     const errorMessage = error instanceof Error ? error.message : 'Internal server error';
     const status = errorMessage.includes('not found') ? 404 :
-                   errorMessage.includes('already') ? 400 : 500;
+                   (errorMessage.includes('already') || errorMessage.includes('paid')) ? 400 : 500;
     
     return NextResponse.json(
       { error: errorMessage },

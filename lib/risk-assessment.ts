@@ -105,7 +105,12 @@ async function assessUserRisk(userId: number): Promise<{ score: number; factors:
 
     const totalBookings = userBookings.length;
     const completedBookings = userBookings.filter((b: any) => b.status === 'COMPLETED').length;
-    const cancelledBookings = userBookings.filter((b: any) => b.status === 'CANCELED').length;
+    // توحيد التهجئتين (CANCELED/CANCELLED) — كان يُحتسب تهجئة واحدة فقط
+    // فينخفض معدل الإلغاء الحقيقي ويمر مستخدمون عاليو الخطورة.
+    const cancelledBookings = userBookings.filter((b: any) => {
+      const status = String(b?.status || '').toUpperCase();
+      return status === 'CANCELED' || status === 'CANCELLED';
+    }).length;
     const unpaidBookings = userBookings.filter((b: any) => b.paymentStatus === 'UNPAID').length;
 
     // New user risk
@@ -247,13 +252,16 @@ function assessGeographicRisk(pickupAddress: string, dropoffAddress: string): { 
   const factors: RiskFactor[] = [];
   let score = 0;
 
+  const normalizedPickup = String(pickupAddress || '').toLowerCase();
+  const normalizedDropoff = String(dropoffAddress || '').toLowerCase();
+
   // Check for suspicious locations (airports, borders, etc.)
   const highRiskKeywords = ['airport', 'border', 'port', 'train station', 'bus station'];
   const pickupRisky = highRiskKeywords.some(keyword =>
-    pickupAddress.toLowerCase().includes(keyword)
+    normalizedPickup.includes(keyword)
   );
   const dropoffRisky = highRiskKeywords.some(keyword =>
-    dropoffAddress.toLowerCase().includes(keyword)
+    normalizedDropoff.includes(keyword)
   );
 
   if (pickupRisky || dropoffRisky) {
@@ -266,8 +274,13 @@ function assessGeographicRisk(pickupAddress: string, dropoffAddress: string): { 
     score += 15;
   }
 
-  // Same pickup/dropoff (potential test booking)
-  if (pickupAddress === dropoffAddress) {
+  // Same pickup/dropoff (potential test booking) — مقارنة مطبعة وليست
+  // حرفية، مع تجنب اعتبار عنوانين فارغين "متطابقين".
+  if (
+    normalizedPickup !== '' &&
+    normalizedDropoff !== '' &&
+    normalizedPickup === normalizedDropoff
+  ) {
     factors.push({
       type: 'same_address',
       description: 'Pickup and dropoff addresses are identical',
@@ -357,8 +370,8 @@ function assessFinancialRisk(price: number, paymentMethod?: string): { score: nu
     score += 10;
   }
 
-  // Cash payment (higher risk)
-  if (paymentMethod === 'cash' || !paymentMethod) {
+  // Cash payment (higher risk) — يشمل "العداد" (نقد باليد للسائق)
+  if (paymentMethod === 'cash' || paymentMethod === 'meter' || !paymentMethod) {
     factors.push({
       type: 'cash_payment',
       description: 'Cash payment method',

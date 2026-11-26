@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requirePermission } from '@/lib/auth';
+import { normalizeComplaintIds, isValidComplaintAction } from '@/lib/complaint-helpers';
 
 /**
  * GET /api/admin/complaints/sla-alerts - Get SLA alerts and overdue complaints
@@ -118,7 +119,16 @@ export async function POST(request: NextRequest) {
 
     const { action, complaintIds } = await request.json();
 
-    if (!action || !complaintIds || !Array.isArray(complaintIds)) {
+    if (!isValidComplaintAction(action)) {
+      return NextResponse.json(
+        { ok: false, error: 'Invalid action. Allowed: escalate, extend_sla' },
+        { status: 400 }
+      );
+    }
+
+    // تعقيم المعرفات: أرقام صحيحة موجبة فقط (كان أي نص يُمرر كما هو)
+    const normalizedIds = normalizeComplaintIds(complaintIds);
+    if (normalizedIds.length === 0) {
       return NextResponse.json(
         { ok: false, error: 'Invalid request data' },
         { status: 400 }
@@ -147,7 +157,7 @@ export async function POST(request: NextRequest) {
     try {
       result = await (prisma as any).complaint.updateMany({
         where: {
-          id: { in: complaintIds },
+          id: { in: normalizedIds },
           status: 'OPEN'
         },
         data: updateData
@@ -161,12 +171,12 @@ export async function POST(request: NextRequest) {
         try {
           await (prisma as any).complaint.updateMany({
             where: {
-              id: { in: complaintIds },
+              id: { in: normalizedIds },
               status: 'OPEN'
             },
             data: { escalated: true, updatedAt: now }
           });
-          result.count = complaintIds.length;
+          result.count = normalizedIds.length;
         } catch (e) {
           console.log('Escalated field not available');
         }

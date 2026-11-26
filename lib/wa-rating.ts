@@ -301,10 +301,25 @@ export async function handleComplaintConfirm(phone: string, rideId: number, isYe
   const complaintText = s.collected['_ratingComplaintText'] || '';
   const aiSummary = s.collected['_ratingAiSummary'] || '';
 
-  const writtenComplaint = await writeComplaintText(complaintText, aiSummary, rideId);
+  // حل المستخدم بنفس نمط handleRatingClick: رقم الواتسآب أولاً ثم الجلسة —
+  // العملاء المسجلون في التطبيق برقم مختلف كانوا يفقدون شكواهم صامتاً هنا.
+  let user = await prisma.user.findFirst({ where: { phone: phone.trim() } });
+  if (!user && s?.userId) {
+    try {
+      user = await prisma.user.findUnique({ where: { id: s.userId } });
+    } catch {}
+  }
+  if (!user) {
+    await sendWAText(phone, t('notYourRide', lang));
+    delete s.collected['_ratingRideId'];
+    delete s.collected['_ratingValue'];
+    delete s.collected['_ratingComplaintText'];
+    delete s.collected['_ratingAiSummary'];
+    touchSession(s);
+    return;
+  }
 
-  const user = await prisma.user.findFirst({ where: { phone: phone.trim() } });
-  if (!user) return;
+  const writtenComplaint = await writeComplaintText(complaintText, aiSummary, rideId);
 
   try {
     const existing = await (prisma as any).complaint.findFirst({
@@ -326,6 +341,8 @@ export async function handleComplaintConfirm(phone: string, rideId: number, isYe
         rideId,
         complaint: JSON.stringify([`Me: ${cleanComplaint}`]),
         status: 'OPEN',
+        // بدء ساعة SLA عند الإنشاء (72 ساعة قاعدة العمل)
+        slaDeadline: new Date(Date.now() + 72 * 60 * 60 * 1000),
       },
     });
 

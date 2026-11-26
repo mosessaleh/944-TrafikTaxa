@@ -1,13 +1,27 @@
 import { NextRequest, NextResponse } from 'next/server';
+import crypto from 'crypto';
 import { prisma } from '@/lib/db';
 import { requirePermission } from '@/lib/auth';
+
+function secureCompare(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  try {
+    return crypto.timingSafeEqual(bufA, bufB);
+  } catch {
+    return false;
+  }
+}
 
 async function authorizeAutoEscalation(request: NextRequest) {
   const configuredSecret = process.env.ADMIN_CRON_SECRET || process.env.CRON_SECRET;
   const authHeader = request.headers.get('authorization');
 
-  if (configuredSecret && authHeader === `Bearer ${configuredSecret}`) {
-    return;
+  if (configuredSecret && authHeader?.startsWith('Bearer ')) {
+    if (secureCompare(configuredSecret, authHeader.slice(7))) {
+      return;
+    }
   }
 
   await requirePermission('complaints.manage');
@@ -96,7 +110,9 @@ export async function POST(request: NextRequest) {
     try {
       await (prisma as any).complaint.updateMany({
         where: {
-          id: { in: escalatedIds }
+          id: { in: escalatedIds },
+          status: 'OPEN',
+          escalated: false,
         },
         data: {
           escalated: true,

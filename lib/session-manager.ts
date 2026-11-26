@@ -37,6 +37,18 @@ export async function createDriverSession(
   revokeExisting = true,
 ): Promise<{ accessToken: string; refreshToken: string; jti: string }> {
   if (revokeExisting) {
+    // إبطال فعلي: توكنات الجلسات المستبدلة تُدرج في القائمة السوداء
+    // (إلغاء الصف وحده لا يبطل توكن الوصول القديم خلال بقية عمره 24 ساعة).
+    const revoked = await prisma.driverSession.findMany({
+      where: { driverId, isRevoked: false },
+      select: { jti: true },
+    });
+    for (const entry of revoked) {
+      if (entry.jti) {
+        await blacklistToken(entry.jti).catch(() => {});
+      }
+    }
+
     await prisma.driverSession.updateMany({
       where: { driverId, isRevoked: false },
       data: { isRevoked: true, revokedAt: new Date() },
@@ -130,8 +142,15 @@ export async function refreshAccessToken(
   const newExpiresAt = new Date();
   newExpiresAt.setDate(newExpiresAt.getDate() + REFRESH_TOKEN_EXPIRY_DAYS);
 
-  await prisma.driverSession.update({
-    where: { id: session.id },
+  // تدوير ذري: التحديث مشروط بقيمة refreshToken القديمة — تعارض متزامن
+  // (عميلان يدوّران التوكن نفسه) يُعيد null بدل كسر جلسة أحد الطرفين.
+  const rotated = await prisma.driverSession.updateMany({
+    where: {
+      id: session.id,
+      refreshToken: hashed,
+      isRevoked: false,
+      expiresAt: { gt: new Date() },
+    },
     data: {
       jti: newJti,
       refreshToken: newHashedRefresh,
@@ -141,8 +160,15 @@ export async function refreshAccessToken(
     },
   });
 
+  if (rotated.count !== 1) {
+    return null;
+  }
+
   const oldJti = session.jti;
   if (oldJti) {
+    // إبطال توكن الوصول القديم فوراً — بدونه يبقى صالحاً حتى انتهاء 24 ساعة
+    // رغم تدوير الجلسة (كان السطر السابق يكتفي بتنظيف القائمة فقط).
+    await blacklistToken(oldJti).catch(() => {});
     cleanupExpiredBlacklist().catch(() => {});
   }
 

@@ -41,6 +41,26 @@ export async function POST(
       );
     }
 
+    // التحقق من صلاحية الموعد المُقدَّم: صالح ومستقبلي — كان يُقبل كما هو
+    // (أي قيمة نصية كانت تكسر الاستعلام، وماضٍ كان يخدع عدادات SLA).
+    let providedDeadline: Date | null = null;
+    if (slaDeadline !== undefined && slaDeadline !== null && slaDeadline !== '') {
+      const parsedProvided = new Date(slaDeadline);
+      if (isNaN(parsedProvided.getTime())) {
+        return NextResponse.json(
+          { ok: false, error: 'Invalid SLA deadline' },
+          { status: 400 }
+        );
+      }
+      if (parsedProvided.getTime() <= Date.now()) {
+        return NextResponse.json(
+          { ok: false, error: 'SLA deadline must be in the future' },
+          { status: 400 }
+        );
+      }
+      providedDeadline = parsedProvided;
+    }
+
     // Admin decision is required for CLOSED and ACCEPTED statuses
     if ((status === 'CLOSED' || status === 'ACCEPTED') && (!adminDecision || adminDecision.trim().length === 0)) {
       return NextResponse.json(
@@ -50,7 +70,7 @@ export async function POST(
     }
 
     // Set SLA deadline based on priority if not provided
-    let finalSlaDeadline = slaDeadline;
+    let finalSlaDeadline: Date | null = providedDeadline;
     if (!finalSlaDeadline && status === 'OPEN') {
       const now = new Date();
       if (priority === 'high') {

@@ -1,4 +1,5 @@
 import type { Lang } from './lang';
+import { escapeHtml } from './invoice-helpers';
 
 // ============================================================================
 // قوالب رسائل العميل المترجمة (عربي / دنماركي / إنجليزي)
@@ -41,7 +42,7 @@ export function emailWelcome(lang: Lang, firstName: string): MailResult {
 
   return {
     subject: t.subject,
-    html: `${t.greeting(firstName)}${t.body}<p>944 Trafik</p>`,
+    html: `${t.greeting(escapeHtml(firstName))}${t.body}<p>944 Trafik</p>`,
   };
 }
 
@@ -93,7 +94,7 @@ export function emailVerifyCode(
 
   return {
     subject: t.subject,
-    html: `${t.greeting(firstName)}${t.intro}${t.codeLabel}<div style="background-color:#f8f9fa;border:2px solid #000;border-radius:8px;padding:20px;text-align:center;margin:20px 0;font-size:24px;font-weight:bold;letter-spacing:4px;">${code}</div>${t.expires}${verifyLinkHtml}${resetLinkHtml}${t.ignore}<p>944 Trafik</p>`,
+    html: `${t.greeting(escapeHtml(firstName))}${t.intro}${t.codeLabel}<div style="background-color:#f8f9fa;border:2px solid #000;border-radius:8px;padding:20px;text-align:center;margin:20px 0;font-size:24px;font-weight:bold;letter-spacing:4px;">${code}</div>${t.expires}${verifyLinkHtml}${resetLinkHtml}${t.ignore}<p>944 Trafik</p>`,
   };
 }
 
@@ -162,14 +163,14 @@ export function emailBookingConfirmed(lang: Lang, firstName: string, d: {
 
   return {
     subject: t.subject,
-    html: `${t.greeting(firstName)}${t.intro}
+    html: `${t.greeting(escapeHtml(firstName))}${t.intro}
       <div style="background-color:#f0f8ff;border-left:4px solid #000;padding:20px;margin:20px 0;">
         <h3 style="margin:0 0 10px 0;color:#333;">${t.detailsTitle}</h3>
-        <p><strong>${t.from}:</strong> ${d.pickupAddress}</p>
-        <p><strong>${t.to}:</strong> ${d.dropoffAddress}</p>
+        <p><strong>${t.from}:</strong> ${escapeHtml(d.pickupAddress)}</p>
+        <p><strong>${t.to}:</strong> ${escapeHtml(d.dropoffAddress)}</p>
         <p><strong>${t.time}:</strong> ${new Date(d.pickupTime).toLocaleString('en-DK')}</p>
-        ${d.passengers != null ? `<p><strong>${t.passengers}:</strong> ${d.passengers}</p>` : ''}
-        <p><strong>${t.vehicle}:</strong> ${d.vehicleType || ''}</p>
+        ${d.passengers != null ? `<p><strong>${t.passengers}:</strong> ${escapeHtml(d.passengers)}</p>` : ''}
+        <p><strong>${t.vehicle}:</strong> ${escapeHtml(d.vehicleType || '')}</p>
         <p><strong>${t.price}:</strong> ${d.price} DKK</p>
         <p><strong>${t.bookingId}:</strong> #${d.id}</p>
       </div>${t.dispatcher}${t.questions}${t.thanks}`,
@@ -233,7 +234,7 @@ export function emailPaymentReceived(lang: Lang, firstName: string, d: {
 
   return {
     subject: t.subject,
-    html: `${t.greeting(firstName)}${t.intro}
+    html: `${t.greeting(escapeHtml(firstName))}${t.intro}
       <div style="background-color:#f0fff0;border-left:4px solid #28a745;padding:20px;margin:20px 0;">
         <h3 style="margin:0 0 10px 0;color:#333;">${t.detailsTitle}</h3>
         <p><strong>${t.amount}:</strong> ${d.amount} DKK</p>
@@ -259,7 +260,7 @@ export function emailInvoiceReady(lang: Lang, firstName: string, d: {
       bookingId: 'رقم الحجز',
       amount: 'المبلغ',
       view: '<p>يمكنك عرض الفاتورة عبر الإنترنت بالضغط على الزر أدناه.</p>',
-      due: '<p>يستحق الدفع خلال 8 أيام من تاريخ الفاتورة.</p>',
+      due: '<p>يستحق الدفع خلال 14 يوماً من تاريخ الفاتورة.</p>',
       thanks: '<p>شكراً لاختيارك 944 Trafik!</p>',
       action: 'عرض الفاتورة',
     },
@@ -272,7 +273,7 @@ export function emailInvoiceReady(lang: Lang, firstName: string, d: {
       bookingId: 'Booking ID',
       amount: 'Beløb',
       view: '<p>Du kan se fakturaen online ved at klikke på knappen nedenfor.</p>',
-      due: '<p>Betaling forfalder inden for 8 dage fra fakturadatoen.</p>',
+      due: '<p>Betaling forfalder inden for 14 dage fra fakturadatoen.</p>',
       thanks: '<p>Tak fordi du valgte 944 Trafik!</p>',
       action: 'Se faktura',
     },
@@ -285,7 +286,7 @@ export function emailInvoiceReady(lang: Lang, firstName: string, d: {
       bookingId: 'Booking ID',
       amount: 'Amount',
       view: '<p>You can view your invoice online by clicking the button below.</p>',
-      due: '<p>Payment is due within 8 days from the invoice date.</p>',
+      due: '<p>Payment is due within 14 days from the invoice date.</p>',
       thanks: '<p>Thank you for choosing 944 Trafik!</p>',
       action: 'View Invoice',
     },
@@ -293,7 +294,7 @@ export function emailInvoiceReady(lang: Lang, firstName: string, d: {
 
   return {
     subject: t.subject,
-    html: `${t.greeting(firstName)}${t.intro}
+    html: `${t.greeting(escapeHtml(firstName))}${t.intro}
       <div style="background-color:#f0f8ff;border-left:4px solid #007bff;padding:20px;margin:20px 0;">
         <h3 style="margin:0 0 10px 0;color:#333;">${t.detailsTitle}</h3>
         <p><strong>${t.invoiceNumber}:</strong> INV-${String(d.bookingId).padStart(6, '0')}</p>
@@ -367,7 +368,7 @@ export function emailPaymentMethodConfirmed(lang: Lang, firstName: string, d: {
 
   return {
     subject: `${t.subject}${d.id}`,
-    html: `${t.greeting(firstName)}${t.confirmed}
+    html: `${t.greeting(escapeHtml(firstName))}${t.confirmed}
       <div style="background:#f8fafc;padding:20px;border-radius:8px;margin:20px 0;">
         <h3>${t.detailsTitle}</h3>
         <ul>
@@ -442,7 +443,7 @@ export function emailCancelConfirmation(lang: Lang, firstName: string, d: {
 
   return {
     subject: t.subject,
-    html: `${t.greeting(firstName)}${t.canceled}
+    html: `${t.greeting(escapeHtml(firstName))}${t.canceled}
       <div style="background-color:#f8f9fa;border-left:4px solid #007bff;padding:20px;margin:20px 0;">
         <h3 style="margin:0 0 15px 0;color:#333;">${t.detailsTitle}</h3>
         <ul style="margin:0;padding-left:20px;">
@@ -488,7 +489,7 @@ export function emailSystemNoDriver(lang: Lang, firstName: string, rideId: numbe
 
   return {
     subject: t.subject,
-    html: `${t.greeting(firstName)}${t.body(rideId, pickupTimeText)}${t.refund}${t.again}${t.apology}`,
+    html: `${t.greeting(escapeHtml(firstName))}${t.body(rideId, pickupTimeText)}${t.refund}${t.again}${t.apology}`,
   };
 }
 
@@ -535,7 +536,7 @@ export function emailPasswordReset(lang: Lang, firstName: string, url: string): 
   return {
     subject: t.subject,
     html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;">
-      <h2 style="color:#2563eb;">${t.title}</h2>${t.greeting(firstName)}${t.received}${t.ifYou}
+      <h2 style="color:#2563eb;">${t.title}</h2>${t.greeting(escapeHtml(firstName))}${t.received}${t.ifYou}
       <div style="text-align:center;margin:30px 0;">
         <a href="${url}" style="background-color:#2563eb;color:#fff;padding:12px 24px;text-decoration:none;border-radius:8px;font-weight:500;display:inline-block;">${t.action}</a>
       </div>${t.expires}${t.ignore}${t.security}${t.regards}
@@ -672,7 +673,7 @@ export function emailRideStatus(lang: Lang, kind: RideStatusKind, firstName: str
   const entry = t[kind];
   return {
     subject: entry.subject,
-    html: `${t.greeting(firstName)}<p>${entry.body(rideId, when ?? invoiceLink ?? '')}</p><p>${t.regards}</p>`,
+    html: `${t.greeting(escapeHtml(firstName))}<p>${entry.body(rideId, when ?? invoiceLink ?? '')}</p><p>${t.regards}</p>`,
   };
 }
 

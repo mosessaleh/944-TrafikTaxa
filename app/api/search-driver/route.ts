@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getUserFromCookie } from '@/lib/auth';
+import { resolveDriverSearchScope } from '@/lib/partner-guards';
 
 export async function GET(request: Request) {
   try {
@@ -17,23 +18,19 @@ export async function GET(request: Request) {
       return NextResponse.json({ ok: false, error: 'Driver card number is required' }, { status: 400 });
     }
 
-    let whereCondition: any = {
+    // نطاق البحث: شريك → شركته فقط، أدمن/سوبر أدمن → الكل أو شركة محددة
+    // (كان SUPER_ADMIN مرفوضاً هنا رغم امتلاكه الصلاحية، وكان معرف شركة
+    // غير رقمي يمر إلى الاستعلام فيكسر الطلب بـ500)
+    const scope = resolveDriverSearchScope(user, companyId);
+    if (!scope.allowed) {
+      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const whereCondition: any = {
       drCard: drCard.trim(),
     };
-
-    // If user is partner, only search in their company
-    if (user.type === 'partner') {
-      whereCondition.comId = user.id;
-    }
-    // If user is admin, they can search in any company or specify companyId
-    else if (user.type === 'user' && (user as any).role === 'ADMIN') {
-      if (companyId) {
-        whereCondition.comId = parseInt(companyId);
-      }
-      // If no companyId specified for admin, search across all companies
-    }
-    else {
-      return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+    if (scope.comId !== undefined) {
+      whereCondition.comId = scope.comId;
     }
 
     // Search for driver

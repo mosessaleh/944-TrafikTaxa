@@ -11,6 +11,7 @@
 import { prisma } from '@/lib/db';
 import { sendWAText } from '@/lib/wa-client';
 import { getUserSession, touchSession, createSession } from '@/lib/wa-sessions';
+import { resolveWaUser } from '@/lib/wa-flow-guards';
 import { logWAError } from '@/lib/wa-logger';
 import { sendEmail } from '@/lib/email';
 import { sendRatingButtons } from '@/lib/wa-rating';
@@ -139,8 +140,9 @@ export async function handleMeterDisputeInput(phone: string, msg: string): Promi
   }
   const entered = enteredOre / 100;
 
-  // الربط بصاحب الحجز والقضية الصحيحة
-  const user = await findUserByPhone(phone);
+  // الربط بصاحب الحجز والقضية الصحيحة — رقم الواتسآب أولاً ثم جلسة العميل
+  // (العميل قد يسجل من التطبيق برقم مختلف عن رقم الواتسآب)
+  const user = await resolveWaUser(prisma, phone, s.userId);
   if (!user) {
     delete s.collected['_meterDisputeRideId'];
     delete s.collected['_meterDisputeDriverPrice'];

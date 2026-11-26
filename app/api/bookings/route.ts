@@ -787,7 +787,10 @@ export async function POST(request: NextRequest) {
       dropoffAddress: validatedData.dropoffAddress,
       pickupTime,
       price,
-      passengers: 1,
+      // الرقم الفعلي للمسافرين ووسيلة الدفع — كانا مثبتين على 1/غير محدد
+      // فيتجاهل التقييم عوامل "صفر مسافرين" و"نقداً".
+      passengers: (rawData as any)?.passengers ?? 1,
+      paymentMethod: paymentMethod || undefined,
       distanceKm: Number(distanceKm.toFixed(2))
     }).then(async (riskAssessment) => {
       try {
