@@ -57,20 +57,25 @@ export async function GET(req: NextRequest, { params }: { params: { driverId: st
       return NextResponse.json({ ok: false, error: 'Driver not found' }, { status: 404 });
     }
 
-    // Get vehicle details if driver has a car assigned
+    // Get vehicle details — linked via comVehicles.uId (driver id), with
+    // a fallback to the legacy license-plate match (driver.car).
     let vehicle = null;
-    if (driver.car) {
+    vehicle = await (prisma as any).comVehicles.findFirst({
+      where: { uId: driver.id }
+    });
+
+    if (!vehicle && driver.car) {
       vehicle = await (prisma as any).comVehicles.findFirst({
         where: { regNumber: driver.car }
       });
+    }
 
-      // Get vehicle type details if vehicle exists
-      if (vehicle && vehicle.vehicleType) {
-        const vehicleType = await (prisma as any).VehicleType.findFirst({
-          where: { key: vehicle.vehicleType }
-        });
-        vehicle = { ...vehicle, vehicleType };
-      }
+    // Get vehicle type details if vehicle exists
+    if (vehicle && vehicle.vehicleType) {
+      const vehicleType = await (prisma as any).VehicleType.findFirst({
+        where: { key: vehicle.vehicleType }
+      });
+      vehicle = { ...vehicle, vehicleType };
     }
 
     return NextResponse.json({

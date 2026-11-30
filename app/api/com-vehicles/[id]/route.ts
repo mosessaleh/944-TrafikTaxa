@@ -134,6 +134,24 @@ export async function PUT(request: Request, { params }: { params: { id: string }
       },
     });
 
+    // Keep comDriver.car in sync with the vehicle linkage. Dispatch
+    // (vehicle-selection) and the driver profile both rely on comDriver.car
+    // holding the license plate of the driver's assigned vehicle.
+    if (data.uId !== undefined) {
+      if (existingVehicle.uId && existingVehicle.uId !== data.uId) {
+        await prisma.comDriver.updateMany({
+          where: { id: existingVehicle.uId },
+          data: { car: null },
+        });
+      }
+      if (data.uId) {
+        await prisma.comDriver.update({
+          where: { id: data.uId },
+          data: { car: vehicle.regNumber },
+        });
+      }
+    }
+
     return NextResponse.json({ ok: true, data: vehicle });
   } catch (e: any) {
     console.error('Failed to update vehicle:', e?.stack || e?.message || e);
