@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 
+export const dynamic = 'force-dynamic';
+
 /**
  * Public endpoint: list available crypto symbols for checkout.
  * Tries DB (CryptoWallet with isActive=true). Falls back to a static set if DB isn't ready.

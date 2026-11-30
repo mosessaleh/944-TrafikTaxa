@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 
+export const dynamic = 'force-dynamic';
+
 function normalizeBooleanFlag(value: unknown, fallback = true) {
   if (typeof value === 'boolean') return value;
   if (typeof value === 'number') return value !== 0;
