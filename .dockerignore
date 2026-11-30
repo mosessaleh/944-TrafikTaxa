@@ -3,7 +3,12 @@ node_modules
 .git
 .gitignore
 .env
-.env.*
+.env.local
+.env.development
+.env.development.local
+.env.test
+.env.test.local
+.env.production.local
 Dockerfile
 docker-compose.yml
 docker-compose.production.yml

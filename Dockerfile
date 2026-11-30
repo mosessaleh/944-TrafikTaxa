@@ -58,6 +58,9 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY --from=builder /app/.next ./.next
 COPY . .
 
+# Remove env files baked into the image — secrets are injected at runtime via env_file
+RUN rm -f .env.production .env .env.local .env.development .env.test
+
 EXPOSE 3000
 
 CMD ["npx", "tsx", "server.js"]
