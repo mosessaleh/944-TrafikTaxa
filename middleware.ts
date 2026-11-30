@@ -298,7 +298,7 @@ export async function middleware(req: NextRequest) {
     // إجبارياً على كل صوره — غير قابل للإزالة وعديم الأثر الأمني.
     ...(isDev
       ? [`style-src 'self' 'unsafe-inline' https://fonts.googleapis.com`]
-      : [`style-src 'self' 'nonce-${nonce}' 'unsafe-hashes' 'sha256-zlqnbDt84zf1iSefLU/ImC54isoprH/MRiVZGskwexk=' https://fonts.googleapis.com`]),
+      : [`style-src 'self' 'unsafe-inline' 'nonce-${nonce}' 'unsafe-hashes' 'sha256-zlqnbDt84zf1iSefLU/ImC54isoprH/MRiVZGskwexk=' https://fonts.googleapis.com`]),
     // التطوير: يبقى inline/eval لأدوات Next؛ الإنتاج: CSP صارمة بلا unsafe-inline
     // (Next 14.2 يمرر الـnonce تلقائياً لسكربتاته المضمنة)
     ...(isDev
