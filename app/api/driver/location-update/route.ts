@@ -64,10 +64,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // التحقق من وجود المركبة المسندة للسائق (الحفاظ على عقد المسار السابق)
+    // التحقق من وجود المركبة المسندة للسائق — الربط عبر comVehicles.uId
+    // (معرّف السائق)، مع تراجع لرقم اللوحة (driver.car) للحالات القديمة.
     const vehicle = await (prisma as any).comVehicles.findFirst({
       where: {
-        regNumber: driver.car,
+        OR: [
+          { uId: driver.id },
+          ...(driver.car ? [{ regNumber: driver.car }] : []),
+        ],
       },
       select: { id: true, regNumber: true },
     });
