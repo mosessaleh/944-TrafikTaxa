@@ -1017,9 +1017,13 @@ export default function BookClient(){
           : saveModal.target === FavApply.Dropoff
             ? dropoffSel
             : stopSel;
+      const csrfToken = await fetch('/api/csrf', { credentials: 'include' })
+        .then(r => r.json())
+        .then(d => d.csrfToken || '')
+        .catch(() => '');
       const r = await fetch('/api/favorites',{
         method:'POST',
-        headers:{'Content-Type':'application/json'},
+        headers:{'Content-Type':'application/json', 'x-csrf-token': csrfToken},
         credentials: 'include',
         body: JSON.stringify({
           label: saveModal.name||'Favorite',
