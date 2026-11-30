@@ -472,6 +472,7 @@ type ModalProps = {
 function PartnerModal({ title, onClose, onSave, loading, initialData, isEdit = false }: ModalProps) {
   const [formData, setFormData] = useState(initialData);
   const [cvrLoading, setCvrLoading] = useState(false);
+  const [error, setError] = useState('');
 
   async function fetchCVR(cvr: string) {
     setCvrLoading(true);
@@ -508,6 +509,32 @@ function PartnerModal({ title, onClose, onSave, loading, initialData, isEdit = f
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setError('');
+
+    const requiredFields = [
+      { key: 'cvr', label: 'CVR' },
+      { key: 'comName', label: 'Company Name' },
+      { key: 'contactPerson', label: 'Contact Person' },
+      { key: 'comPhone', label: 'Phone' },
+      { key: 'comAddress', label: 'Address' },
+      { key: 'comBankInfo', label: 'Bank Info' },
+      { key: 'comUserName', label: 'Username' },
+      ...(!isEdit ? [{ key: 'comPass', label: 'Password' }] : []),
+    ];
+
+    const missing = requiredFields.filter(
+      (f) => !String(formData[f.key] || '').trim()
+    );
+    if (missing.length > 0) {
+      setError(`Please fill in: ${missing.map((f) => f.label).join(', ')}`);
+      return;
+    }
+
+    if (String(formData.cvr).length !== 8) {
+      setError('CVR must be exactly 8 digits.');
+      return;
+    }
+
     onSave(formData);
   }
 
@@ -526,6 +553,11 @@ function PartnerModal({ title, onClose, onSave, loading, initialData, isEdit = f
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4 max-h-[70vh] overflow-y-auto">
+          {error && (
+            <p className="text-red-600 text-sm bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+              {error}
+            </p>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1.5">
