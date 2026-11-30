@@ -11,7 +11,7 @@ import type { AIResponse } from '@/lib/whatsapp-ai';
 import type { BotSession } from '@/lib/wa-sessions';
 import { getUserSession, touchSession, resetSession, createSession } from '@/lib/wa-sessions';
 import { getAvailablePaymentMethodsForUser } from '@/lib/payment-methods';
-import { detectLanguage, MSG, RESET_MSG, HELP_MSG, isGreeting, FAV_MSG, HIST_MSG, COMMAND_MENU, REBOOK_PROMPT, CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT } from '@/lib/wa-messages';
+import { detectLanguage, MSG, RESET_MSG, isGreeting, FAV_MSG, HIST_MSG, COMMAND_MENU, REBOOK_PROMPT, CANCEL_BUTTON_LABEL, SUPPORT_CANCEL_HINT } from '@/lib/wa-messages';
 import { logWAError, logWAWarning } from '@/lib/wa-logger';
 import { sendEmail } from '@/lib/email';
 import { safeEstimateDistance, safeEstimateDistanceFinal } from '@/lib/geocode-safe';
@@ -325,7 +325,6 @@ async function handleCommandClick(phone: string, cmdId: string) {
     if (u) {
       const sess = createSession(phone, { stage: 'booking', userId: u.id, userExists: true, firstName: u.firstName, collected: { _language: l } });
       touchSession(sess);
-      await sendWA(phone, HELP_MSG[l]);
       await sendCommandList(phone, l);
     } else {
       touchSession(createSession(phone, { collected: { _language: l } }));
@@ -1422,7 +1421,6 @@ async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | '
       invoiceMsg,
       [{ id: `cancel_ride_${book.id}`, title: CANCEL_BUTTON_LABEL[lang] }],
     );
-    sendCommandList(phone, lang);
     return;
   }
 
@@ -1448,7 +1446,6 @@ async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | '
     MSG.bookingCash(book.id!, book.vtName!, resolvedFrom, resolvedTo, timeDisplay, book.price!, lang, resolvedStop),
     [{ id: `cancel_ride_${book.id}`, title: CANCEL_BUTTON_LABEL[lang] }]
   );
-  sendCommandList(phone, lang);
 }
 
 // ========================
@@ -1979,7 +1976,6 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any, specif
     delete existing.collected['_awaitingConfirm'];
     touchSession(existing);
     await sendWA(phone, MSG.cancelSuccess[lang]);
-    await sendWA(phone, RESET_MSG[lang]);
     return;
   }
 
@@ -2148,7 +2144,6 @@ async function runCancelFlow(phone: string, lang: WaLang, existing?: any, specif
     }
     await sendWA(phone, MSG.cancelSuccess[lang]);
     await sendWA(phone, RESET_MSG[lang]);
-    await sendCommandList(phone, lang);
   } catch (e) {
     logWAError('cancel_booking_failed', e);
     await sendWA(phone, MSG.cancelFailed[lang]);
@@ -2209,8 +2204,7 @@ async function handleBookingFlowSubmission(phone: string, flowData: Record<strin
       : lang === 'dk'
         ? '📍 Tryk på knappen "Del din aktuelle placering" nedenfor, så finder vi din adresse automatisk.'
         : '📍 Tap the "Share your current location" button below and we will set your pickup automatically.';
-    await sendWA(phone, locPrompt);
-    await sendWALocationRequest(phone, lang === 'ar' ? 'شارك موقعك' : lang === 'dk' ? 'Del din placering' : 'Share your location');
+    await sendWALocationRequest(phone, locPrompt);
     return;
   }
 
@@ -2410,7 +2404,6 @@ async function handleRegistrationFlowSubmission(phone: string, flowData: Record<
   if (existingUser) {
     const sess = createSession(phone, { stage: 'booking', userId: existingUser.id, userExists: true, firstName: existingUser.firstName || '', collected: { _language: lang } });
     touchSession(sess);
-    await sendWA(phone, HELP_MSG[lang]);
     await sendCommandList(phone, lang);
     return;
   }
@@ -2488,7 +2481,6 @@ async function handleMessage(phone: string, text: string, contactName: string) {
   // Help keywords
   if (cancelLower === 'help' || cancelLower === 'hjælp' || cancelLower === 'hjaelp' || cancelLower === 'مساعدة' || cancelLower === 'مساعده' || cancelLower === 'اوامر' || cancelLower === 'أوامر' || cancelLower === 'commands' || cancelLower === 'kommandoer') {
     const lang = detectLanguage(msg);
-    await sendWA(phone, HELP_MSG[lang]);
     await sendCommandList(phone, lang);
     return;
   }
@@ -2507,7 +2499,6 @@ async function handleMessage(phone: string, text: string, contactName: string) {
       const lang = detectLanguage(msg);
       const sess = createSession(phone, { stage: 'booking', userId: u.id, userExists: true, firstName: u.firstName, collected: { _language: lang } });
       touchSession(sess);
-      await sendWA(phone, HELP_MSG[lang]);
       await sendCommandList(phone, lang);
     } else {
       touchSession(createSession(phone));
@@ -2681,7 +2672,6 @@ async function handleMessage(phone: string, text: string, contactName: string) {
           collected: { _language: lang },
         });
         touchSession(sess);
-        await sendWA(phone, HELP_MSG[lang]);
         await sendCommandList(phone, lang);
       }
     } else {
@@ -3101,7 +3091,6 @@ async function handleMessage(phone: string, text: string, contactName: string) {
 
   // ---- No conversational booking: route everything to the form or help ----
   const fallbackLang = (s.collected['_language'] as WaLang) || detectLanguage(msg);
-  await sendWA(phone, HELP_MSG[fallbackLang]);
   await sendCommandList(phone, fallbackLang);
   touchSession(s);
   return;

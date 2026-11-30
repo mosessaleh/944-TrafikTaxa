@@ -154,7 +154,6 @@ export async function middleware(req: NextRequest) {
   const driverOperationalEndpoints = [
     '/api/driver/status',
     '/api/driver/end-shift',
-    '/api/driver/location-update',
     '/api/driver/rides',
     '/api/driver/bookings',
     '/api/driver/schedule',
@@ -189,6 +188,40 @@ export async function middleware(req: NextRequest) {
       if (error.status === 429) {
         const retryRes = NextResponse.json(
           { error: 'Too many requests. Please slow down.' },
+          { status: 429 }
+        );
+        retryRes.headers.set('Retry-After', error.retryAfter.toString());
+        return retryRes;
+      }
+    }
+  }
+
+  // دلو مستقل لتحديثات الموقع: تفريغ طابور التطبيق بعد انقطاع طويل كان
+  // يستهلك الدلو التشغيلي المشترك (status/end-shift) فيحجبهم بتسلسل 429
+  // — الموقع الحالي وحده هو المطلوب للتوزيع وله دلو خاص به.
+  if (pathname.startsWith('/api/driver/location-update')) {
+    try {
+      const clientKey = clientIpKey(req);
+      const auth = req.headers.get('authorization') || '';
+      let driverKey = 'anon';
+      if (auth.startsWith('Bearer ')) {
+        try {
+          const payloadPart = auth.slice(7).split('.')[1];
+          if (payloadPart) {
+            const decoded = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'));
+            const id = Number(decoded?.driverId ?? decoded?.id);
+            if (Number.isFinite(id) && id > 0) driverKey = `d${id}`;
+          }
+        } catch {
+          // يُعامل كمجهول
+        }
+      }
+      await limitOrThrow(`driver-loc:${driverKey}`, { points: 300, durationSec: 60 });
+      await limitOrThrow(`driver-loc-shared:${clientKey}`, { points: 600, durationSec: 60 });
+    } catch (error: any) {
+      if (error.status === 429) {
+        const retryRes = NextResponse.json(
+          { error: 'Too many location updates. Please slow down.' },
           { status: 429 }
         );
         retryRes.headers.set('Retry-After', error.retryAfter.toString());

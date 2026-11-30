@@ -1,0 +1,4 @@
+944taxi.com, www.944taxi.com {
+	encode gzip
+	reverse_proxy app:3000
+}

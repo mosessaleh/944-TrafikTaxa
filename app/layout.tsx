@@ -5,6 +5,11 @@ import SiteNavbarServer from '@/components/site-navbar-server';
 import { RealtimeProvider } from '@/components/RealtimeProvider';
 import ErrorMonitoring from '@/components/ErrorMonitoring';
 
+// All pages read live data (pricing, vehicles, settings) or user state, so they
+// must be rendered on demand. This also prevents `next build` from trying to
+// query the database at build time (which would fail inside a Docker build).
+export const dynamic = 'force-dynamic';
+
 function resolveMetadataBase(): URL {
   const candidate =
     process.env.PUBLIC_BASE_URL ||

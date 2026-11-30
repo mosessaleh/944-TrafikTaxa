@@ -6601,11 +6601,40 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
           console.error('Error clearing scheduled late warnings on disconnect:', error);
         }
 
-          // Update driver status in database
-          prisma.comDriver.update({
-            where: { id: driverId },
-            data: { isOnline: false }
-          }).catch(error => console.error('Error updating driver offline status:', error));
+          // إطفاء متدرج بدل الفوري: انقطاع عابر (شبكة/خلفية التطبيق) لا
+          // يطفئ السائق في القاعدة فوراً — كان يخلق فجوة: التطبيق يعرض
+          // "متصل" والقاعدة تقول العكس فلا يصل أي إسناد رغم أن السائق
+          // موجود. التوزيع أصلاً يعتمد على connectedDrivers أثناء الانقطاع،
+          // وقيمة القاعدة تخدم عرض "السيارات المتاحة" لدى العميل — تُقلب
+          // فقط إذا لم يعد خلال المهلة.
+          const disconnectFlipDelayMs =
+            Number(process.env.DRIVER_DISCONNECT_OFFLINE_GRACE_MS) || 90000;
+          setTimeout(async () => {
+            if (connectedDrivers.has(driverId)) {
+              // عاد خلال المهلة — لا إطفاء
+              return;
+            }
+            try {
+              const currentState = await prisma.comDriver.findUnique({
+                where: { id: driverId },
+                select: { isOnline: true },
+              });
+              if (!currentState?.isOnline) return;
+              await prisma.comDriver.update({
+                where: { id: driverId },
+                data: { isOnline: false },
+              });
+              // إشعار أي جهاز ما زال مرتبطاً بالحالة الفعلية
+              io.to(`driver_${driverId}`).emit('driverStatusUpdate', {
+                isOnline: false,
+                currentRideId: null,
+                isBusy: false,
+                timestamp: Date.now(),
+              });
+            } catch (error) {
+              console.error('Error flipping driver offline after disconnect:', error);
+            }
+          }, disconnectFlipDelayMs);
           break;
         }
       }
