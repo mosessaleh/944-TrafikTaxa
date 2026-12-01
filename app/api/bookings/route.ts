@@ -849,6 +849,16 @@ export async function POST(request: NextRequest) {
               }
             });
 
+            // تشغيل الإرسال فوراً بدل انتظار حلقة الاستقصاء الدورية
+            try {
+              const triggerDispatch = (globalThis as any).checkForNewRides;
+              if (typeof triggerDispatch === 'function') {
+                setTimeout(() => { triggerDispatch(); }, 300);
+              }
+            } catch {
+              // تجاهل — الحلقة الدورية ستلتقط الرحلة لاحقاً
+            }
+
             // إذا الرحلة مجدولة حاول استدعاء vehicle-selection للحصول على recommendedQueue وتحديث driverQueue
             if (
               rideAfterPayment.scheduled &&

@@ -6666,12 +6666,12 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
         }
       }, 2000); // Wait 2 seconds for database connection
 
-      // Check for new rides every 12 seconds
+      // Check for new rides every 3 seconds
       setInterval(() => {
         if (global.checkForNewRides) {
           global.checkForNewRides();
         }
-      }, 12000);
+      }, 3000);
     } else {
       console.log('[Dispatch] DISABLE_AUTO_DISPATCHER=1 — periodic auto-dispatch disabled (test mode)');
     }
