@@ -1,2 +1,0 @@
-ALTER TABLE `Ride`
-  ADD COLUMN `openToAll` BOOLEAN NOT NULL DEFAULT false;

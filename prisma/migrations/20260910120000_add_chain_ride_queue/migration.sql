@@ -1,6 +1,0 @@
-ALTER TABLE `Ride`
-  ADD COLUMN `chainFromRideId` INTEGER NULL,
-  ADD COLUMN `queuedAt` DATETIME(3) NULL;
-
-ALTER TABLE `comDriver`
-  ADD COLUMN `queuedRideId` INTEGER NULL;
