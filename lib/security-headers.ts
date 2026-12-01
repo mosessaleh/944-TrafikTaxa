@@ -41,7 +41,7 @@ export function withSecurityHeaders(resp: Response){
   headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
   headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
   headers.set('Cross-Origin-Opener-Policy', 'same-origin');
-  headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+  headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
 
   return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers });
 }

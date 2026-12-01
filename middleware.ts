@@ -324,7 +324,9 @@ export async function middleware(req: NextRequest) {
   // CORP (js.stripe.com وpaypal وخرائط...) ويكسر المدفوعات في الإنتاج.
   if (process.env.NODE_ENV === 'production') {
     res.headers.set('Cross-Origin-Opener-Policy', 'same-origin');
-    res.headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+    // cross-origin يسمح بتحميل الموارد (أيقونات الخريطة) من WebView التطبيقات
+    // ذات الأصل المختلف (about:blank) — same-origin كان يحجبها.
+    res.headers.set('Cross-Origin-Resource-Policy', 'cross-origin');
   }
 
   return res;
