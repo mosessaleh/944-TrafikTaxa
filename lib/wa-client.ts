@@ -184,8 +184,12 @@ export async function sendWALocationRequest(to: string, body: string): Promise<b
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
       to: phone,
-      type: 'location_request_message',
-      location_request_message: { body },
+      type: 'interactive',
+      interactive: {
+        type: 'location_request_message',
+        body: { text: body },
+        action: { name: 'send_location' },
+      },
     });
     logMessage({ phone, direction: 'outbound', type: 'interactive', content: `[location_request] ${body}`, status: ok ? 'sent' : 'failed', errorMessage: ok ? undefined : 'send failed' });
     return ok;
