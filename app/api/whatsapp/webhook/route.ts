@@ -2303,6 +2303,19 @@ async function finishBookingSubmission(s: BotSession, phone: string, lang: 'ar' 
   touchSession(s);
 
   const availableMethods = await getAvailablePaymentMethodsForUser(userId);
+  if (availableMethods.length === 0) {
+    await sendWA(
+      phone,
+      lang === 'ar'
+        ? '❌ لا توجد طرق دفع متاحة لحسابك حالياً. يرجى التواصل معنا.'
+        : lang === 'dk'
+          ? '❌ Der er ingen betalingsmetoder tilgængelige for din konto i øjeblikket. Kontakt os venligst.'
+          : '❌ No payment methods are available for your account right now. Please contact us.'
+    );
+    delete s.collected['_awaitingPaymentMethod'];
+    touchSession(s);
+    return;
+  }
   await sendPaymentMethodList(phone, lang, availableMethods);
 }
 

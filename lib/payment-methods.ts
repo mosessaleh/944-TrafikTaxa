@@ -40,10 +40,5 @@ export async function getAvailablePaymentMethodsForUser(
     list = list.filter((m) => m.key !== 'invoice');
   }
 
-  // Fallback: the meter is always offered when nothing else is enabled.
-  if (list.length === 0) {
-    list = [{ key: 'meter', title: 'Meter (cash)', description: null }];
-  }
-
   return list;
 }
