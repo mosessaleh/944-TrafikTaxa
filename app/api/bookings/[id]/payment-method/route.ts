@@ -8,7 +8,7 @@ import { sendEmail } from '@/lib/email';
 import { normalizeLang } from '@/lib/lang';
 import { emailPaymentMethodConfirmed } from '@/lib/customer-i18n';
 
-const ALLOWED_PAYMENT_METHODS = new Set(['invoice', 'card', 'cash', 'paypal', 'revolut', 'crypto', 'meter']);
+const ALLOWED_PAYMENT_METHODS = new Set(['invoice', 'card', 'paypal', 'revolut', 'crypto', 'meter']);
 
 export async function POST(
   request: NextRequest,

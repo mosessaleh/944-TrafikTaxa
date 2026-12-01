@@ -109,7 +109,7 @@ function PriceAdjustmentBlock({ rideId, adjustments, onUpdated }: {
                   className="rounded border border-gray-300 px-2 py-1 text-xs"
                 >
                   <option value="">Settlement method…</option>
-                  <option value="cash">Cash</option>
+                  <option value="meter">Meter (cash)</option>
                   <option value="bank_transfer">Bank transfer</option>
                   <option value="waived">Waived</option>
                   <option value="other">Other</option>

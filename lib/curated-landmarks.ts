@@ -17,7 +17,7 @@ const LANDMARKS: CuratedLandmark[] = [
   {
     names: ['kobenhavns lufthavn', 'copenhagen airport', 'cph airport', 'cph', 'مطار كوبنهاغن', 'مطار كوبنهاقن', 'lufthavnen', 'the airport', 'airport'],
     text: 'Københavns Lufthavn (Terminal 3)',
-    postcode: '2770', city: 'Kastrup', lat: 55.6177, lon: 12.649
+    postcode: '2770', city: 'Kastrup', lat: 55.6291, lon: 12.6499
   },
   {
     names: ['kobenhavn h', 'kobenhavns hovedbanegard', 'hovedbanegarden', 'copenhagen central station', 'central station', 'محطة كوبنهاغن المركزية'],

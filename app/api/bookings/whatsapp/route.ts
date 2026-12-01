@@ -174,7 +174,7 @@ export async function POST(request: NextRequest) {
         price,
         status: 'CONFIRMED',
         paymentStatus: 'UNPAID',
-        paymentMethod: 'cash',
+        paymentMethod: 'meter',
         driverNote: validatedData.driverNote?.trim() || null,
         bookingSource: 'whatsapp',
         vehicleTypeId: validatedData.vehicleTypeId,

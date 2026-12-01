@@ -1609,7 +1609,7 @@ async function findAirportAddress(userLang = 'ar'): Promise<{ address: string; l
   // the aerodrome point on the airport's south side, adding ~6 km to every
   // airport ride and making WhatsApp prices differ from the website.)
   const airports: Record<string, { address: string; lat: number; lon: number }> = {
-    cph: { address: 'Københavns Lufthavn (Terminal 3), 2770 Kastrup, Denmark', lat: 55.6177, lon: 12.649 },
+    cph: { address: 'Københavns Lufthavn (Terminal 3), 2770 Kastrup, Denmark', lat: 55.6291, lon: 12.6499 },
     aar: { address: 'Aarhus Airport, Ny Lufthavnsvej 24, 8560 Kolind, Denmark', lat: 56.3042, lon: 10.6193 },
     aal: { address: 'Aalborg Airport, Ny Lufthavnsvej 100, 9400 Nørresundby, Denmark', lat: 57.093, lon: 9.8494 },
     bll: { address: 'Billund Airport, Passagerterminalen 10, 7190 Billund, Denmark', lat: 55.7403, lon: 9.1518 },
