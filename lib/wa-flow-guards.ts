@@ -87,8 +87,20 @@ export function canConfirmRideEdit(
 }
 
 /**
- * حل مستخدم واتسآب: رقم الواتسآب أولاً، ثم معرف الجلسة (قد يكون العميل
- * مسجلاً في التطبيق برقم مختلف عن رقم الواتسآب — وإلا ضاع القرار صامتاً).
+ * تطبيع رقم الهاتف للبحث الموحد: يزيل الرموز، ويوحّد الأرقام الدنماركية
+ * إلى صيغة E.164 (45 + 8 أرقام) حتى يتطابق 26444944 مع 4526444944.
+ */
+function normalizePhoneForLookup(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 8 && /^[2-9]/.test(digits)) {
+    return '45' + digits;
+  }
+  return digits;
+}
+
+/**
+ * حل مستخدم واتسآب: رقم الواتسآب أولاً (مطبَّعاً)، ثم معرف الجلسة (قد يكون
+ * العميل مسجلاً في التطبيق برقم مختلف عن رقم الواتسآب — وإلا ضاع القرار صامتاً).
  */
 export async function resolveWaUser(
   prisma: any,
@@ -96,8 +108,15 @@ export async function resolveWaUser(
   sessionUserId?: number | null,
 ): Promise<any> {
   try {
-    const byPhone = await prisma.user.findFirst({ where: { phone: phone.trim() } });
+    const normalized = normalizePhoneForLookup(phone);
+    const byPhone = await prisma.user.findFirst({ where: { phone: normalized } });
     if (byPhone) return byPhone;
+    // تراجع: البحث بالصيغة الخام (قاعدة البيانات قد تحتفظ بصيغة مختلفة)
+    const trimmed = phone.trim();
+    if (trimmed !== normalized) {
+      const byRaw = await prisma.user.findFirst({ where: { phone: trimmed } });
+      if (byRaw) return byRaw;
+    }
   } catch {}
   if (sessionUserId) {
     try {
