@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: 'Contact Us | 944 Trafik',
     description: 'Get in touch with 944 Trafik for taxi services in Frederikssund.',
-    images: [{ url: '/logo.svg' }],
+    images: [{ url: '/logo944Taxi.png' }],
   },
 };
 

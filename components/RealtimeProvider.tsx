@@ -45,7 +45,7 @@ export function RealtimeProvider({ children }: RealtimeProviderProps) {
         if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
           new Notification(message.payload.title, {
             body: message.payload.message,
-            icon: '/logo.svg',
+            icon: '/logo944Taxi.png',
           });
         }
         break;

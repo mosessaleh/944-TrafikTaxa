@@ -16,7 +16,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: 'Book Your Taxi Ride | 944 Trafik',
     description: 'Book a taxi with 944 Trafik. Reliable transportation in Copenhagen and beyond.',
-    images: [{ url: '/logo.svg' }],
+    images: [{ url: '/logo944Taxi.png' }],
   },
 };
 

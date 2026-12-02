@@ -68,7 +68,7 @@ export default function SiteNavbar({ me }: { me: NavUser }){
         {/* Center: logo on mobile, Left: logo + main links on desktop */}
         <div className="flex items-center gap-6 md:justify-start justify-center flex-1">
           <Link href="/" className="flex items-center gap-3 group" aria-label="944 Trafik home">
-            <img src="/logo.svg" alt="944 Trafik" className="h-10 w-auto drop-shadow-sm group-hover:scale-105 transition-transform duration-300" />
+            <img src="/logo944Taxi.png" alt="944 Trafik" className="h-10 w-auto drop-shadow-sm group-hover:scale-105 transition-transform duration-300" />
           </Link>
           <nav className="hidden md:flex items-center gap-1 lg:gap-2">
             <Link

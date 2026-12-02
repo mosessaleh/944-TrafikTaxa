@@ -151,7 +151,7 @@ function PaymentSuccessContent() {
         if ('Notification' in window && Notification.permission === 'granted') {
           new Notification('Payment Successful! 🎉', {
             body: `Your taxi booking for ${amount} DKK has been confirmed.`,
-            icon: '/logo.svg'
+            icon: '/logo944Taxi.png'
           });
         }
       } catch (err) {

@@ -8,7 +8,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: 'Taxi Pricing | 944 Trafik',
     description: 'Transparent pricing for taxi services based on distance, time, and vehicle type.',
-    images: [{ url: '/logo.svg' }],
+    images: [{ url: '/logo944Taxi.png' }],
   },
 };
 

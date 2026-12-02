@@ -8,7 +8,7 @@ export default function Navbar(){
       <div className="container flex items-center justify-between">
         <div className="flex items-center gap-5">
           <Link href="/" className="flex items-center gap-2">
-            <Image src="/logo.svg" alt="944 Trafik" width={180} height={40} priority className="h-10 w-auto"/>
+            <Image src="/logo944Taxi.png" alt="944 Trafik" width={1164} height={493} priority className="h-10 w-auto"/>
           </Link>
           <nav className="hidden md:block"><NavLinks /></nav>
         </div>

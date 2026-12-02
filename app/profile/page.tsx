@@ -10,7 +10,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: 'My Profile | 944 Trafik',
     description: 'Manage your profile and account settings with 944 Trafik.',
-    images: [{ url: '/logo.svg' }],
+    images: [{ url: '/logo944Taxi.png' }],
   },
 };
 

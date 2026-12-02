@@ -267,7 +267,7 @@ function InvoiceClientComponent({ invoiceId }: { invoiceId: string }) {
               <div className="text-right flex flex-col items-end">
                 {/* Use a plain <img> to avoid next/image issues with SVG (400: The requested resource isn't a valid image) */}
                 <img
-                  src="/logo.svg"
+                  src="/logo944Taxi.png"
                   alt="944 Trafik - Professional Taxi Service in Denmark"
                   className="h-14 w-auto"
                 />

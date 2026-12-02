@@ -374,7 +374,7 @@ export async function GET(
                     CVR: 40841725
                 </div>
             </div>
-            <img src="/logo.svg" alt="944 Trafik Logo" class="logo">
+            <img src="/logo944Taxi.png" alt="944 Trafik Logo" class="logo">
         </div>
         <br />
         <br />

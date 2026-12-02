@@ -28,6 +28,8 @@ const TEMPLATE_FOOTER: Record<Lang, { subtitle: string; contact: string; legal: 
 
 function createEmailTemplate(lang: Lang, title: string, content: string, actionText?: string, actionUrl?: string) {
   const footer = TEMPLATE_FOOTER[lang];
+  const baseUrl = process.env.NEXT_PUBLIC_BASE_URL || process.env.PUBLIC_BASE_URL || 'https://944taxi.com';
+  const logoUrl = `${baseUrl.replace(/\/$/, '')}/logo944Taxi.png`;
   const actionButton = actionText && actionUrl ? `
     <div style="text-align: center; margin: 30px 0;">
       <a href="${actionUrl}" style="background-color: #000; color: #fff; padding: 12px 24px; text-decoration: none; border-radius: 8px; font-weight: 500; display: inline-block;">${actionText}</a>
@@ -62,6 +64,7 @@ function createEmailTemplate(lang: Lang, title: string, content: string, actionT
 
         <!-- Footer -->
         <div style="background-color: #f8f9fa; padding: 30px; text-align: center; border-top: 1px solid #e9ecef;">
+          <img src="${logoUrl}" alt="944 Trafik" style="width: 160px; height: auto; margin-bottom: 15px; display: inline-block;">
           <div style="color: #666; font-size: 14px; margin-bottom: 15px;">
             <strong>944 Trafik</strong><br>
             Professional Taxi Services in Copenhagen
