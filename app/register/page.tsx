@@ -1,9 +1,12 @@
 "use client";
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
+import Link from 'next/link';
 import { RegisterSchema } from '@/lib/validation';
-import AddressAutocomplete, { Suggestion } from '@/components/address-autocomplete';
+import { makeT, readClientLang, type SiteLang } from '@/lib/site-dictionary';
+import AddressAutocomplete from '@/components/address-autocomplete';
 
 export default function RegisterPage(){
+  const [lang, setLang] = useState<SiteLang>('dk');
   const [formData, setFormData] = useState({
     email: '',
     password: '',
@@ -17,13 +20,16 @@ export default function RegisterPage(){
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
+  useEffect(() => { setLang(readClientLang()); }, []);
+  const t = makeT(lang);
+  const termsParts = t('register.termsText').split('{terms}');
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
     setFieldErrors({});
     setIsSubmitting(true);
 
-    // Validate form
     const validation = RegisterSchema.safeParse(formData);
     if (!validation.success) {
       const errors: Record<string, string> = {};
@@ -32,7 +38,6 @@ export default function RegisterPage(){
       });
       setFieldErrors(errors);
       setIsSubmitting(false);
-      console.log('Validation errors:', errors);
       return;
     }
 
@@ -53,15 +58,14 @@ export default function RegisterPage(){
       }
 
       if (!response.ok || !data.ok) {
-        setError(data.error || `Registration failed (${response.status})`);
+        setError(data.error || t('register.registerFailed'));
         return;
       }
 
-      // Redirect to verification page
       const nextUrl = data.next || `/verify?email=${encodeURIComponent(formData.email)}`;
       window.location.href = nextUrl;
     } catch (ex: any) {
-      setError(ex?.message || 'Unexpected error while registering');
+      setError(ex?.message || t('register.unexpectedError'));
     } finally {
       setTimeout(() => setIsSubmitting(false), 300);
     }
@@ -71,20 +75,23 @@ export default function RegisterPage(){
     setFormData(prev => ({ ...prev, [field]: value }));
   };
 
-  return (
-    <div className="max-w-2xl mx-auto py-8 px-4">
-      <div className="bg-white rounded-lg shadow-sm border border-slate-200 p-6">
-        <h1 className="text-3xl font-bold text-slate-800 mb-6">Create Account</h1>
+  const inputClass =
+    "w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400";
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+  return (
+    <div className="mx-auto max-w-2xl py-10">
+      <div className="rounded-3xl border border-slate-200 bg-white p-8 shadow-xl">
+        <h1 className="text-3xl font-bold text-slate-900">{t('register.title')}</h1>
+
+        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
           {/* Email */}
           <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">
-              Email Address
+            <label className="mb-1 block text-sm font-medium text-slate-700">
+              {t('register.emailLabel')}
             </label>
             <input
               type="email"
-              className="w-full px-3 py-2 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent"
+              className={inputClass}
               value={formData.email}
               onChange={(e) => updateField('email', e.target.value)}
               placeholder="you@example.com"
@@ -97,12 +104,12 @@ export default function RegisterPage(){
 
           {/* Password */}
           <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">
-              Password (minimum 8 characters)
+            <label className="mb-1 block text-sm font-medium text-slate-700">
+              {t('register.passwordLabel')}
             </label>
             <input
               type="password"
-              className="w-full px-3 py-2 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent"
+              className={inputClass}
               value={formData.password}
               onChange={(e) => updateField('password', e.target.value)}
               required
@@ -113,14 +120,14 @@ export default function RegisterPage(){
           </div>
 
           {/* Name Fields */}
-          <div className="grid md:grid-cols-2 gap-4">
+          <div className="grid gap-4 md:grid-cols-2">
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">
-                First Name
+              <label className="mb-1 block text-sm font-medium text-slate-700">
+                {t('register.firstName')}
               </label>
               <input
                 type="text"
-                className="w-full px-3 py-2 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent"
+                className={inputClass}
                 value={formData.firstName}
                 onChange={(e) => updateField('firstName', e.target.value)}
                 required
@@ -131,12 +138,12 @@ export default function RegisterPage(){
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">
-                Last Name
+              <label className="mb-1 block text-sm font-medium text-slate-700">
+                {t('register.lastName')}
               </label>
               <input
                 type="text"
-                className="w-full px-3 py-2 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent"
+                className={inputClass}
                 value={formData.lastName}
                 onChange={(e) => updateField('lastName', e.target.value)}
                 required
@@ -149,12 +156,12 @@ export default function RegisterPage(){
 
           {/* Phone */}
           <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1">
-              Phone Number
+            <label className="mb-1 block text-sm font-medium text-slate-700">
+              {t('register.phone')}
             </label>
             <input
               type="tel"
-              className="w-full px-3 py-2 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent"
+              className={inputClass}
               value={formData.phone}
               onChange={(e) => updateField('phone', e.target.value)}
               required
@@ -167,12 +174,12 @@ export default function RegisterPage(){
           {/* Address Field */}
           <div>
             <AddressAutocomplete
-              label="Address"
+              label={t('register.address')}
               name="address"
               value={formData.address}
               onChange={(value) => updateField('address', value)}
               onSelect={(suggestion) => updateField('address', suggestion.text)}
-              placeholder="Enter your address"
+              placeholder={t('register.addressPlaceholder')}
             />
             {fieldErrors.address && (
               <p className="mt-1 text-sm text-red-600">{fieldErrors.address}</p>
@@ -184,17 +191,19 @@ export default function RegisterPage(){
             <input
               id="acceptTerms"
               type="checkbox"
-              className="mt-1 h-4 w-4 rounded border-slate-300"
+              className="mt-1 h-4 w-4 rounded border-slate-300 accent-amber-400"
               checked={formData.acceptTerms}
               onChange={(e) => updateField('acceptTerms', e.target.checked)}
             />
-            <label htmlFor="acceptTerms" className="text-sm text-slate-700">
-              I confirm that I am at least 15 years old and I have read and agree to the{' '}
-              <a href="/terms" className="text-cyan-600 hover:text-cyan-700 underline">
-                site rules and terms
-              </a>.
+            <label htmlFor="acceptTerms" className="text-sm text-slate-600">
+              {termsParts[0]}
+              <Link href="/terms" className="font-medium text-amber-600 underline underline-offset-4 hover:text-amber-700">
+                {t('register.termsLink')}
+              </Link>
+              {termsParts[1] ?? ''}
             </label>
           </div>
+
           {fieldErrors.acceptTerms && (
             <p className="mt-1 text-sm text-red-600">{fieldErrors.acceptTerms}</p>
           )}
@@ -203,14 +212,14 @@ export default function RegisterPage(){
           <button
             type="submit"
             disabled={isSubmitting}
-            className="w-full bg-slate-800 text-white py-2 px-4 rounded-md hover:bg-slate-700 focus:outline-none focus:ring-2 focus:ring-slate-500 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            className="w-full rounded-2xl bg-amber-400 px-4 py-3 font-bold text-slate-950 transition-colors hover:bg-amber-300 disabled:opacity-60"
           >
-            {isSubmitting ? 'Creating Account...' : 'Create Account'}
+            {isSubmitting ? t('register.creating') : t('register.createBtn')}
           </button>
         </form>
 
         {error && (
-          <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-md">
+          <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
             <p className="text-sm text-red-600">{error}</p>
           </div>
         )}

@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 
 export default function AdminSidebar({ role }: { role: AppRole }) {
-  const [generalExpanded, setGeneralExpanded] = useState(false);
+  const [generalExpanded, setGeneralExpanded] = useState(true);
   const [partnersExpanded, setPartnersExpanded] = useState(false);
   const [systemExpanded, setSystemExpanded] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);

@@ -7,6 +7,8 @@ import ComplaintModal from './ComplaintModal';
 import ComplaintConversationModal from './ComplaintConversationModal';
 import AccountHistoryPanel from './account-history-panel';
 import ProfileEditClient from './profile-edit-client';
+import AccountSecurityClient from './account-security-client';
+import LoadingSpinner from './loading-spinner';
 import PaymentMethodsClient from './payment-methods-client';
 import { isStaffRole } from '@/lib/permissions';
 import {
@@ -216,7 +218,7 @@ export default function AccountClient() {
             href={`/invoices/${invoiceId}`}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-blue-600 hover:text-blue-800 underline font-medium"
+            className="text-amber-600 hover:text-amber-700 underline font-medium"
           >
             {t('account.history.viewReceipt')}
           </a>
@@ -674,9 +676,8 @@ export default function AccountClient() {
     return (
       <div className="min-h-screen pt-20 pb-8">
         <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
-          <div className="text-center">
-            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-cyan-600 mx-auto"></div>
-            <p className="mt-4 text-slate-600">Loading account...</p>
+          <div className="flex flex-col items-center justify-center py-20">
+            <LoadingSpinner size={120} label={t('account.loading')} />
           </div>
         </div>
       </div>
@@ -693,7 +694,7 @@ export default function AccountClient() {
             <p className="text-slate-600 mb-6">{t('auth.loginRequired')}</p>
             <button
               onClick={() => router.push('/login')}
-              className="btn-primary"
+              className="rounded-2xl bg-amber-400 px-5 py-2.5 font-semibold text-slate-950 hover:bg-amber-300"
             >
               {t('auth.goToLogin')}
             </button>
@@ -750,7 +751,7 @@ export default function AccountClient() {
                   onClick={() => setTab(item.id)}
                   className={`w-full flex items-center justify-between gap-2 px-4 py-3 text-sm font-medium transition-colors ${
                     tab === item.id
-                      ? 'bg-slate-900 text-white'
+                      ? 'bg-amber-400 text-slate-950'
                       : 'text-slate-700 hover:bg-slate-50'
                   }`}
                 >
@@ -759,7 +760,7 @@ export default function AccountClient() {
                     <span>{item.label}</span>
                   </span>
                   {tab === item.id && (
-                    <span className="inline-flex h-2 w-2 rounded-full bg-emerald-400" />
+                    <span className="inline-flex h-2 w-2 rounded-full bg-slate-900" />
                   )}
                 </button>
               ))}
@@ -802,18 +803,23 @@ export default function AccountClient() {
                     pendingEmail: me.pendingEmail || null,
                     role: me.role
                   }} language={language} onProfileUpdate={refreshProfile} />
-   
+
+                  <div className="mt-6">
+                    <AccountSecurityClient language={language} />
+                  </div>
+
                   <div className="mt-8 pt-6 border-t border-slate-200">
                     <button
                       onClick={handleLogout}
-                      className="btn-ghost inline-flex items-center gap-2 text-red-600 hover:text-red-700 hover:bg-red-50"
+                      className="inline-flex items-center gap-2 rounded-2xl border border-slate-200 px-4 py-2 text-red-600 hover:text-red-700 hover:bg-red-50"
                     >
                       <LogOut size={16} aria-hidden="true" />
                       {t('account.profile.logout')}
                     </button>
                   </div>
                 </div>
-              )}
+              )}
+
           {tab === 'history' && (
             <AccountHistoryPanel
               rides={ridesData}
@@ -833,7 +839,7 @@ export default function AccountClient() {
               <h2 className="text-xl font-semibold text-slate-800 mb-6">{t('account.favorites.title')}</h2>
               {favsLoading ? (
                 <div className="text-center py-8">
-                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-cyan-600 mx-auto"></div>
+                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-amber-400 mx-auto"></div>
                   <p className="mt-2 text-slate-600">{t('account.favorites.loading')}</p>
                 </div>
               ) : favsError ? (
@@ -846,7 +852,7 @@ export default function AccountClient() {
                   <p className="text-slate-600">{t('account.favorites.noFavorites')}</p>
                   <button
                     onClick={() => router.push('/book')}
-                    className="btn-primary mt-4"
+                    className="mt-4 rounded-2xl bg-amber-400 px-5 py-2.5 font-semibold text-slate-950 hover:bg-amber-300"
                   >
                     {t('account.favorites.startBooking')}
                   </button>
@@ -916,7 +922,7 @@ export default function AccountClient() {
                     onClick={() => setInvoiceFilter('all')}
                     className={`px-3 py-1 text-sm rounded-lg transition-colors ${
                       invoiceFilter === 'all'
-                        ? 'bg-slate-900 text-white'
+                        ? 'bg-amber-400 text-slate-950'
                         : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                     }`}
                   >
@@ -946,7 +952,7 @@ export default function AccountClient() {
               </div>
               {invoicesLoading ? (
                 <div className="text-center py-8">
-                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-cyan-600 mx-auto"></div>
+                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-amber-400 mx-auto"></div>
                   <p className="mt-2 text-slate-600">{t('account.invoices.loading')}</p>
                 </div>
               ) : invoicesError ? (
@@ -1014,7 +1020,7 @@ export default function AccountClient() {
                             href={`/invoices/${invoice.id}`}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="px-3 py-1 text-sm bg-blue-600 text-white rounded hover:bg-blue-700"
+                            className="px-3 py-1 text-sm bg-amber-400 text-slate-950 rounded hover:bg-amber-300"
                           >
                             {t('account.invoices.viewInvoice')}
                           </a>
@@ -1037,7 +1043,7 @@ export default function AccountClient() {
 
               {notifSettingsLoading ? (
                 <div className="text-center py-8">
-                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-cyan-600 mx-auto"></div>
+                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-amber-400 mx-auto"></div>
                   <p className="mt-2 text-slate-600">{t('account.notifications.loading')}</p>
                 </div>
               ) : notifSettingsError ? (
@@ -1057,7 +1063,7 @@ export default function AccountClient() {
                         type="checkbox"
                         name="emailBooking"
                         defaultChecked={notifSettingsData.emailBooking}
-                        className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                        className="mt-1 h-4 w-4 rounded border-slate-300 text-amber-400 focus:ring-amber-400"
                       />
                       <div>
                         <div className="font-medium text-slate-800">{t('account.notifications.bookingEmails')}</div>
@@ -1072,7 +1078,7 @@ export default function AccountClient() {
                         type="checkbox"
                         name="emailPayment"
                         defaultChecked={notifSettingsData.emailPayment}
-                        className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                        className="mt-1 h-4 w-4 rounded border-slate-300 text-amber-400 focus:ring-amber-400"
                       />
                       <div>
                         <div className="font-medium text-slate-800">{t('account.notifications.paymentEmails')}</div>
@@ -1087,7 +1093,7 @@ export default function AccountClient() {
                         type="checkbox"
                         name="emailInvoice"
                         defaultChecked={notifSettingsData.emailInvoice}
-                        className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                        className="mt-1 h-4 w-4 rounded border-slate-300 text-amber-400 focus:ring-amber-400"
                       />
                       <div>
                         <div className="font-medium text-slate-800">{t('account.notifications.invoiceEmails')}</div>
@@ -1102,7 +1108,7 @@ export default function AccountClient() {
                         type="checkbox"
                         name="emailMarketing"
                         defaultChecked={notifSettingsData.emailMarketing}
-                        className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                        className="mt-1 h-4 w-4 rounded border-slate-300 text-amber-400 focus:ring-amber-400"
                       />
                       <div>
                         <div className="font-medium text-slate-800">{t('account.notifications.marketingEmails')}</div>
@@ -1116,7 +1122,7 @@ export default function AccountClient() {
                   <div className="pt-4 border-t border-slate-200">
                     <button
                       type="submit"
-                      className="inline-flex items-center px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-medium shadow-sm hover:bg-slate-800"
+                      className="inline-flex items-center px-4 py-2 rounded-xl bg-amber-400 text-slate-950 text-sm font-medium shadow-sm hover:bg-amber-300"
                     >
                       {t('account.notifications.savePreferences')}
                     </button>
@@ -1150,4 +1156,3 @@ export default function AccountClient() {
 </div>
 );
 }
-

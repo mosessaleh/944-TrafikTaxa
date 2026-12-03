@@ -16,6 +16,10 @@
   "book": {
     "title": "Bestil din tur",
     "subtitle": "Vælg afhentning og destination, vælg det rigtige køretøj og se prisen før du bekræfter.",
+    "wa_title": "Bestil via WhatsApp",
+    "wa_subtitle": "Foretrækker du WhatsApp? Scan og bestil.",
+    "wa_desc": "Scan koden for at bestille din tur direkte via vores WhatsApp-bot.",
+    "wa_open": "Åbn WhatsApp",
     "current_estimate": "Nuværende estimat",
     "booking_info": "Booking Information",
     "booking_info_items": [
@@ -108,6 +112,31 @@
       "newCodeSent": "En ny kode er sendt til din nye email.",
       "failedToResendVerification": "Kunne ikke gensende verifikationskode",
       "newVerificationCodeSent": "En ny verifikationskode er sendt til din email."
+    },
+    "password": {
+      "title": "Skift adgangskode",
+      "current": "Nuværende adgangskode",
+      "new": "Ny adgangskode",
+      "confirm": "Bekræft ny adgangskode",
+      "mismatch": "De nye adgangskoder stemmer ikke overens",
+      "tooShort": "Adgangskoden skal være på mindst 8 tegn",
+      "strength": "Adgangskoden skal indeholde store bogstaver, små bogstaver og et tal",
+      "saving": "Opdaterer...",
+      "save": "Opdater adgangskode",
+      "success": "Adgangskoden er blevet opdateret.",
+      "failed": "Kunne ikke opdatere adgangskoden",
+      "incorrect": "Den nuværende adgangskode er forkert"
+    },
+    "delete": {
+      "title": "Slet konto",
+      "description": "Når du sletter din konto, fjernes din profil, bookinghistorik, favoritter, fakturaer og betalingsmetoder permanent. Denne handling kan ikke fortrydes.",
+      "confirmPassword": "Indtast din adgangskode for at bekræfte",
+      "button": "Slet min konto",
+      "confirmPrompt": "Er du sikker på, at du vil slette din konto permanent? Dette kan ikke fortrydes.",
+      "deleting": "Sletter...",
+      "success": "Din konto er blevet slettet.",
+      "failed": "Kunne ikke slette kontoen",
+      "incorrect": "Adgangskoden er forkert"
     },
     "history": {
       "title": "Bookinghistorik",

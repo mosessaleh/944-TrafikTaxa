@@ -16,6 +16,10 @@
   "book": {
     "title": "Book your ride",
     "subtitle": "Choose your pickup and destination, select the right vehicle, and see the price before you confirm.",
+    "wa_title": "Book via WhatsApp",
+    "wa_subtitle": "Prefer WhatsApp? Scan and book.",
+    "wa_desc": "Scan the code to book your ride directly through our WhatsApp bot.",
+    "wa_open": "Open WhatsApp",
     "current_estimate": "Current estimate",
     "booking_info": "Booking Information",
     "booking_info_items": [
@@ -108,6 +112,31 @@
       "newCodeSent": "A new code has been sent to your new email.",
       "failedToResendVerification": "Failed to resend verification code",
       "newVerificationCodeSent": "A new verification code has been sent to your email."
+    },
+    "password": {
+      "title": "Change password",
+      "current": "Current password",
+      "new": "New password",
+      "confirm": "Confirm new password",
+      "mismatch": "New passwords do not match",
+      "tooShort": "Password must be at least 8 characters",
+      "strength": "Password must contain uppercase, lowercase, and a number",
+      "saving": "Updating...",
+      "save": "Update password",
+      "success": "Password updated successfully.",
+      "failed": "Failed to update password",
+      "incorrect": "Current password is incorrect"
+    },
+    "delete": {
+      "title": "Delete account",
+      "description": "Deleting your account permanently removes your profile, booking history, favorites, invoices and payment methods. This action cannot be undone.",
+      "confirmPassword": "Enter your password to confirm",
+      "button": "Delete my account",
+      "confirmPrompt": "Are you sure you want to permanently delete your account? This cannot be undone.",
+      "deleting": "Deleting...",
+      "success": "Your account has been deleted.",
+      "failed": "Failed to delete account",
+      "incorrect": "Password is incorrect"
     },
     "history": {
       "title": "Booking History",

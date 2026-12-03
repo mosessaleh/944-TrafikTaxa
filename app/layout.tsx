@@ -2,6 +2,7 @@ import './globals.css';
 import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 import SiteNavbarServer from '@/components/site-navbar-server';
+import SiteFooter from '@/components/site-footer';
 import { RealtimeProvider } from '@/components/RealtimeProvider';
 import ErrorMonitoring from '@/components/ErrorMonitoring';
 
@@ -25,7 +26,7 @@ function resolveMetadataBase(): URL {
 
 export const metadata: Metadata = {
   metadataBase: resolveMetadataBase(),
-  title: '944 Trafik',
+  title: '944 Taxi',
   description: 'Taxi booking',
   icons: {
     icon: '/favicon.png',
@@ -45,6 +46,7 @@ export default function RootLayout({ children }: { children: ReactNode }){
               {children}
             </div>
           </main>
+          <SiteFooter />
         </RealtimeProvider>
       </body>
     </html>

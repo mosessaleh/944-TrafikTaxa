@@ -1,4 +1,5 @@
 import dynamic from 'next/dynamic';
+import LoadingSpinner from '@/components/loading-spinner';
 import dkMessages from '../../messages/dk.json';
 import enMessages from '../../messages/en.json';
 
@@ -26,9 +27,8 @@ const AccountClient = dynamic(() => import("@/components/account-client"), {
     return (
       <div className="min-h-screen pt-20 pb-8">
         <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
-          <div className="text-center">
-            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-cyan-600 mx-auto"></div>
-            <p className="mt-4 text-slate-600">{t('account.loading')}</p>
+          <div className="flex flex-col items-center justify-center py-20">
+            <LoadingSpinner size={120} label={t('account.loading')} />
           </div>
         </div>
       </div>

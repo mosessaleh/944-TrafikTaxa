@@ -115,7 +115,7 @@ export default function ProfileEditClient({ initial, language = 'dk', onProfileU
   }
 
   return (
-    <section className="grid gap-4 bg-white border rounded-2xl p-6">
+    <section className="grid gap-4 bg-white border border-slate-200 rounded-2xl p-6">
       <h2 className="text-xl font-semibold">{t('account.profile.editProfile')}</h2>
       <form onSubmit={onSave} className="grid md:grid-cols-2 gap-3">
         <label className="grid gap-1 md:col-span-2">
@@ -143,7 +143,7 @@ export default function ProfileEditClient({ initial, language = 'dk', onProfileU
           <input className="border rounded-xl px-4 py-3" value={f.address || ''} onChange={e=>setF({ ...f, address:e.target.value })} />
           {validationErrors.address && <span className="text-red-500 text-sm">{validationErrors.address}</span>}
         </label>
-        <button disabled={loading || !csrfToken} className="bg-black text-white rounded-2xl px-5 py-3 md:col-span-2 disabled:opacity-50 disabled:cursor-not-allowed">
+        <button disabled={loading || !csrfToken} className="bg-amber-400 text-slate-950 rounded-2xl px-5 py-3 md:col-span-2 disabled:opacity-50 disabled:cursor-not-allowed">
           {loading ? t('account.profile.saving') : !csrfToken ? t('account.profile.loadingSecurityToken') : t('account.profile.saveChanges')}
         </button>
       </form>
@@ -178,7 +178,7 @@ export default function ProfileEditClient({ initial, language = 'dk', onProfileU
           <div className="text-sm text-gray-700">{t('account.profile.pendingEmailDesc').replace('{email}', `<b>${initial.pendingEmail}</b>`)}</div>
           <form onSubmit={onVerifyNewEmail} className="flex gap-2 items-center">
             <input className="border rounded-xl px-4 py-2" placeholder={t('account.profile.sixDigitCode')} value={verifyCode} onChange={e=>setVerifyCode(e.target.value)} />
-            <button className="px-4 py-2 rounded-xl border bg-black text-white">{t('account.profile.verifyNewEmail')}</button>
+            <button className="px-4 py-2 rounded-xl border bg-amber-400 text-slate-950">{t('account.profile.verifyNewEmail')}</button>
             <button type="button" onClick={onResend} className="px-4 py-2 rounded-xl border">{t('account.profile.resendCode')}</button>
           </form>
         </div>

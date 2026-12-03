@@ -1,4 +1,5 @@
 import dynamic from 'next/dynamic';
+import LoadingSpinner from '@/components/loading-spinner';
 import BookingPayTrigger from "@/app/_components/BookingPayTrigger";
 import { confirmBookingAndGoToPay } from "@/app/_actions/booking-pay";
 import { getUserFromCookie } from '@/lib/auth';
@@ -7,7 +8,7 @@ import { redirect } from 'next/navigation';
 import type { Metadata } from 'next';
 
 const BookClient = dynamic(() => import('@/components/book-client'), {
-  loading: () => <div className="flex items-center justify-center p-8"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-cyan-500"></div></div>
+  loading: () => <div className="flex items-center justify-center p-8"><LoadingSpinner size={120} /></div>
 });
 
 export const metadata: Metadata = {

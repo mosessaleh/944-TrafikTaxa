@@ -148,7 +148,7 @@ export default function AccountHistoryPanel({
 
       {isLoading ? (
         <div className="py-12 text-center">
-          <div className="mx-auto h-8 w-8 animate-spin rounded-full border-b-2 border-cyan-600" />
+          <div className="mx-auto h-8 w-8 animate-spin rounded-full border-b-2 border-amber-400" />
           <p className="mt-3 text-sm text-slate-600">{t('account.history.loading')}</p>
         </div>
       ) : error ? (
@@ -157,11 +157,11 @@ export default function AccountHistoryPanel({
           <p className="mt-2 text-sm text-red-600">{error.message}</p>
         </div>
       ) : rides.length === 0 ? (
-        <div className="rounded-2xl border border-slate-200 bg-slate-50 px-5 py-10 text-center">
-          <p className="text-slate-700">{t('account.history.noBookings')}</p>
+        <div className="rounded-2xl border border-slate-200 bg-white px-5 py-10 text-center">
+          <p className="text-slate-600">{t('account.history.noBookings')}</p>
           <button
             onClick={onBookFirst}
-            className="mt-4 inline-flex h-10 items-center justify-center rounded-xl bg-slate-900 px-4 text-sm font-medium text-white transition-colors hover:bg-slate-800"
+            className="mt-4 inline-flex h-10 items-center justify-center rounded-xl bg-amber-400 px-4 text-sm font-medium text-slate-950 transition-colors hover:bg-amber-300"
           >
             {t('account.history.bookFirst')}
           </button>
@@ -173,10 +173,10 @@ export default function AccountHistoryPanel({
               <button
                 key={item.key}
                 onClick={() => setFilter(item.key)}
-                className={`inline-flex h-9 items-center rounded-full px-4 text-sm font-medium transition-colors ${
+                className={`inline-flex h-9 items-center rounded-full border px-4 text-sm font-medium transition-colors ${
                   filter === item.key
-                    ? 'bg-slate-900 text-white'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    ? 'border-amber-400 bg-amber-400 text-slate-950'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
                 }`}
               >
                 {item.label}
@@ -185,11 +185,11 @@ export default function AccountHistoryPanel({
           </div>
 
           {filteredRides.length === 0 ? (
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 px-5 py-10 text-center">
-              <p className="text-slate-700">{t('account.history.noMatches')}</p>
+            <div className="rounded-2xl border border-slate-200 bg-white px-5 py-10 text-center">
+              <p className="text-slate-600">{t('account.history.noMatches')}</p>
               <button
                 onClick={() => setFilter('all')}
-                className="mt-4 inline-flex h-10 items-center justify-center rounded-xl border border-slate-300 bg-white px-4 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100"
+                className="mt-4 inline-flex h-10 items-center justify-center rounded-xl border border-slate-300 bg-white px-4 text-sm font-medium text-slate-600 transition-colors hover:bg-slate-100"
               >
                 {t('account.history.clearFilters')}
               </button>
@@ -277,7 +277,7 @@ function HistoryListItem({ ride, t, onOpen }: { ride: Ride; t: (key: string) => 
           <div className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
             {t('account.history.pickupTime')}
           </div>
-          <div className="mt-1 text-sm font-medium text-slate-800">
+          <div className="mt-1 text-sm font-medium text-slate-900">
             {formatDateTime(ride.pickupTime)}
           </div>
         </div>
@@ -459,8 +459,8 @@ function HistoryRideModal({
 
 function SectionCard({ title, icon, children }: { title: string; icon: ReactNode; children: ReactNode }) {
   return (
-    <section className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
-      <div className="mb-4 flex items-center gap-2 text-sm font-semibold text-slate-900">
+    <section className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+      <div className="mb-4 flex items-center gap-2 text-sm font-semibold text-slate-800">
         {icon}
         {title}
       </div>
@@ -476,8 +476,8 @@ function InfoGrid({ children }: { children: ReactNode }) {
 function InfoRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-3 last:border-b-0 last:pb-0">
-      <span className="text-sm text-slate-500">{label}</span>
-      <span className="text-right text-sm font-medium text-slate-800">{value}</span>
+      <span className="text-sm text-slate-600">{label}</span>
+      <span className="text-right text-sm font-medium text-slate-900">{value}</span>
     </div>
   );
 }
@@ -607,7 +607,7 @@ function getStatusMeta(status: string, t: (key: string) => string) {
   if (status === 'ONGOING' || status === 'PICKED_UP') return { label, badgeClass: 'border-blue-200 bg-blue-50 text-blue-700', textClass: 'text-blue-700' };
   if (status === 'DISPATCHED') return { label, badgeClass: 'border-indigo-200 bg-indigo-50 text-indigo-700', textClass: 'text-indigo-700' };
 
-  return { label, badgeClass: 'border-slate-200 bg-slate-100 text-slate-700', textClass: 'text-slate-700' };
+  return { label, badgeClass: 'border-slate-200 bg-slate-100 text-slate-600', textClass: 'text-slate-600' };
 }
 
 function getPaymentMeta(paymentStatus: string, t: (key: string) => string) {
@@ -621,8 +621,8 @@ function getPaymentMeta(paymentStatus: string, t: (key: string) => string) {
 
   return {
     label: t('account.history.unpaidPlain'),
-    badgeClass: 'border-slate-200 bg-slate-100 text-slate-700',
-    textClass: 'text-slate-700',
+    badgeClass: 'border-slate-200 bg-slate-100 text-slate-600',
+    textClass: 'text-slate-600',
   };
 }
 

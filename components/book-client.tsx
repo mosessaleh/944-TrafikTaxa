@@ -5,6 +5,7 @@ import useSWR, { mutate } from 'swr';
 import 'leaflet/dist/leaflet.css';
 import { loadLeaflet, circleIcon, pinIcon, carImageIcon, fetchOsrmRoute, reverseGeocode, addAutoThemeTiles, addLocateButton, routePolyline } from '@/lib/leaflet-map';
 import AddressAutocomplete, { Suggestion } from '@/components/address-autocomplete';
+import WhatsAppQR from '@/components/whatsapp-qr';
 import dkMessages from '@/messages/dk.json';
 import enMessages from '@/messages/en.json';
 import { calculateDistance, estimateArrivalTime, formatArrivalTime } from '@/lib/distance';
@@ -303,6 +304,7 @@ export default function BookClient(){
     // Initialize Leaflet map
     const initializeMap = async () => {
       if (typeof window === 'undefined') return null;
+      if (!document.getElementById('trip-map')) return null;
 
       // If we've already created a map instance, reuse it
       if (mapRef.current) {
@@ -1136,19 +1138,6 @@ export default function BookClient(){
 
         {/* Auth banners */}
         <div className="space-y-3 mb-6">
-          {/* Booking policy notification */}
-          <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 flex items-start gap-3">
-            <div className="text-2xl leading-none">ℹ️</div>
-            <div>
-              <h3 className="text-sm font-semibold text-blue-800">{t('book.booking_info')}</h3>
-              <ul className="text-xs sm:text-sm text-blue-700 mt-1 space-y-1">
-                {t('book.booking_info_items').map((item: string, i: number) => (
-                  <li key={i}>• {item}</li>
-                ))}
-              </ul>
-            </div>
-          </div>
-
           {!me && !profileError && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 flex items-start gap-3">
               <div className="text-2xl leading-none">🔐</div>
@@ -1217,12 +1206,9 @@ export default function BookClient(){
             <div className="px-4 sm:px-6 py-5 sm:py-6">
               <div className="mb-5">
                 <h2 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
-                  <span className="text-cyan-600 text-xl">📍</span>
+                  <span className="text-amber-600 text-xl">📍</span>
                   {t('book.trip_details')}
                 </h2>
-                <p className="mt-1 text-xs text-slate-500">
-                  {t('book.trip_details_desc')}
-                </p>
               </div>
 
               <div className="grid gap-5 md:gap-6">
@@ -1251,7 +1237,7 @@ export default function BookClient(){
                       <button
                         type="button"
                         onClick={() => setPickModal({ open: true, target: FavApply.Pickup })}
-                        className="text-xs text-cyan-600 hover:text-cyan-700 font-medium inline-flex items-center gap-1"
+                        className="text-xs text-amber-600 hover:text-amber-700 font-medium inline-flex items-center gap-1"
                       >
                         <span>⭐</span>
                         {t('book.favorites')}
@@ -1315,7 +1301,7 @@ export default function BookClient(){
                     <button
                       type="button"
                       onClick={() => setShowStop(true)}
-                      className="text-xs text-cyan-600 hover:text-cyan-700 font-medium inline-flex items-center gap-1"
+                      className="text-xs text-amber-600 hover:text-amber-700 font-medium inline-flex items-center gap-1"
                     >
                       <span>➕</span>
                       {t('book.add_stop')}
@@ -1331,7 +1317,7 @@ export default function BookClient(){
                           <button
                             type="button"
                             onClick={() => setPickModal({ open: true, target: FavApply.Stop })}
-                            className="text-xs text-cyan-600 hover:text-cyan-700 font-medium inline-flex items-center gap-1"
+                            className="text-xs text-amber-600 hover:text-amber-700 font-medium inline-flex items-center gap-1"
                           >
                             <span>⭐</span>
                             {t('book.favorites')}
@@ -1392,7 +1378,7 @@ export default function BookClient(){
                     <button
                       type="button"
                       onClick={() => setPickModal({ open: true, target: FavApply.Dropoff })}
-                      className="text-xs text-cyan-600 hover:text-cyan-700 font-medium inline-flex items-center gap-1"
+                      className="text-xs text-amber-600 hover:text-amber-700 font-medium inline-flex items-center gap-1"
                     >
                       <span>⭐</span>
                       {t('book.favorites')}
@@ -1440,7 +1426,7 @@ export default function BookClient(){
                       <select
                         value={vehicleId ?? ''}
                         onChange={e => handleVehicleChange(e.target.value ? Number(e.target.value) : null)}
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-cyan-400/50 transition-all duration-150 hover:shadow-md text-sm"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-amber-400/50 transition-all duration-150 hover:shadow-md text-sm"
                       >
                         {vehicleTypes.map((v: Vehicle) => (
                           <option key={v.id} value={v.id}>
@@ -1458,7 +1444,7 @@ export default function BookClient(){
                         value={riderName}
                         onChange={e => setRiderName(e.target.value)}
                         placeholder={t('book.passenger_placeholder')}
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-cyan-400/50 transition-all duration-150 hover:shadow-md text-sm"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-amber-400/50 transition-all duration-150 hover:shadow-md text-sm"
                       />
                     </div>
                   </div>
@@ -1473,7 +1459,7 @@ export default function BookClient(){
                       <select
                         value={whenType}
                         onChange={e => setWhenType(e.target.value as 'now' | 'later')}
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-cyan-400/50 transition-all duration-150 hover:shadow-md text-sm"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-amber-400/50 transition-all duration-150 hover:shadow-md text-sm"
                       >
                         <option value="now" disabled={!allowImmediateBooking}>🕐 {language === 'dk' ? 'Nu' : 'Now'}</option>
                         <option value="later" disabled={!allowScheduledBooking}>📅 {t('book.schedule_later')}</option>
@@ -1498,7 +1484,7 @@ export default function BookClient(){
                             const leadMs = getScheduledLeadMsFromSettings(publicSettings);
                             setWhen((previous) => normalizeScheduledLocalInputWithLead(previous, leadMs));
                           }}
-                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-cyan-400/50 transition-all duration-150 hover:shadow-md text-sm"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white shadow-sm focus:outline-none focus:ring-2 focus:ring-amber-400/50 transition-all duration-150 hover:shadow-md text-sm"
                         />
                       </div>
                     )}
@@ -1583,7 +1569,7 @@ export default function BookClient(){
                         (!allowImmediateBooking && !allowScheduledBooking) ||
                         bookingLoading
                           ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
-                          : 'bg-slate-900 text-white shadow-md hover:shadow-lg hover:bg-black'
+                          : 'bg-amber-400 text-slate-950 shadow-md hover:shadow-lg hover:bg-amber-300'
                       }`}
                     >
                       {bookingLoading ? (
@@ -1637,7 +1623,7 @@ export default function BookClient(){
                     )}
                   </div>
                 </div>
-                <div className="hidden sm:flex items-center justify-center w-12 h-12 rounded-2xl bg-slate-900 text-white shadow-md">
+                <div className="hidden sm:flex items-center justify-center w-12 h-12 rounded-2xl bg-amber-400 text-slate-950 shadow-md">
                   <span className="text-xl">{vehicleEmoji}</span>
                 </div>
               </div>
@@ -1661,33 +1647,35 @@ export default function BookClient(){
                 )}
               </div>
 
-              {/* Map */}
-              <div className="mt-4">
-                <div className="flex items-center justify-between mb-2">
-                  <div className="text-xs text-slate-600">
-                    🗺️ {t('book.map_click')}
+              {/* WhatsApp booking */}
+              <div className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-5 text-center">
+                <div className="mb-4 flex items-center justify-center gap-3">
+                  <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#25D366]/15 text-[#25D366]">
+                    <WhatsAppIcon className="h-5 w-5" />
+                  </span>
+                  <div className="text-left">
+                    <p className="text-sm font-bold text-slate-900">{t('book.wa_title')}</p>
+                    <p className="text-xs text-slate-500">{t('book.wa_subtitle')}</p>
                   </div>
-                  {currentLocation && (
-                    <div className="text-xs text-blue-600 bg-blue-50 px-2 py-1 rounded">
-                      📍 {t('book.location_shown')}
-                    </div>
-                  )}
                 </div>
-                <div className="h-64 w-full rounded-xl overflow-hidden border border-slate-200 bg-slate-50 relative">
-                  <div id="trip-map" className="h-full w-full"></div>
-                  {!pickupSel && !dropoffSel && (
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/5 pointer-events-none">
-                      <div className="bg-white/90 px-4 py-2 rounded-lg shadow-sm text-sm text-slate-600">
-                        {t('book.click_map_pickup')}
-                      </div>
-                    </div>
-                  )}
+                <div className="mx-auto w-fit rounded-xl bg-white p-2.5 shadow-sm">
+                  <WhatsAppQR value="https://wa.me/4522264449" size={140} />
                 </div>
+                <p className="mt-3 text-xs text-slate-500">{t('book.wa_desc')}</p>
+                <a
+                  href="https://wa.me/4522264449"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-4 flex items-center justify-center gap-2 rounded-xl bg-[#25D366] px-5 py-3 text-sm font-bold text-white shadow-sm transition-all duration-300 hover:-translate-y-0.5 hover:bg-[#1ebe5d]"
+                >
+                  <WhatsAppIcon className="h-4 w-4" />
+                  {t('book.wa_open')}
+                </a>
               </div>
 
               {qLoading && (
-                <div className="flex items-center justify-center gap-2 mt-3 text-cyan-700 text-sm">
-                  <div className="animate-spin rounded-full h-4 w-4 border-2 border-cyan-600 border-t-transparent"></div>
+                <div className="flex items-center justify-center gap-2 mt-3 text-amber-700 text-sm">
+                  <div className="animate-spin rounded-full h-4 w-4 border-2 border-amber-400 border-t-transparent"></div>
                   {t('book.calculating_price')}
                 </div>
               )}
@@ -1787,5 +1775,13 @@ export default function BookClient(){
         </div>
       )}
     </>
+  );
+}
+
+function WhatsAppIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z" />
+    </svg>
   );
 }

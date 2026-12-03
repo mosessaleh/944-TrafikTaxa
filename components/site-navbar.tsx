@@ -14,6 +14,10 @@ const messages = {
   en: enMessages
 };
 
+function setLangCookie(lang: string) {
+  document.cookie = `lang=${lang}; path=/; max-age=31536000; SameSite=Lax`;
+}
+
 export default function SiteNavbar({ me }: { me: NavUser }){
   const isAdmin = me?.type === 'user' && isStaffRole(me?.role);
   const isPartner = me?.type === 'partner';
@@ -27,14 +31,13 @@ export default function SiteNavbar({ me }: { me: NavUser }){
       const userLang = (me as any).language || 'dk';
       setLanguage(userLang);
       localStorage.removeItem('language');
-    } else if (me === null) {
-      // User just logged out: store current language to localStorage
-      localStorage.setItem('language', language);
-    } else {
-      // Guest: use localStorage or default
-      const saved = localStorage.getItem('language') || 'dk';
-      setLanguage(saved);
+      setLangCookie(userLang);
+      return;
     }
+    // Guest or partner: read the saved language, default to 'dk'
+    const saved = localStorage.getItem('language') || 'dk';
+    setLanguage(saved);
+    setLangCookie(saved);
   }, [me]);
 
   const t = (key: string) => {
@@ -47,12 +50,12 @@ export default function SiteNavbar({ me }: { me: NavUser }){
   };
 
   return (
-    <header className="sticky top-0 z-50 bg-white/95 backdrop-blur-lg border-b border-slate-200/50 shadow-lg" suppressHydrationWarning>
+    <header className="sticky top-0 z-50 bg-slate-950/90 backdrop-blur-lg border-b border-white/10 shadow-lg" suppressHydrationWarning>
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-4 flex items-center justify-between relative">
         {/* Mobile menu button - absolute positioned on mobile */}
         <button
           onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-          className="md:hidden absolute right-4 top-1/2 transform -translate-y-1/2 p-2 rounded-lg hover:bg-slate-50 transition-colors z-10"
+          className="md:hidden absolute right-4 top-1/2 transform -translate-y-1/2 p-2 rounded-lg text-white hover:bg-white/10 transition-colors z-10"
           aria-label="Toggle mobile menu"
           suppressHydrationWarning
         >
@@ -67,39 +70,39 @@ export default function SiteNavbar({ me }: { me: NavUser }){
 
         {/* Center: logo on mobile, Left: logo + main links on desktop */}
         <div className="flex items-center gap-6 md:justify-start justify-center flex-1">
-          <Link href="/" className="flex items-center gap-3 group" aria-label="944 Trafik home">
-            <img src="/logo944Taxi.png" alt="944 Trafik" className="h-10 w-auto drop-shadow-sm group-hover:scale-105 transition-transform duration-300" />
+          <Link href="/" className="flex items-center gap-3 group" aria-label="944 Taxi home">
+            <img src="/logo944Taxi-light.png" alt="944 Taxi" className="h-10 w-auto drop-shadow-sm group-hover:scale-105 transition-transform duration-300" />
           </Link>
           <nav className="hidden md:flex items-center gap-1 lg:gap-2">
             <Link
               href="/"
-              className="px-3 py-2 rounded-lg text-sm font-medium text-slate-700 hover:text-slate-900 hover:bg-slate-50 transition-colors"
+              className="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
             >
               {t('nav.home')}
             </Link>
             {!isPartner && (
               <Link
                 href="/book"
-                className="px-3 py-2 rounded-lg text-sm font-medium text-slate-700 hover:text-slate-900 hover:bg-slate-50 transition-colors"
+                className="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
               >
                 {t('nav.book')}
               </Link>
             )}
             <Link
               href="/pricing"
-              className="px-3 py-2 rounded-lg text-sm font-medium text-slate-700 hover:text-slate-900 hover:bg-slate-50 transition-colors"
+              className="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
             >
               {t('nav.pricing')}
             </Link>
             <Link
               href="/terms"
-              className="px-3 py-2 rounded-lg text-sm font-medium text-slate-700 hover:text-slate-900 hover:bg-slate-50 transition-colors"
+              className="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
             >
               {t('nav.terms')}
             </Link>
             <Link
               href="/knowledge-base"
-              className="px-3 py-2 rounded-lg text-sm font-medium text-slate-700 hover:text-slate-900 hover:bg-slate-50 transition-colors"
+              className="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-white/10 transition-colors"
             >
               {t('nav.help')}
             </Link>
@@ -139,9 +142,9 @@ export default function SiteNavbar({ me }: { me: NavUser }){
                   localStorage.setItem('language', newLang);
                 }
                 setLanguage(newLang);
-                window.location.reload();
+                setLangCookie(newLang); window.location.reload();
               }}
-              className={`px-2 py-1 text-xs font-medium rounded ${language === 'dk' ? 'bg-blue-100 text-blue-700' : 'text-slate-600 hover:text-slate-900'}`}
+              className={`px-2 py-1 text-xs font-medium rounded ${language === 'dk' ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white'}`}
               suppressHydrationWarning
             >
               DK
@@ -175,9 +178,9 @@ export default function SiteNavbar({ me }: { me: NavUser }){
                   localStorage.setItem('language', newLang);
                 }
                 setLanguage(newLang);
-                window.location.reload();
+                setLangCookie(newLang); window.location.reload();
               }}
-              className={`px-2 py-1 text-xs font-medium rounded ${language === 'en' ? 'bg-blue-100 text-blue-700' : 'text-slate-600 hover:text-slate-900'}`}
+              className={`px-2 py-1 text-xs font-medium rounded ${language === 'en' ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white'}`}
               suppressHydrationWarning
             >
               EN
@@ -185,35 +188,35 @@ export default function SiteNavbar({ me }: { me: NavUser }){
           </div>
           {!me && (
             <>
-              <Link href="/login" className="btn-ghost text-sm">
+              <Link href="/login" className="rounded-2xl border border-white/15 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-white/10">
                 {t('auth.login')}
               </Link>
-              <Link href="/register" className="btn-primary shadow-md text-sm">
+              <Link href="/register" className="rounded-2xl bg-amber-400 px-4 py-2 text-sm font-bold text-slate-950 transition-colors hover:bg-amber-300">
                 {t('auth.register')}
               </Link>
             </>
           )}
           {me && (
             <div className="relative">
-              <button onClick={() => setDropdownOpen(!dropdownOpen)} className="flex items-center gap-2 px-3 py-2 bg-slate-50 rounded-xl cursor-pointer hover:bg-slate-100 transition-colors" suppressHydrationWarning>
-                <div className="w-8 h-8 bg-blue-500 rounded-full flex items-center justify-center text-white font-bold" suppressHydrationWarning>
+              <button onClick={() => setDropdownOpen(!dropdownOpen)} className="flex items-center gap-2 px-3 py-2 bg-white/5 rounded-xl cursor-pointer hover:bg-white/10 transition-colors" suppressHydrationWarning>
+                <div className="w-8 h-8 bg-amber-400 rounded-full flex items-center justify-center text-slate-950 font-bold" suppressHydrationWarning>
                   {isPartner ? (me as any).comName.charAt(0).toUpperCase() : me.firstName.charAt(0).toUpperCase()}
                 </div>
                 <div className="flex flex-col text-left">
-                  <span className="text-sm font-medium text-slate-700">
+                  <span className="text-sm font-medium text-white">
                     {isPartner ? (me as any).comName : `${me.firstName} ${me.lastName}`}
                   </span>
-                  <span className="text-xs text-slate-500">
+                  <span className="text-xs text-slate-400">
                     {isPartner ? (me as any).comUserName : me.email}
                   </span>
                 </div>
               </button>
               {dropdownOpen && (
-                <div className="absolute right-0 mt-2 w-48 bg-white border border-gray-200 rounded-md shadow-lg z-50">
-                  <Link href="/account?tab=profile" onClick={() => setDropdownOpen(false)} className="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">{t('auth.profile')}</Link>
-                  {isAdmin && <Link href={getAdminPath()} onClick={() => setDropdownOpen(false)} className="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">{t('admin.dashboard')}</Link>}
-                  {isPartner && <Link href="/partner/dashboard" onClick={() => setDropdownOpen(false)} className="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">{t('partner.dashboard')}</Link>}
-                  <a href="/logout" onClick={() => { sessionStorage.setItem('logoutIntent', 'true'); setDropdownOpen(false); }} className="block px-4 py-2 text-sm text-red-600 hover:bg-gray-100" suppressHydrationWarning>{t('auth.logout')}</a>
+                <div className="absolute right-0 mt-2 w-48 bg-slate-900 border border-white/10 rounded-xl shadow-xl z-50">
+                  <Link href="/account?tab=profile" onClick={() => setDropdownOpen(false)} className="block px-4 py-2 text-sm text-slate-200 hover:bg-white/10">{t('auth.profile')}</Link>
+                  {isAdmin && <Link href={getAdminPath()} onClick={() => setDropdownOpen(false)} className="block px-4 py-2 text-sm text-slate-200 hover:bg-white/10">{t('admin.dashboard')}</Link>}
+                  {isPartner && <Link href="/partner/dashboard" onClick={() => setDropdownOpen(false)} className="block px-4 py-2 text-sm text-slate-200 hover:bg-white/10">{t('partner.dashboard')}</Link>}
+                  <a href="/logout" onClick={() => { sessionStorage.setItem('logoutIntent', 'true'); setDropdownOpen(false); }} className="block px-4 py-2 text-sm text-red-400 hover:bg-white/10" suppressHydrationWarning>{t('auth.logout')}</a>
                 </div>
               )}
             </div>
@@ -223,18 +226,18 @@ export default function SiteNavbar({ me }: { me: NavUser }){
 
       {/* Mobile menu */}
       {mobileMenuOpen && (
-        <div className="md:hidden bg-white border-t border-slate-200/50 shadow-lg">
+        <div className="md:hidden bg-slate-950 border-t border-white/10 shadow-lg">
           <nav className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-4 space-y-2">
             {me && (
-              <div className="flex items-center gap-3 px-3 py-2 bg-slate-50 rounded-xl mb-4" suppressHydrationWarning>
-                <div className="w-10 h-10 bg-blue-500 rounded-full flex items-center justify-center text-white font-bold" suppressHydrationWarning>
+              <div className="flex items-center gap-3 px-3 py-2 bg-white/5 rounded-xl mb-4" suppressHydrationWarning>
+                <div className="w-10 h-10 bg-amber-400 rounded-full flex items-center justify-center text-slate-950 font-bold" suppressHydrationWarning>
                   {isPartner ? (me as any).comName.charAt(0).toUpperCase() : me.firstName.charAt(0).toUpperCase()}
                 </div>
                 <div className="flex flex-col text-left">
-                  <span className="text-sm font-medium text-slate-700">
+                  <span className="text-sm font-medium text-white">
                     {isPartner ? (me as any).comName : `${me.firstName} ${me.lastName}`}
                   </span>
-                  <span className="text-xs text-slate-500">
+                  <span className="text-xs text-slate-400">
                     {isPartner ? (me as any).comUserName : me.email}
                   </span>
                 </div>
@@ -242,7 +245,7 @@ export default function SiteNavbar({ me }: { me: NavUser }){
             )}
             <Link
               href="/"
-              className="block px-4 py-3 rounded-lg hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-medium transition-colors text-sm"
+              className="block px-4 py-3 rounded-lg hover:bg-white/10 text-slate-200 hover:text-white font-medium transition-colors text-sm"
               onClick={() => setMobileMenuOpen(false)}
             >
               {t('nav.home')}
@@ -250,7 +253,7 @@ export default function SiteNavbar({ me }: { me: NavUser }){
             {!isPartner && (
               <Link
                 href="/book"
-                className="block px-4 py-3 rounded-lg hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-medium transition-colors text-sm"
+                className="block px-4 py-3 rounded-lg hover:bg-white/10 text-slate-200 hover:text-white font-medium transition-colors text-sm"
                 onClick={() => setMobileMenuOpen(false)}
               >
                 {t('nav.book')}
@@ -258,30 +261,30 @@ export default function SiteNavbar({ me }: { me: NavUser }){
             )}
             <Link
               href="/pricing"
-              className="block px-4 py-3 rounded-lg hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-medium transition-colors text-sm"
+              className="block px-4 py-3 rounded-lg hover:bg-white/10 text-slate-200 hover:text-white font-medium transition-colors text-sm"
               onClick={() => setMobileMenuOpen(false)}
             >
               {t('nav.pricing')}
             </Link>
             <Link
               href="/terms"
-              className="block px-4 py-3 rounded-lg hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-medium transition-colors text-sm"
+              className="block px-4 py-3 rounded-lg hover:bg-white/10 text-slate-200 hover:text-white font-medium transition-colors text-sm"
               onClick={() => setMobileMenuOpen(false)}
             >
               {t('nav.terms')}
             </Link>
             <Link
               href="/knowledge-base"
-              className="block px-4 py-3 rounded-lg hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-medium transition-colors text-sm"
+              className="block px-4 py-3 rounded-lg hover:bg-white/10 text-slate-200 hover:text-white font-medium transition-colors text-sm"
               onClick={() => setMobileMenuOpen(false)}
             >
               {t('nav.help')}
             </Link>
 
             {/* Language Switcher Mobile */}
-            <div className="border-t border-slate-200 pt-4 mt-4">
+            <div className="border-t border-white/10 pt-4 mt-4">
               <div className="flex items-center gap-2 mb-4">
-                <span className="text-sm font-medium text-slate-700">{t('ui.language')}:</span>
+                <span className="text-sm font-medium text-white">{t('ui.language')}:</span>
                 <button
                   onClick={async () => {
                     const newLang = 'dk';
@@ -311,9 +314,9 @@ export default function SiteNavbar({ me }: { me: NavUser }){
                       localStorage.setItem('language', newLang);
                     }
                     setLanguage(newLang);
-                    window.location.reload();
+                    setLangCookie(newLang); window.location.reload();
                   }}
-                  className={`px-3 py-1 text-sm font-medium rounded ${language === 'dk' ? 'bg-blue-100 text-blue-700' : 'text-slate-600 hover:text-slate-900'}`}
+                  className={`px-3 py-1 text-sm font-medium rounded ${language === 'dk' ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white'}`}
                   suppressHydrationWarning
                 >
                   DK
@@ -347,21 +350,21 @@ export default function SiteNavbar({ me }: { me: NavUser }){
                       localStorage.setItem('language', newLang);
                     }
                     setLanguage(newLang);
-                    window.location.reload();
+                    setLangCookie(newLang); window.location.reload();
                   }}
-                  className={`px-3 py-1 text-sm font-medium rounded ${language === 'en' ? 'bg-blue-100 text-blue-700' : 'text-slate-600 hover:text-slate-900'}`}
+                  className={`px-3 py-1 text-sm font-medium rounded ${language === 'en' ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white'}`}
                   suppressHydrationWarning
                 >
                   EN
                 </button>
               </div>
             </div>
-            <div className="border-t border-slate-200 pt-4 mt-4">
+            <div className="border-t border-white/10 pt-4 mt-4">
               {!me ? (
                 <div className="space-y-2">
                   <Link
                     href="/login"
-                    className="block w-full btn-ghost text-center text-sm"
+                    className="block w-full rounded-2xl border border-white/15 px-4 py-2 text-center text-sm font-medium text-white transition-colors hover:bg-white/10"
                     onClick={() => setMobileMenuOpen(false)}
                     suppressHydrationWarning
                   >
@@ -369,7 +372,7 @@ export default function SiteNavbar({ me }: { me: NavUser }){
                   </Link>
                   <Link
                     href="/register"
-                    className="block w-full btn-primary text-center shadow-md text-sm"
+                    className="block w-full rounded-2xl bg-amber-400 px-4 py-2 text-center text-sm font-bold text-slate-950 transition-colors hover:bg-amber-300"
                     onClick={() => setMobileMenuOpen(false)}
                     suppressHydrationWarning
                   >
@@ -380,7 +383,7 @@ export default function SiteNavbar({ me }: { me: NavUser }){
                 <div className="space-y-3">
                   <Link
                     href="/account?tab=profile"
-                    className="block px-4 py-3 rounded-lg hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-medium transition-colors text-sm"
+                    className="block px-4 py-3 rounded-lg hover:bg-white/10 text-slate-200 hover:text-white font-medium transition-colors text-sm"
                     onClick={() => setMobileMenuOpen(false)}
                   >
                     {t('auth.profile')}
@@ -388,7 +391,7 @@ export default function SiteNavbar({ me }: { me: NavUser }){
                   {isAdmin && (
                     <Link
                       href={getAdminPath()}
-                      className="block px-4 py-3 rounded-lg bg-slate-900 text-white font-medium shadow-sm hover:bg-black hover:shadow-md transition-colors text-sm"
+                      className="block px-4 py-3 rounded-lg bg-amber-400 text-slate-950 font-medium shadow-sm hover:bg-amber-300 hover:shadow-md transition-colors text-sm"
                       onClick={() => setMobileMenuOpen(false)}
                     >
                       Admin Dashboard
@@ -397,7 +400,7 @@ export default function SiteNavbar({ me }: { me: NavUser }){
                   {isPartner && (
                     <Link
                       href="/partner/dashboard"
-                      className="block px-4 py-3 rounded-lg bg-slate-900 text-white font-medium shadow-sm hover:bg-black hover:shadow-md transition-colors text-sm"
+                      className="block px-4 py-3 rounded-lg bg-amber-400 text-slate-950 font-medium shadow-sm hover:bg-amber-300 hover:shadow-md transition-colors text-sm"
                       onClick={() => setMobileMenuOpen(false)}
                     >
                       Dashboard
@@ -405,7 +408,7 @@ export default function SiteNavbar({ me }: { me: NavUser }){
                   )}
                   <a
                     href="/logout"
-                    className="block px-4 py-3 rounded-lg hover:bg-slate-50 text-red-600 hover:text-red-700 font-medium transition-colors text-sm"
+                    className="block px-4 py-3 rounded-lg hover:bg-white/10 text-red-400 hover:text-red-300 font-medium transition-colors text-sm"
                     onClick={() => { sessionStorage.setItem('logoutIntent', 'true'); setMobileMenuOpen(false); }}
                     suppressHydrationWarning
                   >

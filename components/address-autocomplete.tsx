@@ -9,7 +9,8 @@ export default function AddressAutocomplete({
   value,
   onChange,
   onSelect,
-  name
+  name,
+  dark = false,
 }:{
   label:string;
   placeholder?:string;
@@ -17,6 +18,7 @@ export default function AddressAutocomplete({
   onChange:(v:string)=>void;
   onSelect:(s:Suggestion)=>void;
   name:string;
+  dark?:boolean;
 }){
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [showDropdown, setShowDropdown] = useState(false);
@@ -71,7 +73,7 @@ export default function AddressAutocomplete({
 
   return (
     <div className="grid gap-1 relative">
-      <label className="block text-sm font-medium text-slate-700 mb-1">{label}</label>
+      <label className={dark ? "block text-sm font-medium text-slate-300 mb-1" : "block text-sm font-medium text-slate-700 mb-1"}>{label}</label>
       <input
         ref={inputRef}
         name={name}
@@ -79,15 +81,19 @@ export default function AddressAutocomplete({
         onChange={e=> onChange(e.target.value)}
         placeholder={placeholder||label}
         autoComplete="off"
-        className="w-full px-3 py-2 rounded-xl border bg-white"
+        className={dark
+          ? "w-full px-4 py-3 rounded-xl border border-white/10 bg-white/5 text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400"
+          : "w-full px-3 py-2 rounded-xl border bg-white"}
         onFocus={() => value.length >= 2 && setShowDropdown(true)}
       />
       {showDropdown && suggestions.length > 0 && (
-        <div ref={dropdownRef} className="absolute top-full left-0 right-0 bg-white border border-gray-300 rounded-b-xl shadow-lg z-10 max-h-60 overflow-y-auto">
+        <div ref={dropdownRef} className={dark
+          ? "absolute top-full left-0 right-0 bg-slate-900 border border-white/10 rounded-b-xl shadow-lg z-10 max-h-60 overflow-y-auto"
+          : "absolute top-full left-0 right-0 bg-white border border-gray-300 rounded-b-xl shadow-lg z-10 max-h-60 overflow-y-auto"}>
           {suggestions.map((suggestion, index) => (
             <div
               key={suggestion.id || suggestion.text}
-              className="px-3 py-2 hover:bg-gray-100 cursor-pointer"
+              className={dark ? "px-3 py-2 hover:bg-white/10 cursor-pointer text-white" : "px-3 py-2 hover:bg-gray-100 cursor-pointer"}
               onClick={() => handleSelect(suggestion)}
             >
               {suggestion.text}

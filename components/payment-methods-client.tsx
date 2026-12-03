@@ -122,10 +122,10 @@ function CardForm({ onSuccess, onCancel }: { onSuccess: () => void; onCancel: ()
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
       <div className="space-y-2">
-        <label className="block text-sm font-medium text-gray-700">
+        <label className="block text-sm font-medium text-slate-700">
           {t('account.paymentMethods.cardInformation')}
         </label>
-        <div className="p-3 border border-gray-300 rounded-lg bg-white">
+        <div className="p-3 border border-slate-200 rounded-lg bg-white">
           <CardElement options={cardElementOptions} />
         </div>
       </div>
@@ -140,7 +140,7 @@ function CardForm({ onSuccess, onCancel }: { onSuccess: () => void; onCancel: ()
         <button
           type="button"
           onClick={onCancel}
-          className="flex-1 px-4 py-2 border border-gray-300 rounded-lg text-gray-700 hover:bg-gray-50"
+          className="flex-1 px-4 py-2 border border-slate-300 rounded-lg text-slate-600 hover:bg-slate-50"
           disabled={loading}
         >
           {t('account.paymentMethods.cancel')}
@@ -148,7 +148,7 @@ function CardForm({ onSuccess, onCancel }: { onSuccess: () => void; onCancel: ()
         <button
           type="submit"
           disabled={!stripe || loading}
-          className="flex-1 px-4 py-2 bg-black text-white rounded-lg hover:bg-gray-800 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="flex-1 px-4 py-2 bg-amber-400 text-slate-950 rounded-lg hover:bg-amber-300 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {loading ? t('account.paymentMethods.addingCard') : t('account.paymentMethods.addCard')}
         </button>
@@ -276,10 +276,10 @@ export default function PaymentMethodsClient() {
 
   if (loading) {
     return (
-      <section className="grid gap-4 bg-white border rounded-2xl p-6">
+      <section className="grid gap-4 bg-white border border-slate-200 rounded-2xl p-6">
         <h2 className="text-xl font-semibold">Payment Methods</h2>
         <div className="flex items-center justify-center py-8">
-          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900"></div>
+          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-amber-400"></div>
         </div>
       </section>
     );
@@ -287,12 +287,12 @@ export default function PaymentMethodsClient() {
 
   return (
     <>
-      <section className="grid gap-4 bg-white border rounded-2xl p-6">
+      <section className="grid gap-4 bg-white border border-slate-200 rounded-2xl p-6">
         <div className="flex items-center justify-between">
           <h2 className="text-xl font-semibold">{t('account.paymentMethods.title')}</h2>
           <button
             onClick={handleAddCard}
-            className="px-4 py-2 bg-black text-white rounded-xl hover:bg-gray-800"
+            className="px-4 py-2 bg-amber-400 text-slate-950 rounded-xl hover:bg-amber-300"
           >
             {t('account.paymentMethods.addCard')}
           </button>
@@ -312,26 +312,26 @@ export default function PaymentMethodsClient() {
 
         <div className="space-y-3">
           {paymentMethods.length === 0 ? (
-            <div className="text-center py-8 text-gray-500">
+            <div className="text-center py-8 text-slate-600">
               <div className="text-4xl mb-2">💳</div>
               <p>{t('account.paymentMethods.noPaymentMethods')}</p>
               <p className="text-sm">{t('account.paymentMethods.addCardToEnablePayments')}</p>
             </div>
           ) : (
             paymentMethods.map((method) => (
-              <div key={method.id} className="flex items-center justify-between p-4 border rounded-xl">
+              <div key={method.id} className="flex items-center justify-between p-4 border border-slate-200 rounded-xl">
                 <div className="flex items-center gap-3">
                   <div className="text-2xl">💳</div>
                   <div>
-                    <div className="font-medium">
+                    <div className="font-medium text-slate-900">
                       •••• •••• •••• {method.last4}
                       {method.isDefault && (
-                        <span className="ml-2 px-2 py-1 bg-green-100 text-green-800 text-xs rounded-full">
+                        <span className="ml-2 px-2 py-1 bg-emerald-100 text-emerald-700 text-xs rounded-full">
                           {t('account.paymentMethods.default')}
                         </span>
                       )}
                     </div>
-                    <div className="text-sm text-gray-600">
+                    <div className="text-sm text-slate-600">
                       {t('account.paymentMethods.expires').replace('{month}', method.expiryMonth?.toString().padStart(2, '0') || '').replace('{year}', method.expiryYear?.toString() || '')}
                     </div>
                   </div>
@@ -341,7 +341,7 @@ export default function PaymentMethodsClient() {
                   {!method.isDefault && (
                     <button
                       onClick={() => handleSetDefault(method.id)}
-                      className="px-3 py-1 text-sm border rounded-lg hover:bg-gray-50"
+                      className="px-3 py-1 text-sm border border-slate-300 rounded-lg hover:bg-slate-50"
                     >
                       {t('account.paymentMethods.setDefault')}
                     </button>
@@ -370,7 +370,7 @@ export default function PaymentMethodsClient() {
       {showAddCard && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-2xl p-6 w-full max-w-md">
-            <h3 className="text-xl font-semibold mb-4">{t('account.paymentMethods.addPaymentMethod')}</h3>
+            <h3 className="text-xl font-semibold text-slate-900 mb-4">{t('account.paymentMethods.addPaymentMethod')}</h3>
             <Elements stripe={stripePromise}>
               <CardForm onSuccess={handleCardAdded} onCancel={handleCancelAdd} />
             </Elements>
