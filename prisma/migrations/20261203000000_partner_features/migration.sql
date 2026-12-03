@@ -1,6 +1,6 @@
 -- Partner features: requests, notifications, payouts
 
-CREATE TABLE `partnerrequest` (
+CREATE TABLE `PartnerRequest` (
   `id` INT NOT NULL AUTO_INCREMENT,
   `partnerId` INT NOT NULL,
   `companyName` VARCHAR(191) NOT NULL,
@@ -14,14 +14,14 @@ CREATE TABLE `partnerrequest` (
   `createdAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   `updatedAt` DATETIME(3) NOT NULL,
   PRIMARY KEY (`id`),
-  CONSTRAINT `partnerrequest_partnerId_fkey` FOREIGN KEY (`partnerId`) REFERENCES `partnercompany`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
-  INDEX `partnerrequest_partnerId_idx` (`partnerId`),
-  INDEX `partnerrequest_status_idx` (`status`),
-  INDEX `partnerrequest_companyName_idx` (`companyName`),
-  INDEX `partnerrequest_createdAt_idx` (`createdAt`)
+  CONSTRAINT `PartnerRequest_partnerId_fkey` FOREIGN KEY (`partnerId`) REFERENCES `PartnerCompany`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
+  INDEX `PartnerRequest_partnerId_idx` (`partnerId`),
+  INDEX `PartnerRequest_status_idx` (`status`),
+  INDEX `PartnerRequest_companyName_idx` (`companyName`),
+  INDEX `PartnerRequest_createdAt_idx` (`createdAt`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `companynotification` (
+CREATE TABLE `CompanyNotification` (
   `id` INT NOT NULL AUTO_INCREMENT,
   `partnerId` INT NOT NULL,
   `title` VARCHAR(191) NOT NULL,
@@ -29,12 +29,12 @@ CREATE TABLE `companynotification` (
   `isRead` BOOLEAN NOT NULL DEFAULT false,
   `createdAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`id`),
-  CONSTRAINT `companynotification_partnerId_fkey` FOREIGN KEY (`partnerId`) REFERENCES `partnercompany`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
-  INDEX `companynotification_partnerId_idx` (`partnerId`),
-  INDEX `companynotification_partnerId_isRead_idx` (`partnerId`, `isRead`)
+  CONSTRAINT `CompanyNotification_partnerId_fkey` FOREIGN KEY (`partnerId`) REFERENCES `PartnerCompany`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
+  INDEX `CompanyNotification_partnerId_idx` (`partnerId`),
+  INDEX `CompanyNotification_partnerId_isRead_idx` (`partnerId`, `isRead`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `partnerpayout` (
+CREATE TABLE `PartnerPayout` (
   `id` INT NOT NULL AUTO_INCREMENT,
   `partnerId` INT NOT NULL,
   `period` VARCHAR(191) NOT NULL,
@@ -48,8 +48,8 @@ CREATE TABLE `partnerpayout` (
   `createdAt` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   `updatedAt` DATETIME(3) NOT NULL,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `partnerpayout_partnerId_period_key` (`partnerId`, `period`),
-  CONSTRAINT `partnerpayout_partnerId_fkey` FOREIGN KEY (`partnerId`) REFERENCES `partnercompany`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
-  INDEX `partnerpayout_partnerId_idx` (`partnerId`),
-  INDEX `partnerpayout_period_idx` (`period`)
+  UNIQUE KEY `PartnerPayout_partnerId_period_key` (`partnerId`, `period`),
+  CONSTRAINT `PartnerPayout_partnerId_fkey` FOREIGN KEY (`partnerId`) REFERENCES `PartnerCompany`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE,
+  INDEX `PartnerPayout_partnerId_idx` (`partnerId`),
+  INDEX `PartnerPayout_period_idx` (`period`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
