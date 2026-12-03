@@ -99,6 +99,8 @@ export default function AdminSidebar({ role }: { role: AppRole }) {
           <PermissionLink role={role} permission="partners.read" href={getAdminPath('/partners/companies')} icon={<Building size={18} />} label="Companies" />
           <PermissionLink role={role} permission="drivers.read" href={getAdminPath('/partners/drivers')} icon={<Users size={18} />} label="Drivers" />
           <PermissionLink role={role} permission="partners.read" href={getAdminPath('/partners/vehicles')} icon={<Car size={18} />} label="Vehicles" />
+          <PermissionLink role={role} permission="partners.read" href={getAdminPath('/partners/requests')} icon={<ClipboardList size={18} />} label="Requests" />
+          <PermissionLink role={role} permission="partners.manage" href={getAdminPath('/partners/payouts')} icon={<CreditCard size={18} />} label="Payouts" />
         </div>
 
         <button

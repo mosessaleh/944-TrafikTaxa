@@ -669,6 +669,9 @@ model PartnerCompany {
 
   drivers  comDriver[]
   vehicles comVehicles[]
+  requests PartnerRequest[]
+  notifications CompanyNotification[]
+  payouts  PartnerPayout[]
 
   @@index([comStatus])
   @@index([contractSigned])
@@ -863,4 +866,73 @@ model SpecialPricing {
   updatedAt DateTime @updatedAt
 
   @@index([date])
+}
+
+// =====================
+// Partner company requests (طلبات الشركات إلى الإدارة)
+// =====================
+
+model PartnerRequest {
+  id          Int      @id @default(autoincrement())
+  partnerId   Int
+  companyName String
+  type        String
+  subject     String
+  message     String   @db.Text
+  status      String   @default("PENDING") // PENDING | COMPLETED | REJECTED
+  adminNote   String?  @db.Text
+  processedBy Int?
+  processedAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  partner PartnerCompany @relation(fields: [partnerId], references: [id])
+
+  @@index([partnerId])
+  @@index([status])
+  @@index([companyName])
+  @@index([createdAt])
+}
+
+// =====================
+// Company notifications (إشعارات الشركات)
+// =====================
+
+model CompanyNotification {
+  id        Int      @id @default(autoincrement())
+  partnerId Int
+  title     String
+  message   String   @db.Text
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  partner PartnerCompany @relation(fields: [partnerId], references: [id])
+
+  @@index([partnerId])
+  @@index([partnerId, isRead])
+}
+
+// =====================
+// Partner payouts (دفعات مستحقة للشركاء)
+// =====================
+
+model PartnerPayout {
+  id               Int      @id @default(autoincrement())
+  partnerId        Int
+  period           String   // YYYY-MM
+  grossEarnings    Float
+  commissionRate   Float
+  commissionAmount Float
+  netAmount        Float
+  status           String   @default("PAID") // PAID
+  paidAt           DateTime @default(now())
+  paymentRef       String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  partner PartnerCompany @relation(fields: [partnerId], references: [id])
+
+  @@index([partnerId])
+  @@index([period])
+  @@unique([partnerId, period])
 }
