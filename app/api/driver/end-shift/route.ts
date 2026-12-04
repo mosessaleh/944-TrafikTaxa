@@ -94,24 +94,27 @@ export async function POST(request: NextRequest) {
       select: {
         price: true,
         finalPriceOre: true,
+        cashReceivedOre: true,
         distanceKm: true,
         paymentMethod: true
       }
     });
 
+    const earnOf = (ride: any) => {
+      const ore = Number(ride.finalPriceOre);
+      if (Number.isFinite(ore) && ore > 0) return ore / 100;
+      const cashOre = Number(ride.cashReceivedOre);
+      if (Number.isFinite(cashOre) && cashOre > 0) return cashOre / 100;
+      return Number(ride.price) || 0;
+    };
+
     // Calculate total salary from rides — الإيراد الفعلي (السعر النهائي أولاً)
-    const totalSalary = shiftRides.reduce((sum, ride) => {
-      const ore = Number((ride as any).finalPriceOre);
-      return sum + (Number.isFinite(ore) && ore > 0 ? ore / 100 : ride.price);
-    }, 0);
+    const totalSalary = shiftRides.reduce((sum, ride) => sum + earnOf(ride), 0);
 
     // الكاش المستلم في السيارة (رحلات كاش/عداد)
     const cashAmount = shiftRides
       .filter((ride) => (ride as any).paymentMethod === 'cash' || (ride as any).paymentMethod === 'meter')
-      .reduce((sum, ride) => {
-        const ore = Number((ride as any).finalPriceOre);
-        return sum + (Number.isFinite(ore) && ore > 0 ? ore / 100 : ride.price);
-      }, 0);
+      .reduce((sum, ride) => sum + earnOf(ride), 0);
 
     // عمولة المنصة + صافي المستحق للشريك
     const company = await prisma.partnerCompany.findUnique({

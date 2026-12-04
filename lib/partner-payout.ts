@@ -35,12 +35,14 @@ export async function computePartnerPeriodSettlement(
       status: 'COMPLETED',
       createdAt: { gte: from, lt: to },
     },
-    select: { price: true, finalPriceOre: true, paymentMethod: true },
+    select: { price: true, finalPriceOre: true, cashReceivedOre: true, paymentMethod: true },
   });
 
   const earnOf = (r: any) => {
     const ore = Number(r.finalPriceOre);
     if (Number.isFinite(ore) && ore > 0) return ore / 100;
+    const cashOre = Number(r.cashReceivedOre);
+    if (Number.isFinite(cashOre) && cashOre > 0) return cashOre / 100;
     return Number(r.price) || 0;
   };
 
