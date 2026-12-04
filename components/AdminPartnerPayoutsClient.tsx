@@ -20,13 +20,17 @@ export default function AdminPartnerPayoutsClient() {
 
   useEffect(() => { load(); }, [load]);
 
-  const confirm = async (partnerId: number, period: string) => {
-    setProcessingId(partnerId);
+  const confirm = async (p: any) => {
+    const net = Number(p.netAmount).toFixed(2);
+    if (!window.confirm(`Confirm payment of ${net} DKK to ${p.companyName} for ${p.period}?`)) {
+      return;
+    }
+    setProcessingId(p.partnerId);
     try {
       const res = await fetch('/api/admin/partner-payouts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ partnerId, period }),
+        body: JSON.stringify({ partnerId: p.partnerId, period: p.period }),
       });
       const j = await res.json();
       if (j.ok) {
@@ -85,7 +89,7 @@ export default function AdminPartnerPayoutsClient() {
                     <td className="px-4 py-3 text-gray-900 text-right font-semibold">{Number(p.netAmount).toFixed(2)} DKK</td>
                     <td className="px-4 py-3 text-right">
                       <button
-                        onClick={() => confirm(p.partnerId, p.period)}
+                        onClick={() => confirm(p)}
                         disabled={processingId === p.partnerId}
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-green-600 text-white text-sm font-medium hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
