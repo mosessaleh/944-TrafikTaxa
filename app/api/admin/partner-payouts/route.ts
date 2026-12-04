@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requirePermission } from '@/lib/auth';
+import { sendEmail } from '@/lib/email';
+import { generateKreditnotaPdf } from '@/lib/partner-payout-pdf';
 import {
   previousMonthPeriod,
   periodDueDate,
@@ -116,6 +118,24 @@ export async function POST(req: NextRequest) {
       },
     })
     .catch(() => {});
+
+  // توليد Kreditnota PDF وإرسالها للشريك عبر الإيميل (في الخلفية حتى لا يتأخر الرد)
+  if (company.comEmail) {
+    (async () => {
+      try {
+        const settings = await prisma.settings.findFirst();
+        const pdf = await generateKreditnotaPdf(payout, company, settings);
+        await sendEmail(
+          company.comEmail!,
+          `Kreditnota ${period} - ${company.comName}`,
+          `<p>Dear ${company.comName},</p><p>Please find the Kreditnota for period <strong>${period}</strong> attached.</p>`,
+          [{ filename: `Kreditnota-${period}.pdf`, content: pdf, contentType: 'application/pdf' }]
+        );
+      } catch (e: any) {
+        console.error('[admin partner payouts] failed to send Kreditnota PDF:', e?.message);
+      }
+    })();
+  }
 
   return NextResponse.json({ ok: true, payout });
 }
