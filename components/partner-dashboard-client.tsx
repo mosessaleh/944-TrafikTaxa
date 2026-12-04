@@ -1277,6 +1277,9 @@ function PayoutsTab({ t, partner, company }: { t: TranslateFn; partner: any; com
               <div className="text-xs text-amber-700">{t('partner.payouts.willReceive')}</div>
               <div className="text-lg font-bold text-amber-700">{Number(next.netAmount).toFixed(2)} DKK</div>
               <div className="text-xs text-slate-500 mt-1">{t('partner.payouts.due')} {next.dueDate}</div>
+              {Number(next.settlementFee || 0) > 0 && (
+                <div className="text-xs text-orange-600 mt-1">{t('partner.payouts.settlementFee')}: -{Number(next.settlementFee).toFixed(2)} DKK</div>
+              )}
             </div>
           </div>
         ) : (

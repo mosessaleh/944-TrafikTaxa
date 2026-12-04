@@ -83,6 +83,7 @@ export async function generateKreditnotaPdf(
     <tr><td>${esc(t('partner.payouts.grossEarnings'))}</td><td>${esc(Number(payout.grossEarnings).toFixed(2))} DKK</td></tr>
     <tr><td>${esc(t('partner.payouts.cashCollected'))}</td><td>-${esc(Number(payout.cashEarnings || 0).toFixed(2))} DKK</td></tr>
     <tr><td>${esc(t('partner.payouts.commission'))} (${esc(Number(payout.commissionRate).toFixed(0))}%)</td><td>-${esc(Number(payout.commissionAmount).toFixed(2))} DKK</td></tr>
+    ${Number(payout.settlementFee || 0) > 0 ? `<tr><td>${esc(t('partner.payouts.settlementFee'))}</td><td>-${esc(Number(payout.settlementFee).toFixed(2))} DKK</td></tr>` : ''}
     <tr class="net"><td>${esc(t('partner.payouts.pdfNet'))}</td><td>${esc(netAmount)} DKK</td></tr>
   </table>
   <div class="footer">

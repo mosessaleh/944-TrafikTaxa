@@ -821,12 +821,15 @@ model driversvagt {
   cashAmount        Decimal @db.Decimal(10, 2) @default(0) // الكاش المستلم في السيارة
   commissionAmount  Decimal @db.Decimal(10, 2) @default(0) // عمولة المنصة
   netAmount         Decimal @db.Decimal(10, 2) @default(0) // المستحق للشريك
+  payoutId          Int? // الدفعة التي سُوِّيت ضمنها هذه الوردية
   shiftWarningSentAt DateTime? // When the 11-hour warning was sent
 
   driver comDriver @relation(fields: [drId], references: [id])
+  payout PartnerPayout? @relation(fields: [payoutId], references: [id])
 
   @@index([drId])
   @@index([date])
+  @@index([payoutId])
 }
 
 model WhatsAppMessage {
@@ -931,6 +934,8 @@ model PartnerPayout {
   commissionRate   Float
   commissionAmount Float
   netAmount        Float
+  settlementType   String   @default("REGULAR") // REGULAR | EARLY
+  settlementFee    Float    @default(0) // رسوم التسوية المبكرة (1800)
   status           String   @default("PAID") // PAID
   paidAt           DateTime @default(now())
   paymentRef       String?
@@ -938,8 +943,8 @@ model PartnerPayout {
   updatedAt        DateTime @updatedAt
 
   partner PartnerCompany @relation(fields: [partnerId], references: [id])
+  shifts  driversvagt[]
 
   @@index([partnerId])
   @@index([period])
-  @@unique([partnerId, period])
 }

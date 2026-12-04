@@ -22,7 +22,12 @@ export default function AdminPartnerPayoutsClient() {
 
   const confirm = async (p: any) => {
     const net = Number(p.netAmount).toFixed(2);
-    if (!window.confirm(`Confirm payment of ${net} DKK to ${p.companyName} for ${p.period}?`)) {
+    const fee = Number(p.settlementFee || 0);
+    let msg = `Confirm payment of ${net} DKK to ${p.companyName} for ${p.period}?`;
+    if (p.settlementType === 'EARLY') {
+      msg = `EARLY SETTLEMENT for ${p.companyName} (${p.period}).\n\nA fee of ${fee.toFixed(2)} DKK will be charged.\nNet amount to pay: ${net} DKK.\n\nDo you want to continue?`;
+    }
+    if (!window.confirm(msg)) {
       return;
     }
     setProcessingId(p.partnerId);
@@ -30,7 +35,7 @@ export default function AdminPartnerPayoutsClient() {
       const res = await fetch('/api/admin/partner-payouts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ partnerId: p.partnerId, period: p.period }),
+        body: JSON.stringify({ partnerId: p.partnerId, period: p.period, settlementType: p.settlementType }),
       });
       const j = await res.json();
       if (j.ok) {
@@ -73,8 +78,9 @@ export default function AdminPartnerPayoutsClient() {
                 <tr>
                   <th className="px-4 py-3 font-medium">Company</th>
                   <th className="px-4 py-3 font-medium">Period</th>
+                  <th className="px-4 py-3 font-medium">Type</th>
                   <th className="px-4 py-3 font-medium text-right">Gross</th>
-                  <th className="px-4 py-3 font-medium text-right">Commission</th>
+                  <th className="px-4 py-3 font-medium text-right">Fee</th>
                   <th className="px-4 py-3 font-medium text-right">Net</th>
                   <th className="px-4 py-3 font-medium text-right">Action</th>
                 </tr>
@@ -84,8 +90,13 @@ export default function AdminPartnerPayoutsClient() {
                   <tr key={p.partnerId}>
                     <td className="px-4 py-3 font-medium text-gray-900">{p.companyName}</td>
                     <td className="px-4 py-3 text-gray-600">{p.period}</td>
+                    <td className="px-4 py-3">
+                      <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${p.settlementType === 'EARLY' ? 'bg-orange-100 text-orange-700' : 'bg-blue-100 text-blue-700'}`}>
+                        {p.settlementType === 'EARLY' ? 'Early' : 'Regular'}
+                      </span>
+                    </td>
                     <td className="px-4 py-3 text-gray-900 text-right">{Number(p.grossEarnings).toFixed(2)} DKK</td>
-                    <td className="px-4 py-3 text-gray-600 text-right">-{Number(p.commissionAmount).toFixed(2)} DKK ({Number(p.commissionRate).toFixed(0)}%)</td>
+                    <td className="px-4 py-3 text-gray-600 text-right">{Number(p.settlementFee || 0) > 0 ? `-${Number(p.settlementFee).toFixed(2)} DKK` : '—'}</td>
                     <td className="px-4 py-3 text-gray-900 text-right font-semibold">{Number(p.netAmount).toFixed(2)} DKK</td>
                     <td className="px-4 py-3 text-right">
                       <button

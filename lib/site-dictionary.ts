@@ -277,6 +277,8 @@ const en: Nested = {
       pdfKreditnota: 'Credit note no.',
       pdfToday: 'Issued',
       pdfPartner: 'To',
+      settlementFee: 'Settlement fee',
+      earlySettlement: 'Early settlement',
     },
     notifications: {
       title: 'Notifications',
@@ -588,6 +590,8 @@ const dk: Nested = {
       pdfKreditnota: 'Kreditnota nr.',
       pdfToday: 'Udstedt',
       pdfPartner: 'Til',
+      settlementFee: 'Ekspeditionsgebyr',
+      earlySettlement: 'Tidlig afregning',
     },
     notifications: {
       title: 'Notifikationer',

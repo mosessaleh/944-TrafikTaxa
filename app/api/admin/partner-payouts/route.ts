@@ -5,8 +5,11 @@ import { sendEmail } from '@/lib/email';
 import { generateKreditnotaPdf } from '@/lib/partner-payout-pdf';
 import {
   previousMonthPeriod,
+  currentMonthPeriod,
   periodDueDate,
-  computePartnerPeriodSettlement,
+  computeUnsettledSettlement,
+  EARLY_SETTLEMENT_FEE,
+  EARLY_SETTLEMENT_MIN_INCOME,
 } from '@/lib/partner-payout';
 
 export async function GET() {
@@ -16,7 +19,9 @@ export async function GET() {
     return NextResponse.json({ ok: false, error: 'Forbidden' }, { status: e?.status || 403 });
   }
 
-  const period = previousMonthPeriod();
+  const prevPeriod = previousMonthPeriod();
+  const curPeriod = currentMonthPeriod();
+
   const companies = await prisma.partnerCompany.findMany({
     where: { comStatus: true },
     select: { id: true, comName: true, commissionRate: true },
@@ -25,27 +30,48 @@ export async function GET() {
 
   const pending = [];
   for (const c of companies) {
-    const existing = await prisma.partnerPayout.findUnique({
-      where: { partnerId_period: { partnerId: c.id, period } },
-    });
-    if (existing) continue;
-
     const rate = Number(c.commissionRate || 0);
-    const s = await computePartnerPeriodSettlement(c.id, period, rate);
-    if (s.net <= 0) continue; // تُعرض فقط الشركات التي لها مبلغ مستحق فعلي
 
-    pending.push({
-      partnerId: c.id,
-      companyName: c.comName,
-      period,
-      dueDate: periodDueDate(period),
-      grossEarnings: s.gross,
-      cashEarnings: s.cash,
-      commissionRate: rate,
-      commissionAmount: s.commission,
-      netAmount: s.net,
-      rideCount: s.rideCount,
-    });
+    // 1) الدفعة الاعتيادية للشهر السابق (إن وُجدت ورديات لم تُسوَّ)
+    const regular = await computeUnsettledSettlement(c.id, prevPeriod, rate);
+    if (regular.gross > 0) {
+      pending.push({
+        partnerId: c.id,
+        companyName: c.comName,
+        period: prevPeriod,
+        settlementType: 'REGULAR',
+        settlementFee: 0,
+        dueDate: periodDueDate(prevPeriod),
+        grossEarnings: regular.gross,
+        cashEarnings: regular.cash,
+        commissionRate: rate,
+        commissionAmount: regular.commission,
+        netAmount: regular.net,
+        shiftCount: regular.shiftCount,
+        shiftIds: regular.shiftIds,
+      });
+      continue;
+    }
+
+    // 2) تسوية مبكرة للشهر الحالي (فقط إذا دخل الشركة > 10000)
+    const early = await computeUnsettledSettlement(c.id, curPeriod, rate);
+    if (early.gross > EARLY_SETTLEMENT_MIN_INCOME) {
+      pending.push({
+        partnerId: c.id,
+        companyName: c.comName,
+        period: curPeriod,
+        settlementType: 'EARLY',
+        settlementFee: EARLY_SETTLEMENT_FEE,
+        dueDate: periodDueDate(curPeriod),
+        grossEarnings: early.gross,
+        cashEarnings: early.cash,
+        commissionRate: rate,
+        commissionAmount: early.commission,
+        netAmount: Math.round((early.net - EARLY_SETTLEMENT_FEE) * 100) / 100,
+        shiftCount: early.shiftCount,
+        shiftIds: early.shiftIds,
+      });
+    }
   }
 
   const history = await prisma.partnerPayout.findMany({
@@ -67,11 +93,12 @@ export async function POST(req: NextRequest) {
 
   const body = await req.json().catch(() => null);
   const partnerId = Number(body?.partnerId);
-  const period = String(body?.period || previousMonthPeriod());
+  const period = String(body?.period || '');
+  const settlementType = body?.settlementType === 'EARLY' ? 'EARLY' : 'REGULAR';
   const paymentRef = String(body?.paymentRef || '').trim() || null;
 
-  if (!partnerId) {
-    return NextResponse.json({ ok: false, error: 'Invalid partner' }, { status: 400 });
+  if (!partnerId || !period) {
+    return NextResponse.json({ ok: false, error: 'Invalid input' }, { status: 400 });
   }
 
   const company = await prisma.partnerCompany.findUnique({ where: { id: partnerId } });
@@ -80,32 +107,46 @@ export async function POST(req: NextRequest) {
   }
 
   const rate = Number(company.commissionRate || 0);
-  const s = await computePartnerPeriodSettlement(partnerId, period, rate);
+  const s = await computeUnsettledSettlement(partnerId, period, rate);
 
-  const payout = await prisma.partnerPayout.upsert({
-    where: { partnerId_period: { partnerId, period } },
-    update: {
-      grossEarnings: s.gross,
-      cashEarnings: s.cash,
-      commissionRate: rate,
-      commissionAmount: s.commission,
-      netAmount: s.net,
-      status: 'PAID',
-      paidAt: new Date(),
-      paymentRef: paymentRef || undefined,
-    },
-    create: {
+  if (s.gross <= 0) {
+    return NextResponse.json({ ok: false, error: 'No unsettled shifts for this period' }, { status: 400 });
+  }
+
+  let settlementFee = 0;
+  if (settlementType === 'EARLY') {
+    if (s.gross <= EARLY_SETTLEMENT_MIN_INCOME) {
+      return NextResponse.json(
+        { ok: false, error: `Early settlement requires income above ${EARLY_SETTLEMENT_MIN_INCOME} DKK` },
+        { status: 400 }
+      );
+    }
+    settlementFee = EARLY_SETTLEMENT_FEE;
+  }
+
+  const netAmount = s.net - settlementFee;
+
+  const payout = await prisma.partnerPayout.create({
+    data: {
       partnerId,
       period,
       grossEarnings: s.gross,
       cashEarnings: s.cash,
       commissionRate: rate,
       commissionAmount: s.commission,
-      netAmount: s.net,
+      netAmount,
+      settlementType,
+      settlementFee,
       status: 'PAID',
       paidAt: new Date(),
       paymentRef,
     },
+  });
+
+  // تمييز الورديات المغطاة بهذه التسوية حتى لا تُحسب مرة أخرى
+  await prisma.driversvagt.updateMany({
+    where: { id: { in: s.shiftIds } },
+    data: { payoutId: payout.id },
   });
 
   // إشعار داخلي للشركة
@@ -114,12 +155,12 @@ export async function POST(req: NextRequest) {
       data: {
         partnerId,
         title: `Payout for ${period} confirmed`,
-        message: `Your payout of ${s.net.toFixed(2)} DKK for ${period} has been confirmed.`,
+        message: `Your payout of ${netAmount.toFixed(2)} DKK for ${period} has been confirmed.`,
       },
     })
     .catch(() => {});
 
-  // توليد Kreditnota PDF وإرسالها للشريك عبر الإيميل (في الخلفية حتى لا يتأخر الرد)
+  // توليد Kreditnota PDF وإرسالها للشريك (في الخلفية)
   if (company.comEmail) {
     (async () => {
       try {

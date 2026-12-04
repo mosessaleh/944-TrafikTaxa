@@ -3,8 +3,11 @@ import { prisma } from '@/lib/db';
 import { getUserFromCookie } from '@/lib/auth';
 import {
   previousMonthPeriod,
+  currentMonthPeriod,
   periodDueDate,
-  computePartnerPeriodSettlement,
+  computeUnsettledSettlement,
+  EARLY_SETTLEMENT_FEE,
+  EARLY_SETTLEMENT_MIN_INCOME,
 } from '@/lib/partner-payout';
 
 export async function GET() {
@@ -13,31 +16,41 @@ export async function GET() {
     return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
   }
 
-  const period = previousMonthPeriod();
-  const existing = await prisma.partnerPayout.findUnique({
-    where: { partnerId_period: { partnerId: user.id, period } },
-  });
+  const rate = Number((user as any).commissionRate || 0);
+  const prevPeriod = previousMonthPeriod();
+  const curPeriod = currentMonthPeriod();
+
+  const [regular, early] = await Promise.all([
+    computeUnsettledSettlement(user.id, prevPeriod, rate),
+    computeUnsettledSettlement(user.id, curPeriod, rate),
+  ]);
 
   let nextPayout: any = null;
-  if (existing) {
-    if (existing.status === 'PENDING') {
-      nextPayout = {
-        ...existing,
-        dueDate: periodDueDate(period),
-      };
-    }
-  } else {
-    const rate = Number((user as any).commissionRate || 0);
-    const s = await computePartnerPeriodSettlement(user.id, period, rate);
+  if (regular.gross > 0) {
     nextPayout = {
-      period,
-      dueDate: periodDueDate(period),
-      grossEarnings: s.gross,
-      cashEarnings: s.cash,
+      period: prevPeriod,
+      dueDate: periodDueDate(prevPeriod),
+      settlementType: 'REGULAR',
+      settlementFee: 0,
+      grossEarnings: regular.gross,
+      cashEarnings: regular.cash,
       commissionRate: rate,
-      commissionAmount: s.commission,
-      netAmount: s.net,
-      rideCount: s.rideCount,
+      commissionAmount: regular.commission,
+      netAmount: regular.net,
+      rideCount: regular.shiftCount,
+    };
+  } else if (early.gross > EARLY_SETTLEMENT_MIN_INCOME) {
+    nextPayout = {
+      period: curPeriod,
+      dueDate: periodDueDate(curPeriod),
+      settlementType: 'EARLY',
+      settlementFee: EARLY_SETTLEMENT_FEE,
+      grossEarnings: early.gross,
+      cashEarnings: early.cash,
+      commissionRate: rate,
+      commissionAmount: early.commission,
+      netAmount: Math.round((early.net - EARLY_SETTLEMENT_FEE) * 100) / 100,
+      rideCount: early.shiftCount,
     };
   }
 
