@@ -53,21 +53,22 @@ export async function GET() {
       continue;
     }
 
-    // 2) تسوية مبكرة للشهر الحالي (فقط إذا دخل الشركة > 10000)
+    // 2) تسوية مبكرة للشهر الحالي (تُعرض دائماً؛ شرط الـ 10000 يُفرض عند النقر)
     const early = await computeUnsettledSettlement(c.id, curPeriod, rate);
-    if (early.gross > EARLY_SETTLEMENT_MIN_INCOME) {
+    if (early.gross > 0) {
+      const fee = early.gross > EARLY_SETTLEMENT_MIN_INCOME ? EARLY_SETTLEMENT_FEE : 0;
       pending.push({
         partnerId: c.id,
         companyName: c.comName,
         period: curPeriod,
         settlementType: 'EARLY',
-        settlementFee: EARLY_SETTLEMENT_FEE,
+        settlementFee: fee,
         dueDate: periodDueDate(curPeriod),
         grossEarnings: early.gross,
         cashEarnings: early.cash,
         commissionRate: rate,
         commissionAmount: early.commission,
-        netAmount: Math.round((early.net - EARLY_SETTLEMENT_FEE) * 100) / 100,
+        netAmount: Math.round((early.net - fee) * 100) / 100,
         shiftCount: early.shiftCount,
         shiftIds: early.shiftIds,
       });

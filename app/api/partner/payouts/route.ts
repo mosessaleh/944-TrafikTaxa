@@ -39,17 +39,18 @@ export async function GET() {
       netAmount: regular.net,
       rideCount: regular.shiftCount,
     };
-  } else if (early.gross > EARLY_SETTLEMENT_MIN_INCOME) {
+  } else if (early.gross > 0) {
+    const fee = early.gross > EARLY_SETTLEMENT_MIN_INCOME ? EARLY_SETTLEMENT_FEE : 0;
     nextPayout = {
       period: curPeriod,
       dueDate: periodDueDate(curPeriod),
       settlementType: 'EARLY',
-      settlementFee: EARLY_SETTLEMENT_FEE,
+      settlementFee: fee,
       grossEarnings: early.gross,
       cashEarnings: early.cash,
       commissionRate: rate,
       commissionAmount: early.commission,
-      netAmount: Math.round((early.net - EARLY_SETTLEMENT_FEE) * 100) / 100,
+      netAmount: Math.round((early.net - fee) * 100) / 100,
       rideCount: early.shiftCount,
     };
   }
