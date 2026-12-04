@@ -35,7 +35,7 @@ export async function computePartnerPeriodSettlement(
       status: 'COMPLETED',
       createdAt: { gte: from, lt: to },
     },
-    select: { price: true, finalPriceOre: true },
+    select: { price: true, finalPriceOre: true, paymentMethod: true },
   });
 
   const earnOf = (r: any) => {
@@ -45,12 +45,17 @@ export async function computePartnerPeriodSettlement(
   };
 
   const gross = rides.reduce((s, r) => s + earnOf(r), 0);
+  const cash = rides
+    .filter((r) => r.paymentMethod === 'cash' || r.paymentMethod === 'meter')
+    .reduce((s, r) => s + earnOf(r), 0);
   const commission = gross * (commissionRate / 100);
 
   return {
     rideCount: rides.length,
     gross: Math.round(gross * 100) / 100,
+    cash: Math.round(cash * 100) / 100,
     commission: Math.round(commission * 100) / 100,
-    net: Math.round((gross - commission) * 100) / 100,
+    // العمولة على كل الرحلات، وخصم مبالغ الكاش/العداد التي استلمها السائق مباشرة
+    net: Math.round((gross - commission - cash) * 100) / 100,
   };
 }

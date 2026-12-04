@@ -33,6 +33,7 @@ export async function GET() {
       period,
       dueDate: periodDueDate(period),
       grossEarnings: s.gross,
+      cashEarnings: s.cash,
       commissionRate: rate,
       commissionAmount: s.commission,
       netAmount: s.net,

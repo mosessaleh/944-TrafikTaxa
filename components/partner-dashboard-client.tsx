@@ -34,7 +34,7 @@ const STATUS_BADGE: Record<string, { labelKey: string; cls: string }> = {
   REJECTED: { labelKey: 'partner.requests.rejected', cls: 'bg-red-100 text-red-800' },
 };
 
-export default function PartnerDashboardClient({ partner }: { partner: any }) {
+export default function PartnerDashboardClient({ partner, company }: { partner: any; company: any }) {
   const [tab, setTab] = useState<Tab>('overview');
   const [lang, setLang] = useState<SiteLang>('dk');
 
@@ -74,7 +74,7 @@ export default function PartnerDashboardClient({ partner }: { partner: any }) {
             {tab === 'shifts' && <ShiftsTab t={t} />}
             {tab === 'reports' && <ReportsTab t={t} commissionRate={partner.commissionRate} />}
             {tab === 'requests' && <RequestsTab t={t} />}
-            {tab === 'payouts' && <PayoutsTab t={t} partner={partner} />}
+            {tab === 'payouts' && <PayoutsTab t={t} partner={partner} company={company} />}
             {tab === 'notifications' && <NotificationsTab t={t} />}
             {tab === 'profile' && <ProfileTab t={t} partner={partner} />}
           </div>
@@ -1108,33 +1108,120 @@ function PeriodFilter({
 }
 
 /* ===================== Payouts ===================== */
-async function downloadPayoutPDF(payout: any, companyName: string, t: TranslateFn) {
+async function downloadPayoutPDF(payout: any, partner: any, company: any, t: TranslateFn) {
   const { jsPDF } = await import('jspdf');
   const autoTable = (await import('jspdf-autotable')).default;
 
   const doc = new jsPDF();
-  doc.setFontSize(18);
-  doc.text(t('partner.payouts.pdfTitle'), 14, 20);
-  doc.setFontSize(11);
-  doc.text(companyName, 14, 28);
 
+  // شعار الشركة
+  let logoData: string | null = null;
+  try {
+    const res = await fetch('/logo944Taxi.png');
+    const blob = await res.blob();
+    logoData = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    logoData = null;
+  }
+
+  const companyName = company?.brandName || '944 Taxi';
+  const companyStreet = company?.addressStreet || '';
+  const companyCity = [company?.addressPostalCode, company?.addressCity].filter(Boolean).join(' ');
+  const companyCvr = company?.companyCvr || '';
+  const companyPhone = company?.contactPhone || '';
+  const companyEmail = company?.contactEmail || '';
+
+  const partnerName = partner?.comName || '';
+  const partnerAddress = partner?.comAddress || '';
+  const partnerCvr = partner?.cvr || '';
+
+  const kreditnota = `KN-${payout.period}`;
+  const today = new Date().toLocaleDateString();
+  const payDate = payout.dueDate || new Date(payout.paidAt).toLocaleDateString();
+  const netAmount = Number(payout.netAmount).toFixed(2);
+
+  // ===== Header =====
+  // Left: company info
+  doc.setFontSize(11);
+  doc.setTextColor(20, 20, 20);
+  doc.text(companyName, 14, 20);
+  doc.setFontSize(8.5);
+  doc.setTextColor(90, 90, 90);
+  let y = 26;
+  if (companyStreet) { doc.text(companyStreet, 14, y); y += 4.2; }
+  if (companyCity) { doc.text(companyCity, 14, y); y += 4.2; }
+  if (companyCvr) { doc.text(`CVR: ${companyCvr}`, 14, y); y += 4.2; }
+
+  // Right: logo
+  if (logoData) {
+    try { doc.addImage(logoData, 'PNG', 150, 14, 46, 18); } catch { /* ignore */ }
+  }
+
+  // Right: Kreditnota block
+  doc.setFontSize(12);
+  doc.setTextColor(20, 20, 20);
+  doc.text(t('partner.payouts.pdfTitle'), 150, 46);
+  doc.setFontSize(8.5);
+  doc.setTextColor(90, 90, 90);
+  doc.text(`${t('partner.payouts.pdfKreditnota')}: ${kreditnota}`, 150, 52);
+  doc.text(`${t('partner.payouts.pdfToday')}: ${today}`, 150, 56.5);
+  doc.text(`${t('partner.payouts.pdfDate')}: ${payDate}`, 150, 61);
+
+  // Total due (top right)
+  doc.setFontSize(14);
+  doc.setTextColor(20, 20, 20);
+  doc.text(`${netAmount} DKK`, 150, 71);
+
+  // Divider
+  doc.setDrawColor(210);
+  doc.line(14, 78, 196, 78);
+
+  // ===== Partner info =====
+  doc.setFontSize(11);
+  doc.setTextColor(20, 20, 20);
+  doc.text(t('partner.payouts.pdfPartner'), 14, 88);
+  doc.setFontSize(9);
+  doc.setTextColor(60, 60, 60);
+  doc.text(partnerName, 14, 94);
+  let py = 98.5;
+  if (partnerAddress) { doc.text(partnerAddress, 14, py); py += 4.5; }
+  if (partnerCvr) { doc.text(`CVR: ${partnerCvr}`, 14, py); py += 4.5; }
+
+  // ===== Table =====
   autoTable(doc, {
-    startY: 36,
+    startY: py + 6,
     head: [[t('partner.payouts.pdfDesc'), t('partner.payouts.pdfAmount')]],
     body: [
-      [t('partner.payouts.period'), payout.period],
       [t('partner.payouts.grossEarnings'), `${Number(payout.grossEarnings).toFixed(2)} DKK`],
+      [t('partner.payouts.cashCollected'), `-${Number(payout.cashEarnings || 0).toFixed(2)} DKK`],
       [`${t('partner.payouts.commission')} (${Number(payout.commissionRate).toFixed(0)}%)`, `-${Number(payout.commissionAmount).toFixed(2)} DKK`],
-      [t('partner.payouts.pdfNet'), `${Number(payout.netAmount).toFixed(2)} DKK`],
-      [t('partner.payouts.pdfDate'), payout.dueDate || new Date(payout.paidAt).toLocaleDateString()],
+      [t('partner.payouts.pdfNet'), `${netAmount} DKK`],
     ],
+    headStyles: { fillColor: [30, 30, 30], textColor: 255 },
     theme: 'striped',
   });
 
-  doc.save(`payout-${payout.period}.pdf`);
+  // ===== Footer =====
+  const pageH = doc.internal.pageSize.getHeight();
+  const footerY = pageH - 16;
+  doc.setDrawColor(210);
+  doc.line(14, footerY - 4, 196, footerY - 4);
+  doc.setFontSize(8);
+  doc.setTextColor(120, 120, 120);
+  const footerLine1 = `${companyName}${companyStreet ? ' · ' + companyStreet : ''}${companyCity ? ' · ' + companyCity : ''}`;
+  const footerLine2 = [companyCvr ? `CVR: ${companyCvr}` : '', companyPhone, companyEmail].filter(Boolean).join(' · ');
+  doc.text(footerLine1, 14, footerY);
+  doc.text(footerLine2, 14, footerY + 4.2);
+
+  doc.save(`kreditnota-${payout.period}.pdf`);
 }
 
-function PayoutsTab({ t, partner }: { t: TranslateFn; partner: any }) {
+function PayoutsTab({ t, partner, company }: { t: TranslateFn; partner: any; company: any }) {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
 
@@ -1157,7 +1244,7 @@ function PayoutsTab({ t, partner }: { t: TranslateFn; partner: any }) {
       <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
         <h2 className="text-lg font-semibold text-slate-900 mb-4">{t('partner.payouts.nextPayout')}</h2>
         {next ? (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
             <div className="rounded-xl bg-slate-50 p-4">
               <div className="text-xs text-slate-500">{t('partner.payouts.period')}</div>
               <div className="text-lg font-bold text-slate-900">{next.period}</div>
@@ -1165,6 +1252,10 @@ function PayoutsTab({ t, partner }: { t: TranslateFn; partner: any }) {
             <div className="rounded-xl bg-slate-50 p-4">
               <div className="text-xs text-slate-500">{t('partner.payouts.grossEarnings')}</div>
               <div className="text-lg font-bold text-slate-900">{Number(next.grossEarnings).toFixed(2)} DKK</div>
+            </div>
+            <div className="rounded-xl bg-slate-50 p-4">
+              <div className="text-xs text-slate-500">{t('partner.payouts.cashCollected')}</div>
+              <div className="text-lg font-bold text-slate-900">-{Number(next.cashEarnings || 0).toFixed(2)} DKK</div>
             </div>
             <div className="rounded-xl bg-slate-50 p-4">
               <div className="text-xs text-slate-500">{t('partner.payouts.commission')}</div>
@@ -1177,7 +1268,7 @@ function PayoutsTab({ t, partner }: { t: TranslateFn; partner: any }) {
             </div>
           </div>
         ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
             <div className="rounded-xl bg-slate-50 p-4">
               <div className="text-xs text-slate-500">{t('partner.payouts.period')}</div>
               <div className="text-lg font-bold text-slate-900">—</div>
@@ -1185,6 +1276,10 @@ function PayoutsTab({ t, partner }: { t: TranslateFn; partner: any }) {
             <div className="rounded-xl bg-slate-50 p-4">
               <div className="text-xs text-slate-500">{t('partner.payouts.grossEarnings')}</div>
               <div className="text-lg font-bold text-slate-900">0.00 DKK</div>
+            </div>
+            <div className="rounded-xl bg-slate-50 p-4">
+              <div className="text-xs text-slate-500">{t('partner.payouts.cashCollected')}</div>
+              <div className="text-lg font-bold text-slate-900">-0.00 DKK</div>
             </div>
             <div className="rounded-xl bg-slate-50 p-4">
               <div className="text-xs text-slate-500">{t('partner.payouts.commission')}</div>
@@ -1213,10 +1308,10 @@ function PayoutsTab({ t, partner }: { t: TranslateFn; partner: any }) {
                 </div>
                 <div className="text-right">
                   <div className="font-bold text-slate-900">{Number(p.netAmount).toFixed(2)} DKK</div>
-                  <div className="text-xs text-slate-500">{t('partner.payouts.gross')} {Number(p.grossEarnings).toFixed(2)} - {t('partner.payouts.comm')} {Number(p.commissionAmount).toFixed(2)}</div>
+                  <div className="text-xs text-slate-500">{t('partner.payouts.gross')} {Number(p.grossEarnings).toFixed(2)} - {t('partner.payouts.cash')} {Number(p.cashEarnings || 0).toFixed(2)} - {t('partner.payouts.comm')} {Number(p.commissionAmount).toFixed(2)}</div>
                 </div>
                 <button
-                  onClick={() => downloadPayoutPDF(p, partner.comName, t)}
+                  onClick={() => downloadPayoutPDF(p, partner, company, t)}
                   className="inline-flex items-center gap-1 px-3 py-1.5 text-sm font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50"
                 >
                   <Download size={14} />{t('partner.payouts.pdf')}

@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import { getUserFromCookie } from '@/lib/auth';
+import { prisma } from '@/lib/db';
 import PartnerDashboardClient from '@/components/partner-dashboard-client';
 
 export default async function PartnerDashboard() {
@@ -9,5 +10,7 @@ export default async function PartnerDashboard() {
     redirect('/login');
   }
 
-  return <PartnerDashboardClient partner={user as any} />;
+  const settings = await prisma.settings.findFirst().catch(() => null);
+
+  return <PartnerDashboardClient partner={user as any} company={settings as any} />;
 }

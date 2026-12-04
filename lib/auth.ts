@@ -171,6 +171,7 @@ export async function getUserFromCookie(){
           comStatus: true,
           commissionRate: true,
           contractSigned: true,
+          cvr: true,
           createdAt: true,
           updatedAt: true
         }

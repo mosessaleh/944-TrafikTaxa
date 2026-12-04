@@ -148,7 +148,10 @@ model Settings {
   brandName    String? @default("944 Trafik")
   contactEmail String? @default("trafik@944.dk")
   contactPhone String? @default("26444944")
+  addressStreet String?
+  addressPostalCode String?
   addressCity  String? @default("Frederikssund")
+  companyCvr   String?
   // Day (06:00–18:00)
   dayBase      Float   @default(40)
   dayPerKm     Float   @default(12.75)
@@ -921,6 +924,7 @@ model PartnerPayout {
   partnerId        Int
   period           String   // YYYY-MM
   grossEarnings    Float
+  cashEarnings     Float    @default(0) // رحلات كاش/عداد استلمها السائق مباشرة
   commissionRate   Float
   commissionAmount Float
   netAmount        Float

@@ -38,6 +38,7 @@ export async function GET() {
       period,
       dueDate: periodDueDate(period),
       grossEarnings: s.gross,
+      cashEarnings: s.cash,
       commissionRate: rate,
       commissionAmount: s.commission,
       netAmount: s.net,
@@ -83,6 +84,7 @@ export async function POST(req: NextRequest) {
     where: { partnerId_period: { partnerId, period } },
     update: {
       grossEarnings: s.gross,
+      cashEarnings: s.cash,
       commissionRate: rate,
       commissionAmount: s.commission,
       netAmount: s.net,
@@ -94,6 +96,7 @@ export async function POST(req: NextRequest) {
       partnerId,
       period,
       grossEarnings: s.gross,
+      cashEarnings: s.cash,
       commissionRate: rate,
       commissionAmount: s.commission,
       netAmount: s.net,
