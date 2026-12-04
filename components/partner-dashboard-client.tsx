@@ -770,11 +770,12 @@ function ReportsTab({ t, commissionRate }: { t: TranslateFn; commissionRate: num
                   <th className="px-4 py-2.5 font-medium">#</th>
                   <th className="px-4 py-2.5 font-medium">
                     <button onClick={toggleNameSort} className="inline-flex items-center gap-1 hover:text-slate-900">
-                      Driver{nameSort === 'asc' ? ' ↑' : nameSort === 'desc' ? ' ↓' : ' ⇅'}
+                      {t('partner.reports.driver')}{nameSort === 'asc' ? ' ↑' : nameSort === 'desc' ? ' ↓' : ' ⇅'}
                     </button>
                   </th>
-                  <th className="px-4 py-2.5 font-medium">Route</th>
-                  <th className="px-4 py-2.5 font-medium text-right">Price</th>
+                  <th className="px-4 py-2.5 font-medium">{t('partner.reports.route')}</th>
+                  <th className="px-4 py-2.5 font-medium">{t('partner.reports.paymentMethod')}</th>
+                  <th className="px-4 py-2.5 font-medium text-right">{t('partner.reports.price')}</th>
                   <th className="px-4 py-2.5 font-medium">{t('partner.shifts.date')}</th>
                 </tr>
               </thead>
@@ -784,6 +785,11 @@ function ReportsTab({ t, commissionRate }: { t: TranslateFn; commissionRate: num
                     <td className="px-4 py-2.5 text-slate-500">{r.id}</td>
                     <td className="px-4 py-2.5 font-medium text-slate-900">{r.driverName}</td>
                     <td className="px-4 py-2.5 text-slate-600 max-w-[280px] truncate">{r.pickupAddress} → {r.dropoffAddress}</td>
+                    <td className="px-4 py-2.5">
+                      <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${r.paymentMethod === 'cash' || r.paymentMethod === 'meter' ? 'bg-orange-100 text-orange-700' : 'bg-blue-100 text-blue-700'}`}>
+                        {r.paymentMethod === 'cash' || r.paymentMethod === 'meter' ? t('partner.reports.inCar') : t('partner.reports.app')}
+                      </span>
+                    </td>
                     <td className="px-4 py-2.5 text-slate-900 text-right">{r.price.toFixed(2)} DKK</td>
                     <td className="px-4 py-2.5 text-slate-500">{new Date(r.createdAt).toLocaleDateString()}</td>
                   </tr>
@@ -860,6 +866,8 @@ function ShiftsTab({ t }: { t: TranslateFn }) {
                 <th className="px-4 py-3 font-medium">{t('partner.shifts.end')}</th>
                 <th className="px-4 py-3 font-medium text-right">{t('partner.shifts.hours')}</th>
                 <th className="px-4 py-3 font-medium text-right">{t('partner.shifts.salary')}</th>
+                <th className="px-4 py-3 font-medium text-right">{t('partner.shifts.cash')}</th>
+                <th className="px-4 py-3 font-medium text-right">{t('partner.shifts.net')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -875,6 +883,8 @@ function ShiftsTab({ t }: { t: TranslateFn }) {
                   <td className="px-4 py-3 text-slate-600">{fmt(s.endVagt)}</td>
                   <td className="px-4 py-3 text-slate-900 text-right">{s.workTime != null ? Number(s.workTime).toFixed(1) : '—'}</td>
                   <td className="px-4 py-3 text-slate-900 text-right">{Number(s.salary).toFixed(2)} DKK</td>
+                  <td className="px-4 py-3 text-slate-900 text-right">-{Number(s.cashAmount || 0).toFixed(2)} DKK</td>
+                  <td className="px-4 py-3 text-slate-900 text-right font-semibold">{Number(s.netAmount || 0).toFixed(2)} DKK</td>
                 </tr>
               ))}
             </tbody>
@@ -896,12 +906,14 @@ function ShiftsTab({ t }: { t: TranslateFn }) {
             </div>
 
             <div className="grid grid-cols-2 gap-3 text-sm">
-              <DetailRow label="Date" value={new Date(selected.date).toLocaleDateString()} />
-              <DetailRow label="Start" value={fmt(selected.startVagt)} />
-              <DetailRow label="End" value={fmt(selected.endVagt)} />
-              <DetailRow label="Hours" value={selected.workTime != null ? Number(selected.workTime).toFixed(1) : '—'} />
+              <DetailRow label={t('partner.shifts.date')} value={new Date(selected.date).toLocaleDateString()} />
+              <DetailRow label={t('partner.shifts.start')} value={fmt(selected.startVagt)} />
+              <DetailRow label={t('partner.shifts.end')} value={fmt(selected.endVagt)} />
+              <DetailRow label={t('partner.shifts.hours')} value={selected.workTime != null ? Number(selected.workTime).toFixed(1) : '—'} />
               <DetailRow label={t('partner.shifts.hourlySalary')} value={selected.hourSalary != null ? `${Number(selected.hourSalary).toFixed(2)} DKK` : '—'} />
-              <DetailRow label="Salary" value={`${Number(selected.salary).toFixed(2)} DKK`} />
+              <DetailRow label={t('partner.shifts.salary')} value={`${Number(selected.salary).toFixed(2)} DKK`} />
+              <DetailRow label={t('partner.shifts.cash')} value={`-${Number(selected.cashAmount || 0).toFixed(2)} DKK`} />
+              <DetailRow label={t('partner.shifts.net')} value={`${Number(selected.netAmount || 0).toFixed(2)} DKK`} />
               <DetailRow label={t('partner.shifts.startKm')} value={selected.startKM ?? '—'} />
               <DetailRow label={t('partner.shifts.endKm')} value={selected.endKM ?? '—'} />
               <DetailRow label={t('partner.shifts.kmDiff')} value={selected.deffKM ?? '—'} />

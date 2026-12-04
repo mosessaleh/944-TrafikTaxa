@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireDriverByJWT } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { sendEmail } from '@/lib/email';
 import { flushDriverLocationNow } from '@/lib/location-flush';
 
 const {
@@ -93,7 +94,8 @@ export async function POST(request: NextRequest) {
       select: {
         price: true,
         finalPriceOre: true,
-        distanceKm: true
+        distanceKm: true,
+        paymentMethod: true
       }
     });
 
@@ -102,6 +104,23 @@ export async function POST(request: NextRequest) {
       const ore = Number((ride as any).finalPriceOre);
       return sum + (Number.isFinite(ore) && ore > 0 ? ore / 100 : ride.price);
     }, 0);
+
+    // الكاش المستلم في السيارة (رحلات كاش/عداد)
+    const cashAmount = shiftRides
+      .filter((ride) => (ride as any).paymentMethod === 'cash' || (ride as any).paymentMethod === 'meter')
+      .reduce((sum, ride) => {
+        const ore = Number((ride as any).finalPriceOre);
+        return sum + (Number.isFinite(ore) && ore > 0 ? ore / 100 : ride.price);
+      }, 0);
+
+    // عمولة المنصة + صافي المستحق للشريك
+    const company = await prisma.partnerCompany.findUnique({
+      where: { id: (driver as any).comId },
+      select: { comEmail: true, commissionRate: true, comName: true },
+    });
+    const commissionRate = Number(company?.commissionRate || 0);
+    const commissionAmount = totalSalary * (commissionRate / 100);
+    const netAmount = totalSalary - commissionAmount - cashAmount;
 
     // Calculate total distance from rides
     const totalRideDistance = shiftRides.reduce((sum, ride) => sum + (ride.distanceKm || 0), 0);
@@ -130,7 +149,10 @@ export async function POST(request: NextRequest) {
         deffKM: deffKM,
         workTime: workTimeHours,
         salary: totalSalary,
-        hourSalary: hourSalary
+        hourSalary: hourSalary,
+        cashAmount: cashAmount,
+        commissionAmount: commissionAmount,
+        netAmount: netAmount
       }
     });
 
@@ -144,6 +166,31 @@ export async function POST(request: NextRequest) {
     await flushDriverLocationNow(driver.id);
 
     invalidateDriverScheduleCache(driver.id);
+
+    // إيميل لصاحب الشركة بانتهاء الوردية (في الخلفية)
+    if (company?.comEmail) {
+      const driverName = `${(driver as any).drFname || ''} ${(driver as any).drLname || ''}`.trim();
+      const html = `
+        <p>Dear ${company.comName},</p>
+        <p>The driver's shift has ended. Summary below:</p>
+        <table style="border-collapse:collapse;font-family:Arial,sans-serif;font-size:14px">
+          <tr><td style="padding:6px 12px;color:#555">Driver</td><td style="padding:6px 12px;font-weight:bold">${driverName}</td></tr>
+          <tr><td style="padding:6px 12px;color:#555">Shift number</td><td style="padding:6px 12px;font-weight:bold">#${currentShift.id}</td></tr>
+          <tr><td style="padding:6px 12px;color:#555">Driver card</td><td style="padding:6px 12px;font-weight:bold">${(driver as any).drCard || '—'}</td></tr>
+          <tr><td style="padding:6px 12px;color:#555">Start KM</td><td style="padding:6px 12px;font-weight:bold">${currentShift.startKM}</td></tr>
+          <tr><td style="padding:6px 12px;color:#555">End KM</td><td style="padding:6px 12px;font-weight:bold">${endKM}</td></tr>
+          <tr><td style="padding:6px 12px;color:#555">KM difference</td><td style="padding:6px 12px;font-weight:bold">${deffKM}</td></tr>
+          <tr><td style="padding:6px 12px;color:#555">Total amount</td><td style="padding:6px 12px;font-weight:bold">${totalSalary.toFixed(2)} DKK</td></tr>
+          <tr><td style="padding:6px 12px;color:#555">Cash (in car)</td><td style="padding:6px 12px;font-weight:bold">-${cashAmount.toFixed(2)} DKK</td></tr>
+          <tr><td style="padding:6px 12px;color:#555">Amount due to you</td><td style="padding:6px 12px;font-weight:bold;font-size:16px">${netAmount.toFixed(2)} DKK</td></tr>
+        </table>
+        <p>944 Taxi</p>`;
+      sendEmail(
+        company.comEmail,
+        `Shift ended — ${driverName}`,
+        html
+      ).catch((e: any) => console.error('[end-shift] failed to email company:', e?.message));
+    }
 
     console.log('Ending shift for driver:', driver.id, 'shiftData:', {
       workTime: workTimeHours,

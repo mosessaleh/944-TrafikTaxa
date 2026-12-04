@@ -813,11 +813,14 @@ model driversvagt {
   endVagt   DateTime?  // End time
   workTime  Float?
   date      DateTime
-  salary    Decimal  @db.Decimal(10, 2) // Salary with 2 decimal places
+  salary    Decimal  @db.Decimal(10, 2) // إجمالي إيراد الرحلات في الوردية
   hourSalary Decimal @db.Decimal(10, 2) // Hourly salary with 2 decimal places
   startKM   Int
   endKM     Int
   deffKM    Int
+  cashAmount        Decimal @db.Decimal(10, 2) @default(0) // الكاش المستلم في السيارة
+  commissionAmount  Decimal @db.Decimal(10, 2) @default(0) // عمولة المنصة
+  netAmount         Decimal @db.Decimal(10, 2) @default(0) // المستحق للشريك
   shiftWarningSentAt DateTime? // When the 11-hour warning was sent
 
   driver comDriver @relation(fields: [drId], references: [id])

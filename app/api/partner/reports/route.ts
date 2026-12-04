@@ -41,6 +41,7 @@ export async function GET(req: NextRequest) {
       finalPriceOre: true,
       distanceKm: true,
       durationMin: true,
+      paymentMethod: true,
       createdAt: true,
     },
     orderBy: { createdAt: 'desc' },
@@ -94,6 +95,7 @@ export async function GET(req: NextRequest) {
       price: Math.round(earnOf(r) * 100) / 100,
       distanceKm: r.distanceKm,
       durationMin: r.durationMin,
+      paymentMethod: r.paymentMethod,
       createdAt: r.createdAt,
     })),
   });

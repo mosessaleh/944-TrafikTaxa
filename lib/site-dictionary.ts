@@ -201,6 +201,8 @@ const en: Nested = {
       endKm: 'End KM',
       kmDiff: 'KM difference',
       downloadExcel: 'Download Excel',
+      cash: 'Cash',
+      net: 'Net to partner',
     },
     reports: {
       thisMonth: 'This month',
@@ -220,6 +222,11 @@ const en: Nested = {
       noRides: 'No rides found.',
       rides: 'Rides',
       earnings: 'Earnings',
+      paymentMethod: 'Payment',
+      inCar: 'In car',
+      app: 'App',
+      route: 'Route',
+      price: 'Price',
     },
     requests: {
       sendTitle: 'Send a request to admin',
@@ -505,6 +512,8 @@ const dk: Nested = {
       endKm: 'Slut KM',
       kmDiff: 'KM-forskel',
       downloadExcel: 'Download Excel',
+      cash: 'Kontant',
+      net: 'Netto til partner',
     },
     reports: {
       thisMonth: 'Denne måned',
@@ -524,6 +533,11 @@ const dk: Nested = {
       noRides: 'Ingen ture fundet.',
       rides: 'Ture',
       earnings: 'Indtjening',
+      paymentMethod: 'Betaling',
+      inCar: 'I bilen',
+      app: 'App',
+      route: 'Rute',
+      price: 'Pris',
     },
     requests: {
       sendTitle: 'Send en anmodning til administrationen',
