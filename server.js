@@ -3711,17 +3711,17 @@ async function autoAssignRide(ride, vehicleInfo) {
         const io = global.io;
         if (isConnected && io) {
           io.to(`driver_${driver.driverId}`).emit('rideOffer', rideOfferData);
-        }
-
-        // إرسال إشعار الدفع دائماً (متصل أو منقطع) — السوكيت مسار سريع للواجهة
-        // فقط، والإشعار يضمن وصول العرض حتى في الخلفية أو لو فات حدث السوكيت.
-        try {
-          await sendPushToDriver(driver.driverId, 'New Ride Available!', `Pickup: ${ride.pickupAddress} → Dropoff: ${ride.dropoffAddress}`, {
-            type: 'newRide',
-            rideId: ride.id
-          });
-        } catch (pushError) {
-          console.error(`Error sending push notification to driver ${driver.driverId}:`, pushError);
+        } else {
+          // السائق في الخلفية/منقطع: إشعار دفع لاستيقاظ التطبيق. لا نرسل
+          // الإشعار للمتصل — وإلا استلم الرحلة مرتين (سوكيت + push).
+          try {
+            await sendPushToDriver(driver.driverId, 'New Ride Available!', `Pickup: ${ride.pickupAddress} → Dropoff: ${ride.dropoffAddress}`, {
+              type: 'newRide',
+              rideId: ride.id
+            });
+          } catch (pushError) {
+            console.error(`Error sending push notification to driver ${driver.driverId}:`, pushError);
+          }
         }
         return true; // Successfully assigned
       } catch (error) {
@@ -3940,15 +3940,15 @@ async function processRelaxedProposal(ride) {
         timestamp: Date.now(),
         timeoutMs: IMMEDIATE_PHASE2_OFFER_TIMEOUT_MS
       });
-    }
-
-    try {
-      await sendPushToDriver(target.driverId, 'Ride available nearby', `Pickup: ${ride.pickupAddress}`, {
-        type: 'openProposal',
-        rideId: ride.id
-      });
-    } catch (pushError) {
-      console.error(`Error sending proposal push to driver ${target.driverId}:`, pushError);
+    } else {
+      try {
+        await sendPushToDriver(target.driverId, 'Ride available nearby', `Pickup: ${ride.pickupAddress}`, {
+          type: 'openProposal',
+          rideId: ride.id
+        });
+      } catch (pushError) {
+        console.error(`Error sending proposal push to driver ${target.driverId}:`, pushError);
+      }
     }
 
     const timeoutId = setTimeout(async () => {
@@ -4128,15 +4128,15 @@ async function processChainOffer(ride) {
         timestamp: Date.now(),
         timeoutMs: CHAIN_OFFER_TIMEOUT_MS
       });
-    }
-
-    try {
-      await sendPushToDriver(target.driverId, 'Next ride available', `After your current ride: ${ride.pickupAddress}`, {
-        type: 'chainRideOffer',
-        rideId: ride.id
-      });
-    } catch (pushError) {
-      console.error(`Error sending chain push to driver ${target.driverId}:`, pushError);
+    } else {
+      try {
+        await sendPushToDriver(target.driverId, 'Next ride available', `After your current ride: ${ride.pickupAddress}`, {
+          type: 'chainRideOffer',
+          rideId: ride.id
+        });
+      } catch (pushError) {
+        console.error(`Error sending chain push to driver ${target.driverId}:`, pushError);
+      }
     }
 
     const timeoutId = setTimeout(async () => {
@@ -6452,11 +6452,28 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
           select: { id: true, status: true, driverId: true }
         });
 
-        // الرحلة أُسندت/قُبلت بالفعل (سباق مع قبول السائق) → تجاهل المهلة بلا أي عقوبة.
+        // الرحلة أُسندت/قُبلت بالفعل (سباق مع قبول السائق) → تجاهل المهلة بلا أي عقوبة
+        // (عدّاد متأخر/عرض أُعيد إرساله، وليس مهلة فعلية).
         if (timeoutRide && (timeoutRide.status !== 'CONFIRMED' || timeoutRide.driverId)) {
           socket.emit('rideOfferTimeout', { rideId: data.rideId });
           return;
         }
+
+        // مهلة فعلية: السائق لم يرد والرحلة ما زالت معلقة → تقييد دقيقتين
+        // لإتاحة الفرصة للسائقين الباقين لاستلام الرحلة.
+        const proposedBannedUntil = new Date(Date.now() + 120000); // 2 minutes
+        const bannedUntil = await getMergedBanUntil(driverId, proposedBannedUntil);
+        await prisma.comDriver.update({
+          where: { id: driverId },
+          data: { currentRideId: null, bannedUntil, isBusy: false }
+        });
+        invalidateDriverScheduleCache(driverId);
+        scheduleAutoUnban(driverId, 120000);
+        socket.emit('driverStatusUpdate', {
+          currentRideId: null,
+          bannedUntil: bannedUntil.toISOString(),
+          rideAccepted: null
+        });
 
         // Add to rejected rides to avoid re-offering (temporary)
         if (!global.rejectedRides.has(data.rideId)) {
