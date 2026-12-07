@@ -5908,14 +5908,20 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
         // =====================================================================
         // القبول المركزي الموحد (نفس مسار REST /api/rides/[id]/accept):
         // - فحص Pending Offer صارم عبر Redis المشترك (إلا openToAll والرحلات
-        //   المجدولة التي تُحسم ذرياً في قاعدة البيانات).
+        //   المجدولة وعرض المرحلة الثانية proposal المستهدف — هذه لا تملك
+        //   عرضاً فردياً في activeOffers، بل proposalPending مخصص للمستهدف).
         // - تعطل Redis في الوضع الصارم → رفض offer_state_unavailable (fail-closed)
         //   بدلاً من السماح بتجاوز قواعد العروض.
         // - معاملة MySQL ذرية واحدة تمنع الإسناد المزدوج ورحلتين متعارضتين.
         // =====================================================================
+        const isProposalTarget =
+          global.proposalPending?.has(data.rideId) &&
+          global.proposalPending.get(data.rideId)?.driverId === driverId;
+
         const acceptResult = await acceptImmediateRide(prisma, data.rideId, driver, {
           allowScheduled: ride.scheduled,
-          pendingCheckMode: ride.scheduled || ride.openToAll ? 'skip' : 'strict',
+          pendingCheckMode:
+            ride.scheduled || ride.openToAll || isProposalTarget ? 'skip' : 'strict',
         });
 
         if (!acceptResult.ok) {
