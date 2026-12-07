@@ -972,89 +972,22 @@ async function getAvailableVehiclesForRide(ride) {
 
     const strategyVehicleIds = data.vehicles.map((id) => Number(id)).filter((id) => Number.isFinite(id));
 
-    const vehicles = await prisma.comVehicles.findMany({
-      where: {
-        id: { in: strategyVehicleIds }
-      },
-      select: {
-        id: true,
-        regNumber: true
+    // استخدم نتائج الاختيار (scores) مباشرة: تحتوي driverId + etaMinutes الفعلي
+    // (من Distance Matrix) — بلا إعادة حساب المسافة/الوقت من السوكيت أو DB،
+    // ومصدر الموقع الوحيد يبقى Redis عبر vehicle-selection (لا تعدد مصادر).
+    const scoreByVehicleId = new Map(
+      (Array.isArray(data.scores) ? data.scores : []).map((s) => [Number(s.vehicleId), s])
+    );
+
+    const vehicleInfo = strategyVehicleIds.map((vehicleId, index) => {
+      const score = scoreByVehicleId.get(vehicleId);
+      const driverId = score?.driverId != null ? Number(score.driverId) : null;
+      const etaMinutes = score?.etaMinutes != null ? Number(score.etaMinutes) : null;
+      if (driverId == null || etaMinutes == null) {
+        return `car${index + 1}: [${vehicleId}, unknown, unknown]`;
       }
+      return `car${index + 1}: [${vehicleId}, ${driverId}, ${etaMinutes}]`;
     });
-
-    const vehicleMap = new Map(vehicles.map((vehicle) => [vehicle.id, vehicle]));
-    const orderedVehicles = strategyVehicleIds
-      .map((vehicleId) => vehicleMap.get(vehicleId))
-      .filter(Boolean);
-
-    const carPlates = orderedVehicles.map(v => v.regNumber);
-    const drivers = await prisma.comDriver.findMany({
-      where: {
-        car: { in: carPlates }
-      },
-      select: {
-        id: true,
-        car: true
-      }
-    });
-
-    const driverMap = new Map(drivers.map(d => [d.car, d.id]));
-
-    const vehicleInfo = await Promise.all(orderedVehicles.map(async (vehicle, index) => {
-      const driverId = driverMap.get(vehicle.regNumber);
-      if (!driverId) return `car${index + 1}: [${vehicle.id}, unknown, unknown]`;
-
-      const connectedDriver = connectedDrivers?.get(driverId);
-      let distance = 'unknown';
-
-      if (connectedDriver && connectedDriver.location) {
-        const lat1 = rideDetails.startLatLon.lat;
-        const lon1 = rideDetails.startLatLon.lon;
-        const lat2 = connectedDriver.location.lat;
-        const lon2 = connectedDriver.location.lng;
-
-        const R = 6371;
-        const dLat = (lat2 - lat1) * Math.PI / 180;
-        const dLon = (lon2 - lon1) * Math.PI / 180;
-        const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
-                  Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-                  Math.sin(dLon/2) * Math.sin(dLon/2);
-        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-        const distanceKm = R * c;
-        const timeMinutes = Math.ceil(distanceKm * 2);
-        distance = timeMinutes.toString();
-      } else {
-        try {
-          const driverLocation = await prisma.comDriver.findUnique({
-            where: { id: driverId },
-            select: { lastLocation: true }
-          });
-
-          if (driverLocation && driverLocation.lastLocation && Array.isArray(driverLocation.lastLocation)) {
-            const lat2 = driverLocation.lastLocation[0];
-            const lon2 = driverLocation.lastLocation[1];
-
-            const lat1 = rideDetails.startLatLon.lat;
-            const lon1 = rideDetails.startLatLon.lon;
-
-            const R = 6371;
-            const dLat = (lat2 - lat1) * Math.PI / 180;
-            const dLon = (lon2 - lon1) * Math.PI / 180;
-            const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
-                      Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-                      Math.sin(dLon/2) * Math.sin(dLon/2);
-            const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-            const distanceKm = R * c;
-            const timeMinutes = Math.ceil(distanceKm * 2);
-            distance = timeMinutes.toString();
-          }
-        } catch (error) {
-          console.error(`Error getting location for driver ${driverId}:`, error);
-        }
-      }
-
-      return `car${index + 1}: [${vehicle.id}, ${driverId}, ${distance}]`;
-    }));
 
     return vehicleInfo;
   } catch (error) {
@@ -1097,11 +1030,20 @@ async function shouldSkipDriverByPreferences(driverId, ride, timeMinutes) {
       return false;
     }
 
-    // الموقع من المصدر الحي (خريطة المتصلين/Redis) حصراً — بلا قراءة من
-    // قاعدة البيانات: موقع مجهول أو أقدم من دقيقتين → تجاهل السائق كلياً
-    // والبحث عن غيره (قرار العمل المؤكد). التفضيلات تُطبق على الرحلات
-    // الفورية فقط؛ المجدولة تُعرض للسائق وله القرار.
-    const liveEntry = connectedDrivers?.get(driverId) || null;
+    // الموقع من المصدر الحي (Redis) حصراً — لا قراءة من قاعدة البيانات.
+    // خريطة المتصلين مجرد مسار سريع؛ المصدر الموثوق هو liveLocations
+    // (ذاكرة + Redis) حتى يبقى سائق الخلفية غير المتصل بالسوكيت مؤهلاً.
+    // التفضيلات تُطبق على الرحلات الفورية فقط؛ المجدولة تُعرض للسائق.
+    let live = null;
+    try {
+      live = await liveLocations.getLiveLocation(driverId);
+    } catch {}
+    const connectedEntry = connectedDrivers?.get(driverId) || null;
+    const liveEntry = live
+      ? { location: { lat: live.lat, lng: live.lng }, lastUpdate: live.ts ?? null }
+      : (connectedEntry
+        ? { location: connectedEntry.location || null, lastUpdate: connectedEntry.lastUpdate ?? null }
+        : null);
 
     const pickupLatLon = ride.startLatLon
       ? (typeof ride.startLatLon === 'object'
@@ -3757,17 +3699,17 @@ async function autoAssignRide(ride, vehicleInfo) {
         const io = global.io;
         if (isConnected && io) {
           io.to(`driver_${driver.driverId}`).emit('rideOffer', rideOfferData);
-        } else {
-          // السائق في الخلفية/منقطع — إشعار دفع لاستيقاظ التطبيق (المهلة تُدار
-          // من جهة الخادم عبر offer-locks TTL ثم إعادة التوزيع عند انتهائها).
-          try {
-            await sendPushToDriver(driver.driverId, 'New Ride Available!', `Pickup: ${ride.pickupAddress} → Dropoff: ${ride.dropoffAddress}`, {
-              type: 'newRide',
-              rideId: ride.id
-            });
-          } catch (pushError) {
-            console.error(`Error sending push notification to driver ${driver.driverId}:`, pushError);
-          }
+        }
+
+        // إرسال إشعار الدفع دائماً (متصل أو منقطع) — السوكيت مسار سريع للواجهة
+        // فقط، والإشعار يضمن وصول العرض حتى في الخلفية أو لو فات حدث السوكيت.
+        try {
+          await sendPushToDriver(driver.driverId, 'New Ride Available!', `Pickup: ${ride.pickupAddress} → Dropoff: ${ride.dropoffAddress}`, {
+            type: 'newRide',
+            rideId: ride.id
+          });
+        } catch (pushError) {
+          console.error(`Error sending push notification to driver ${driver.driverId}:`, pushError);
         }
         return true; // Successfully assigned
       } catch (error) {

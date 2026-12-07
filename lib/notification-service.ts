@@ -339,5 +339,10 @@ export async function sendPushToDriver(
     await sendPushNotification(driver.expoPushToken, title, body, data, {
       channelId: DRIVER_PUSH_CHANNEL_ID,
     });
+  } else {
+    console.warn(
+      `[push] Skipped push to driver ${driverId} (${title}) — no expoPushToken registered. ` +
+        'Ensure the driver app has registered the token (standalone build + notification permission granted).'
+    );
   }
 }

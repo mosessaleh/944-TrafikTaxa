@@ -1275,15 +1275,11 @@ async function computePriceEstimate(s: BotSession): Promise<{ price: number; dis
   return { price, distance: dist, vtName, minimumApplied, originalPrice, basePrice, trafficSurcharge, lockToken };
 }
 
-// Extra lines showing the traffic breakdown (only when there is a surcharge)
+// Extra lines showing the traffic breakdown (only when there is a surcharge).
+// معطّل: التسعير أصبح يعتمد بالكامل على جوجل (الزحمة مضمّنة في السعر النهائي)،
+// لذا لا نعرض سطر "إضافة الزحمة" المنفصل الذي كان يوحي بوجود رسوم ذروة إضافية.
 function waPriceBreakdown(lang: 'ar' | 'dk' | 'en', est: { basePrice?: number; trafficSurcharge?: number }): string {
-  const surcharge = Math.max(0, Math.round(est.trafficSurcharge ?? 0));
-  if (surcharge <= 0 || est.basePrice == null) return '';
-  return lang === 'ar'
-    ? `\n🧾 السعر الأساسي: ${est.basePrice} DKK\n🚦 إضافة الزحمة: +${surcharge} DKK`
-    : lang === 'dk'
-      ? `\n🧾 Basispris: ${est.basePrice} DKK\n🚦 Trafiktillæg: +${surcharge} DKK`
-      : `\n🧾 Base price: ${est.basePrice} DKK\n🚦 Traffic surcharge: +${surcharge} DKK`;
+  return '';
 }
 
 async function handleConfirmBooking(s: BotSession, phone: string, lang: 'ar' | 'dk' | 'en') {

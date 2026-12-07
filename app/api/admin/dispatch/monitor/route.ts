@@ -110,8 +110,15 @@ export async function GET() {
       droppedAt: r.droppedAt,
     };
 
-    if (ACTIVE_STATUSES.includes(r.status) || (r.status === 'COMPLETED' && r.droppedAt)) {
+    if (ACTIVE_STATUSES.includes(r.status)) {
       active.push(base);
+    } else if (r.status === 'COMPLETED' && r.droppedAt) {
+      // الرحلة المكتملة تُعرض في التبويب "جارية" لمدة 20 ثانية فقط بعد إيصال
+      // العميل (droppedAt)، ثم تُزال من القائمة نهائياً.
+      const secondsSinceDropoff = (Date.now() - new Date(r.droppedAt).getTime()) / 1000;
+      if (secondsSinceDropoff >= 0 && secondsSinceDropoff <= 20) {
+        active.push(base);
+      }
     } else if ((effectiveDriverId != null && !r.acceptedAt) || hasOffer) {
       assigned.push(base);
     } else if (PENDING_STATUSES.includes(r.status)) {
