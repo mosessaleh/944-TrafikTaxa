@@ -220,6 +220,7 @@ model Ride {
   car            String?
   createdAt      DateTime   @default(now())
   acceptedAt     DateTime?
+  dispatchedAt   DateTime?
   pickedAt       DateTime?
   droppedAt      DateTime?
   paymentMethod  String?

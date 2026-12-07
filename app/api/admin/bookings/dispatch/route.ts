@@ -284,6 +284,7 @@ export async function POST(req: NextRequest) {
         data: {
           driverId: driver.id,
           car: driver.car || ride.car || null,
+          dispatchedAt: new Date(),
           driverQueue: Array.from(new Set([driver.id, ...normalizeDriverQueue(ride.driverQueue)]))
         }
       });

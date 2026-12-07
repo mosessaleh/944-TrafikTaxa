@@ -26,7 +26,8 @@ import {
   MapPin,
   ScrollText,
   MessageCircle,
-  Gavel
+  Gavel,
+  Radio
 } from 'lucide-react';
 
 export default function AdminSidebar({ role }: { role: AppRole }) {
@@ -71,6 +72,7 @@ export default function AdminSidebar({ role }: { role: AppRole }) {
         <div className={`overflow-hidden transition-all duration-300 ease-in-out ${generalExpanded ? 'max-h-[60vh] opacity-100 overflow-y-auto pr-1' : 'max-h-0 opacity-0'}`}>
           <NavLink href={getAdminPath()} icon={<LayoutDashboard size={18} />} label="Dashboard" />
           <PermissionLink role={role} permission="bookings.read" href={getAdminPath('/bookings')} icon={<ClipboardList size={18} />} label="Bookings" />
+          <PermissionLink role={role} permission="dispatch.manage" href={getAdminPath('/dispatch')} icon={<Radio size={18} />} label="Dispatch" />
           <PermissionLink role={role} permission="news.manage" href={getAdminPath('/news')} icon={<Bell size={18} />} label="Company News" />
           <PermissionLink role={role} permission="users.read" href={getAdminPath('/users')} icon={<Users size={18} />} label="Users" />
           <PermissionLink role={role} permission="settings.manage" href={getAdminPath('/vehicles')} icon={<Car size={18} />} label="Vehicles" />

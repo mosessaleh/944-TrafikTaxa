@@ -1,5 +1,4 @@
 import { CacheManager } from '@/lib/cache';
-import { isPeakHour } from '@/lib/peak-hours';
 import { osrmDistance } from '@/lib/osrm';
 
 function badText(a: string){
@@ -268,40 +267,35 @@ export async function safeEstimateDistance(a: LocInput, b: LocInput, departureTi
 }
 
 // FINAL booking estimate — the last step before confirming the booking.
-// Peak hours: use Google's traffic-aware matrix for the most accurate price.
-// Normal hours: use the free OSRM engine.
+// Google (مع الزحام/التنبؤ) هو المحرك الأساسي لكل الحجوزات: يعطي مدة واقعية
+// (إشارات مرور + ازدحام) لكل أنواع الطرق (حضرية/مختلطة/سريعة).
+// OSRM هو خطة طوارئ فقط عند فشل Google أو عدم توفّر المفتاح.
 export async function safeEstimateDistanceFinal(a: LocInput, b: LocInput, departureTime?: Date){
-  const effectiveTime = departureTime && !isNaN(departureTime.getTime()) ? departureTime : new Date();
-  const peak = isPeakHour(effectiveTime);
-
-  if (peak) {
-    // Peak window: Google with live/predicted traffic is authoritative.
-    const hasCoords = Number.isFinite(a.lat as any) && Number.isFinite(a.lon as any) && Number.isFinite(b.lat as any) && Number.isFinite(b.lon as any);
-    if (hasCoords) {
-      const googleResult = await googleDistance(a.lat as number, a.lon as number, b.lat as number, b.lon as number, departureTime);
-      if (googleResult) {
-        console.log('[ROUTE] peak-hour final estimate using Google traffic');
-        return googleResult;
-      }
-    } else {
-      const at = (a.address||'').trim();
-      const bt = (b.address||'').trim();
-      if (!badText(at) && !badText(bt)) {
-        try {
-          const A = await geocode(at);
-          const B = await geocode(bt);
-          const googleResult = await googleDistance(A.lat, A.lon, B.lat, B.lon, departureTime);
-          if (googleResult) {
-            console.log('[ROUTE] peak-hour final estimate using Google traffic');
-            return googleResult;
-          }
-        } catch {
-          // fall through to OSRM below
+  const hasCoords = Number.isFinite(a.lat as any) && Number.isFinite(a.lon as any) && Number.isFinite(b.lat as any) && Number.isFinite(b.lon as any);
+  if (hasCoords) {
+    const googleResult = await googleDistance(a.lat as number, a.lon as number, b.lat as number, b.lon as number, departureTime);
+    if (googleResult) {
+      console.log('[ROUTE] final estimate using Google traffic');
+      return googleResult;
+    }
+  } else {
+    const at = (a.address||'').trim();
+    const bt = (b.address||'').trim();
+    if (!badText(at) && !badText(bt)) {
+      try {
+        const A = await geocode(at);
+        const B = await geocode(bt);
+        const googleResult = await googleDistance(A.lat, A.lon, B.lat, B.lon, departureTime);
+        if (googleResult) {
+          console.log('[ROUTE] final estimate using Google traffic');
+          return googleResult;
         }
+      } catch {
+        // fall through to OSRM below
       }
     }
   }
 
-  console.log('[ROUTE] final estimate using OSRM (non-peak)');
+  console.log('[ROUTE] Google unavailable — falling back to OSRM');
   return safeEstimateDistance(a, b, departureTime);
 }
