@@ -6444,29 +6444,21 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
           emitScheduledUpcomingOffersUpdate([driverId]);
           return;
         }
-        // Reset driver status and ban for 2 minutes
-        const proposedBannedUntil = new Date(Date.now() + 120000); // 2 minutes from now
-        const bannedUntil = await getMergedBanUntil(driverId, proposedBannedUntil);
-        await prisma.comDriver.update({
-          where: { id: driverId },
-          data: {
-            currentRideId: null,
-            bannedUntil,
-            isBusy: false
-          }
+        // مهلة عرض الرحلة = "رفض ناعم" وليس رفضاً فعلياً: لا تقييد للسائق.
+        // (كان التقييد يحدث حتى بعد قبول السائق للرحلة بسبب عدّاد متأخر/عرض
+        // أُعيد إرساله عند إعادة الاتصال — وهو سبب التقييد الخاطئ لمدة دقيقتين).
+        const timeoutRide = await prisma.ride.findUnique({
+          where: { id: Number(data.rideId) },
+          select: { id: true, status: true, driverId: true }
         });
-        invalidateDriverScheduleCache(driverId);
 
-        // مزامنة السياق في الذاكرة + حفظ فوري لآخر موقع (حدث مهم)
-        invalidateRideContext(data.rideId);
-        const timeoutConnEntry = connectedDrivers.get(driverId);
-        if (timeoutConnEntry) {
-          timeoutConnEntry.currentRideId = null;
-          liveLocations.setDriverContext(driverId, { currentRideId: null });
+        // الرحلة أُسندت/قُبلت بالفعل (سباق مع قبول السائق) → تجاهل المهلة بلا أي عقوبة.
+        if (timeoutRide && (timeoutRide.status !== 'CONFIRMED' || timeoutRide.driverId)) {
+          socket.emit('rideOfferTimeout', { rideId: data.rideId });
+          return;
         }
-        liveLocations.flushDriverLocation(driverId, { force: true }).catch(() => {});
 
-        // Add to rejected rides to avoid re-offering
+        // Add to rejected rides to avoid re-offering (temporary)
         if (!global.rejectedRides.has(data.rideId)) {
           global.rejectedRides.set(data.rideId, new Set());
         }
@@ -6482,13 +6474,6 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
             }
           }
         }, timeoutMs);
-
-        // Send status update to driver app
-        socket.emit('driverStatusUpdate', {
-          currentRideId: null,
-          bannedUntil: bannedUntil.toISOString(),
-          rideAccepted: null
-        });
 
         // Clear active offer (خريطة محلية + قفل Redis الموزّع بالـ token + سجل العرض) — انتهت مهلة العرض
         global.activeOffers.delete(data.rideId);
@@ -6519,12 +6504,6 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
         socket.emit('rideOfferTimeout', {
           rideId: data.rideId
         });
-
-        // (removed verbose log)
-        // original: console.log(`Driver ${driverId} banned until ${bannedUntil} after ride timeout`);
-
-        // Auto-unban after 2 minutes (if no longer banned)
-        scheduleAutoUnban(driverId, 120000);
 
         // Try to reassign to another driver
         setTimeout(() => reassignRide(data.rideId), 1000);
