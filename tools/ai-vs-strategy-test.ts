@@ -3,7 +3,6 @@ import path from 'path';
 import OpenAI from 'openai';
 import { safeEstimateDistance, safeEstimateDistanceFinal } from '@/lib/geocode-safe';
 import { computeBase, computePriceWithDetails } from '@/lib/price';
-import { isPeakHour } from '@/lib/peak-hours';
 import { prisma } from '@/lib/db';
 
 const envPath = path.join(__dirname, '..', '.env');
@@ -72,8 +71,7 @@ async function main() {
 
   for (const trip of trips) {
     const at = new Date(trip.when);
-    const peak = isPeakHour(at);
-    console.log(`════════ الرحلة ${trip.id}: ${trip.pickup} → ${trip.dropoff} (${trip.label}, ${peak ? 'ذروة' : 'عادية'}) ════════`);
+    console.log(`════════ الرحلة ${trip.id}: ${trip.pickup} → ${trip.dropoff} (${trip.label}) ════════`);
 
     let ai: any = null;
     try {

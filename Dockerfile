@@ -44,10 +44,11 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV TZ=Europe/Copenhagen
 
-# Chromium system libraries for puppeteer (invoice PDF) + openssl for prisma engines
+# Chromium system libraries for puppeteer (invoice PDF) + openssl for prisma engines + tzdata for Europe/Copenhagen timezone
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    openssl ca-certificates fonts-liberation \
+    openssl ca-certificates fonts-liberation tzdata \
     libasound2 libatk-bridge2.0-0 libatk1.0-0 libcups2 libdbus-1-3 libdrm2 \
     libgbm1 libgtk-3-0 libnspr4 libnss3 libx11-xcb1 libxcomposite1 libxdamage1 \
     libxfixes3 libxkbcommon0 libxrandr2 xdg-utils \

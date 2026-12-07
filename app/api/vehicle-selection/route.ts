@@ -196,101 +196,62 @@ export async function POST(request: NextRequest) {
     const liveLocations = getLiveLocationsController();
     let useDatabaseFallback = false;
 
-    const connectedEntries = (Array.from(connectedDrivers.entries()) as [string, any][])
-      .map(([driverId, driverData]) => ({
-        driverId: Number(driverId),
-        driverData,
-      }))
-      .filter(({ driverId }) => Number.isFinite(driverId) && !excludedSet.has(driverId));
+    // =====================================================================
+    // مصدر الاكتشاف: السائقون المتاحون (متصلون بالوردية + نشطون + لديهم
+    // سيارة) بغض النظر عن حالة اتصال السوكيت. الموقع الحي يُؤخذ من
+    // liveLocations (ذاكرة + Redis) — والملاذ الأخير MySQL lastLocation
+    // مسموح فقط للسائقين ما زالوا متصلين بالسوكيت (حيويتهم مؤكدة).
+    // =====================================================================
+    const discoveryRows: any[] = await (prisma as any).comDriver.findMany({
+      where: {
+        isOnline: true,
+        isActive: true,
+        car: { not: null },
+      },
+      select: { id: true, lastLocation: true },
+    });
 
-    // الموقع يُؤخذ من الاتصال المباشر إذا كان حديثاً (LOCATION_FRESH_MS)
-    // وإلا يُعامل كموقع مفقود ويُجلب من المصادر الحية/MySQL لاحقاً.
+    const discoveryIds = discoveryRows
+      .map((row) => Number(row.id))
+      .filter((id) => Number.isFinite(id) && id > 0 && !excludedSet.has(id));
+
     const liveLocationsByDriver = liveLocations
-      ? await liveLocations.getLiveLocations(connectedEntries.map((e) => e.driverId))
+      ? await liveLocations.getLiveLocations(discoveryIds)
       : new Map<number, { lat: number; lng: number; ts: number; vehicleTypeId?: number | null }>();
 
-    let availableDrivers: RawDriver[] = [];
-    const missingLiveLocation: { driverId: number; socketId: string | null; vehicleTypeId: number | null }[] = [];
+    const availableDrivers: RawDriver[] = [];
 
-    for (const { driverId, driverData } of connectedEntries) {
+    for (const row of discoveryRows) {
+      const driverId = Number(row.id);
+      if (!Number.isFinite(driverId) || driverId <= 0 || excludedSet.has(driverId)) continue;
+
       const live = liveLocationsByDriver.get(driverId);
-      if (
-        live &&
-        Number.isFinite(live.lat) &&
-        Number.isFinite(live.lng) &&
-        (liveLocations ? liveLocations.isLocationFresh(live.ts) : true)
-      ) {
+      if (live && Number.isFinite(live.lat) && Number.isFinite(live.lng)) {
         availableDrivers.push({
           driverId,
           location: { lat: live.lat, lng: live.lng },
-          socketId: driverData.socketId || null,
-          vehicleTypeId: Number(live.vehicleTypeId || driverData.vehicleTypeId || 0) || null,
+          socketId: null,
+          vehicleTypeId: Number(live.vehicleTypeId || 0) || null,
         });
         continue;
       }
 
-      if (
-        driverData?.location &&
-        typeof driverData.location.lat === 'number' &&
-        typeof driverData.location.lng === 'number' &&
-        (liveLocations ? liveLocations.isLocationFresh(driverData.lastUpdate) : true)
-      ) {
-        availableDrivers.push({
-          driverId,
-          location: driverData.location,
-          socketId: driverData.socketId || null,
-          vehicleTypeId: Number(driverData.vehicleTypeId || 0) || null,
-        });
-        continue;
-      }
+      // ملاذ أخير من قاعدة البيانات — فقط للسائقين المتصلين فعلاً بالسوكيت
+      if (!connectedDrivers.has(driverId)) continue;
 
-      missingLiveLocation.push({
-        driverId,
-        socketId: driverData?.socketId || null,
-        vehicleTypeId: Number(driverData?.vehicleTypeId || 0) || null,
-      });
-    }
-
-    if (missingLiveLocation.length > 0) {
-      try {
-        const fallbackRows: any[] = await (prisma as any).comDriver.findMany({
-          where: {
-            id: { in: missingLiveLocation.map((driver) => driver.driverId) },
-            lastLocation: { not: null },
-          },
-          select: {
-            id: true,
-            lastLocation: true,
-          },
-        });
-
-        const fallbackLocationMap = new Map<number, { lat: number; lng: number }>();
-        for (const row of fallbackRows) {
-          const lastLocation = row.lastLocation as any;
-          if (!Array.isArray(lastLocation) || lastLocation.length < 2) continue;
-          const lat = Number(lastLocation[0]);
-          const lng = Number(lastLocation[1]);
-          if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-          fallbackLocationMap.set(Number(row.id), { lat, lng });
-        }
-
-        if (fallbackLocationMap.size > 0) {
+      const lastLocation = row.lastLocation as any;
+      if (Array.isArray(lastLocation) && lastLocation.length >= 2) {
+        const lat = Number(lastLocation[0]);
+        const lng = Number(lastLocation[1]);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
           useDatabaseFallback = true;
-        }
-
-        for (const driver of missingLiveLocation) {
-          const location = fallbackLocationMap.get(driver.driverId);
-          if (!location) continue;
-
           availableDrivers.push({
-            driverId: driver.driverId,
-            location,
-            socketId: driver.socketId,
-            vehicleTypeId: driver.vehicleTypeId,
+            driverId,
+            location: { lat, lng },
+            socketId: null,
+            vehicleTypeId: null,
           });
         }
-      } catch (fallbackError) {
-        console.error('vehicle-selection: failed to load fallback locations', fallbackError);
       }
     }
 
