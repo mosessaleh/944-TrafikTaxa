@@ -3641,6 +3641,18 @@ async function autoAssignRide(ride, vehicleInfo) {
           continue; // Driver not available
         }
 
+        // منع التراكب: لا يُعرض على سائق لديه عرض نشط (أو عرض/سلسلة مرحلة
+        // ثانية معلّقة) لرحلة أخرى — وإلا يستلم عدة إسنادات متزامنة، وعند
+        // قبول أحدها تبقى البقية وتسبب تقييداً بلا داعٍ.
+        if (
+          isDriverInActiveOffer(driver.driverId) ||
+          isDriverInPendingProposal(driver.driverId) ||
+          isDriverInPendingChain(driver.driverId)
+        ) {
+          if (PERF_COUNTERS_ENABLED) console.log(`[Dispatch-DBG] ride ${ride.id}: skip driver=${driver.driverId} (already has pending offer)`);
+          continue;
+        }
+
         // Immediate rides: ignore configured schedule windows; require online + not busy only.
         // لا يُشترط اتصال السوكيت: السائق في الخلفية يبقى مؤهلاً ويستلم العرض عبر push.
 
@@ -5175,6 +5187,23 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
       global.activeOfferTokens.delete(rideId);
     }
 
+    // منع حلقة إعادة البث لنفس السائق: بعد انتهاء مهلة العرض، يُضاف مؤقتاً
+    // إلى قائمة الرافضين لهذه الرحلة حتى لا يعيد التوزيع عرضها له فوراً
+    // (خاصة سائق الخلفية الذي لا يستجيب)، فتتكرر الإشعارات المزعجة.
+    const expiredDriverId = Number(driverId);
+    const expiredRideId = Number(rideId);
+    if (Number.isFinite(expiredDriverId) && expiredDriverId > 0 && Number.isFinite(expiredRideId)) {
+      if (!global.rejectedRides.has(expiredRideId)) global.rejectedRides.set(expiredRideId, new Set());
+      global.rejectedRides.get(expiredRideId).add(expiredDriverId);
+      setTimeout(() => {
+        const set = global.rejectedRides.get(expiredRideId);
+        if (set) {
+          set.delete(expiredDriverId);
+          if (set.size === 0) global.rejectedRides.delete(expiredRideId);
+        }
+      }, 60000);
+    }
+
     // إعلام تطبيق السائق بإغلاق العرض (العميل يتعامل مع rideOfferTimeout أصلاً)
     const ioRef = global.io;
     if (ioRef && Number.isFinite(Number(driverId)) && Number(driverId) > 0) {
@@ -5946,6 +5975,21 @@ global.checkScheduledLateWarnings = checkScheduledLateWarnings;
         global.activeOffers.delete(data.rideId);
         global.activeOfferTokens?.delete?.(data.rideId);
         await finalizeAcceptedRide(data.rideId, driverId, acceptOfferToken || undefined);
+
+        // إزالة أي عروض أخرى معلقة لنفس السائق (دفاعاً ضد أي تراكب متبقٍ):
+        // بعد قبوله رحلة، يجب أن تختفي أي عروض متبقية ولا تُسبب تقييداً.
+        for (const [otherRideId, otherDriverId] of global.activeOffers.entries()) {
+          if (Number(otherDriverId) === driverId && Number(otherRideId) !== data.rideId) {
+            global.activeOffers.delete(otherRideId);
+            const otherToken = global.activeOfferTokens?.get(otherRideId);
+            global.activeOfferTokens?.delete?.(otherRideId);
+            if (otherToken) {
+              offerLocks.releaseOffer(otherRideId, driverId, otherToken).catch(() => {});
+            }
+            offerLocks.removeOfferRecord(otherRideId).catch(() => {});
+            io.to(`driver_${driverId}`).emit('rideOfferTimeout', { rideId: Number(otherRideId) });
+          }
+        }
 
         // Clear any pending phase-2 proposal for this ride
         if (global.proposalPending?.has(data.rideId)) {
